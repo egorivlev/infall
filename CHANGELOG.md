@@ -4,6 +4,12 @@ What changed in Infall, newest first. The format follows [Keep a Changelog](http
 
 ## [Unreleased]
 
+### Added
+
+- **An AI can suggest new Cards and Page text.** Besides Sources and Connections, the AI (sidebar, Claude app connector or OpenRouter) can now propose a new Card, with a summary, a status, a Frame, a first text on its Page and a Card it relates to, and can propose a new text Block on a Card's Page or new text for an existing one. Nothing changes until a Member accepts it in Suggestions. Accepted text is marked AI-generated and not reviewed, as Pinned text is, and a proposed rewrite of a Block that someone has changed since cannot be accepted. The tools are `suggest_card` and `suggest_block`, and `get_card` now also lists the Page's Blocks with their ids. The server's schema is version 9.
+
+- **Files and a folder for the AI sidebar** (desktop app). **Add files…**, dropping files, and **Open folder…** let Claude Code read them during one Conversation, with its Read, Glob and Grep tools only: still no shell, no writing, no web. Suggestions it makes meanwhile are **held**: only you see them until you **Share with the team**, so text on a Board cannot get a private file copied to everyone. Files go when the Conversation is cleared or the window closes.
+
 ### Fixed
 
 - **Windows: the AI sidebar finds a Claude Code installed with npm.** Such an install leaves only `claude.cmd` and `claude.ps1` on `PATH`, and the app looked for `claude.exe` there alone; it now also uses the `claude.exe` inside npm's package beside them. *Tested with folders on macOS; not run on Windows.*
