@@ -7,7 +7,6 @@ What changed in Infall, newest first. The format follows [Keep a Changelog](http
 ### Added
 
 - **A model for the AI sidebar's Claude Code** (desktop app). The sidebar's header has a small picker beside "Claude Code": **Default** (Claude Code decides), **Opus**, **Sonnet**, **Haiku**, or **Other…** for a full model id. The choice is kept on this computer for every Workspace, Local and Team, and applies from the next question; until now the sidebar always used Claude Code's default, whatever was set in Claude Code itself. The header's tooltip names the model that wrote the latest answer. A browser, an older app and the OpenRouter provider show no picker. *Seen as tests only, not yet by hand in the packaged app.* ([desktop.md](docs/specs/desktop.md#the-sidebars-model-built-2026-11-28))
-- **Formulas in Card titles.** `$…$` in a Card's title is drawn as inline math wherever the title is shown: on the Board, in the Inspector, at the top of the Page and on its printed copy, in Search, To-dos, Suggestions (and the note that a Source was added to a Card), the Run monitor, and a Page printed with **Print…**. The rule is that of a Page's text, so "$5 and $10" stays money and `\$` is a dollar sign. While a title is edited its raw text is shown, and the raw text is what the window title, tooltips, Search matching, Export as Markdown, BibTeX and the AI tools use. *Seen as tests only.* ([core.md §1](docs/specs/core.md))
 
 ## [0.9.2] — not yet released
 
