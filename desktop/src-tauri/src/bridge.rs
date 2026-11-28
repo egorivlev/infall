@@ -398,6 +398,8 @@ pub fn validate(
             tools_url: tools.url,
             tools_token: Secret::new(tools.token),
             access: None,
+            // Set by `claude_send` from the device's choice; the page cannot name a model here.
+            model: None,
         },
     ))
 }
@@ -905,6 +907,19 @@ mod tests {
         }
         assert!(check_caller("main", Some(&page), Some(ORIGIN), "", KEY).is_err());
         assert!(check_caller("main", Some(&page), None, KEY, KEY).is_err());
+    }
+
+    #[test]
+    fn the_script_offers_the_model_choice() {
+        let js = script("http://localhost:8787", "0.9.0", KEY);
+        for needle in [
+            "'claude_model'",
+            "'claude_set_model'",
+            "model:",
+            "setModel:",
+        ] {
+            assert!(js.contains(needle), "{needle}");
+        }
     }
 
     #[test]

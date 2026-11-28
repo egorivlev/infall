@@ -33,8 +33,9 @@ vi.mock('../../lib', () => ({
   members: { reload: async () => {} },
   branches: { reload: async () => {}, create: async () => ({}) },
   history: { open: async () => {}, close: () => {}, preview: () => {}, restore: async () => {}, createCheckpoint: async () => ({}) },
-  ai: { refresh: async () => {}, newConversation: () => {}, send: async () => {}, stop: () => {}, files: { available: () => false } },
+  ai: { refresh: async () => {}, newConversation: () => {}, send: async () => {}, stop: () => {}, files: { available: () => false }, model: { available: () => false, refresh: async () => {}, set: async () => {} } },
   useAiFiles: () => ({ items: [], folder: null, earlier: false }),
+  useAiModel: () => ({ model: null, loaded: false }),
 }))
 vi.mock('../board', () => ({ BoardView: () => <div data-testid="board" /> }))
 vi.mock('../todos', () => ({ Todos: () => <div data-testid="todos" /> }))

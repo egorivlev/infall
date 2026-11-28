@@ -394,7 +394,17 @@ export function fakeDesktop(options: { installed?: boolean; claudeVersion?: stri
     folderPick: 'Notes' as string | null,
     /** When set, the next file command rejects with this sentence. */
     fileFail: null as string | null,
+    /** The model the fake app keeps (null: Claude Code's own); `setModel` calls are in `modelCalls`. */
+    model: null as string | null,
+    modelCalls: [] as (string | null)[],
     claude: {
+      async model(): Promise<string | null> {
+        return desk.model
+      },
+      async setModel(model: string | null): Promise<void> {
+        desk.modelCalls.push(model)
+        desk.model = model
+      },
       async addFile(conversation: string, file: { name: string; bytes: Uint8Array }) {
         desk.fileCalls.push(`add ${conversation} ${file.name} ${file.bytes.length}`)
         if (desk.fileFail !== null) throw new Error(desk.fileFail)

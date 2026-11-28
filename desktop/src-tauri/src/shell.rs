@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use infall_claude_driver::conversation::{AddedFile, Conversations};
+use infall_claude_driver::model::ModelSetting;
 use infall_claude_driver::sessions::HeldSessions;
 use infall_claude_driver::{AiEvent, Cancel, Driver, Status};
 use infall_runner::{ApprovalView, DecideError, Runner, SettingsView};
@@ -180,6 +181,13 @@ struct HeldState(Mutex<HeldSessions>);
 /// The file in the app's config directory that lists them.
 const HELD_SESSIONS_FILE: &str = "claude-held-sessions.json";
 
+/// The model the Member chose for the AI sidebar's Claude Code (desktop.md, "The sidebar's
+/// model"), kept in the app's config directory.
+struct ModelState(Mutex<ModelSetting>);
+
+/// The file in the app's config directory that holds it.
+const MODEL_FILE: &str = "claude-model.json";
+
 /// A file on its way into a Conversation's folder.
 struct AiUpload {
     /// The page it was begun for (`Conversations::page`).
@@ -319,6 +327,8 @@ pub fn run() {
             claude_status,
             claude_send,
             claude_cancel,
+            claude_model,
+            claude_set_model,
             switch_workspace,
             save_file,
             print_page,
@@ -422,6 +432,9 @@ pub fn run() {
             files::clear_viewer_files(&cache);
             app.manage(HeldState(Mutex::new(HeldSessions::load(
                 config.join(HELD_SESSIONS_FILE),
+            ))));
+            app.manage(ModelState(Mutex::new(ModelSetting::new(
+                config.join(MODEL_FILE),
             ))));
             app.manage::<RunnerState>(Arc::new(Runner::new(
                 infall_runner::Options::from_process_env(config.clone()),
@@ -626,6 +639,8 @@ fn open_main(app: &AppHandle, entry: &Entry, origin: &str, start: &str) -> tauri
                     .permission("allow-claude-status")
                     .permission("allow-claude-send")
                     .permission("allow-claude-cancel")
+                    .permission("allow-claude-model")
+                    .permission("allow-claude-set-model")
                     .permission("allow-runner-status")
                     .permission("allow-runner-configure")
                     .permission("allow-runner-run")
@@ -2859,6 +2874,8 @@ async fn claude_send(
         return fail(sentence);
     }
     let with_files = request.access.is_some();
+    // The device's choice of model, if any; the page's request cannot name one.
+    request.model = app.state::<ModelState>().0.lock().unwrap().get();
     let Some(bin) = infall_claude_driver::locate() else {
         return fail("Claude Code is not installed on this computer.");
     };
@@ -2899,6 +2916,35 @@ async fn claude_send(
         return fail("Claude Code could not be run.");
     }
     Ok(())
+}
+
+/// The model the Member chose for Claude Code on this computer; `None` is Claude Code's own.
+#[tauri::command]
+fn claude_model(
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    key: String,
+) -> Result<Option<String>, String> {
+    check_bridge_caller(&webview, &state, &key)?;
+    Ok(app.state::<ModelState>().0.lock().unwrap().get())
+}
+
+/// Keeps the choice (`None`: Claude Code's own). A value that is not a model name is refused.
+#[tauri::command]
+fn claude_set_model(
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    key: String,
+    model: Option<String>,
+) -> Result<(), String> {
+    check_bridge_caller(&webview, &state, &key)?;
+    app.state::<ModelState>()
+        .0
+        .lock()
+        .unwrap()
+        .set(model.as_deref())
 }
 
 /// Stops the run with this id, if it is the one in progress.

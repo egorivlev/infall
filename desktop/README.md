@@ -261,7 +261,7 @@ In Docker it creates only things named `infall-package-linux…` (one image per 
 
 **Where the data is** (per person, the same places a development build uses; nothing is removed with the package):
 
-- `~/.config/app.infall.desktop/`: the list of Workspaces (`workspaces.json`), the Runner's settings (`runner.json`) and the remembered approvals (`runner-approvals.json`); an older version's `config.json`. `$XDG_CONFIG_HOME` moves it.
+- `~/.config/app.infall.desktop/`: the list of Workspaces (`workspaces.json`), the Runner's settings (`runner.json`) and the remembered approvals (`runner-approvals.json`), the model chosen for the AI sidebar (`claude-model.json`); an older version's `config.json`. `$XDG_CONFIG_HOME` moves it.
 - `~/.local/share/app.infall.desktop/`: **every Local Workspace** (`workspaces/<id>/`: `workspace.sqlite`, its key file and, since M13, its `backups/`), the unpacked web UI (`web/`), and what the page keeps (your sign-in to a Team Workspace, the web view's storage and cache). `$XDG_DATA_HOME` moves it.
 
 To forget everything, Local Workspaces included, which exist nowhere else: `rm -rf ~/.config/app.infall.desktop ~/.local/share/app.infall.desktop`.
@@ -302,7 +302,7 @@ Every mechanism in this table was confirmed by reading the source of exactly the
 
 The server's pages are remote content and get no general access to the app. Layers, outermost first:
 
-1. **Only the bridge's commands (twenty-one since M19), only one origin, only the main window.** The run-time capability above grants `claude_status`, `claude_send`, `claude_cancel`, for the Runner `runner_status`, `runner_configure`, `runner_run`, `runner_cancel` (and since M19/M19b `runner_start`), since M12 `switch_workspace`, since M13 `save_file` (`saveFile`: the system's save dialog, at most 20 MB of text; the page never chooses the path) and `print_page` (on macOS, where the web view ignores `window.print()`, the bridge script makes `window.print()` call it), since M18 the move's three and the binary save's three, since M19 `pick_folder`, `folder_file_chunk` and `open_external_finish`, and since M15 `undo_state` (the bridge script tells the Edit menu what the page's Undo and Redo would do; not part of `window.infallDesktop`), to `<origin>/*` in window `main` (plus Tauri's own two for moving and zooming the window from the page's top row). The origin is the open Workspace's: a team's server, or a Local Workspace's `http://127.0.0.1:<port>`. For remote pages Tauri refuses every command that no capability grants, so the setup commands, the approval and settings commands and every plugin command (events, windows, …) are refused.
+1. **Only the bridge's commands (twenty-one since M19), only one origin, only the main window.** The run-time capability above grants `claude_status`, `claude_send`, `claude_cancel`, `claude_model` and `claude_set_model` (the model for the AI sidebar's Claude Code), for the Runner `runner_status`, `runner_configure`, `runner_run`, `runner_cancel` (and since M19/M19b `runner_start`), since M12 `switch_workspace`, since M13 `save_file` (`saveFile`: the system's save dialog, at most 20 MB of text; the page never chooses the path) and `print_page` (on macOS, where the web view ignores `window.print()`, the bridge script makes `window.print()` call it), since M18 the move's three and the binary save's three, since M19 `pick_folder`, `folder_file_chunk` and `open_external_finish`, and since M15 `undo_state` (the bridge script tells the Edit menu what the page's Undo and Redo would do; not part of `window.infallDesktop`), to `<origin>/*` in window `main` (plus Tauri's own two for moving and zooming the window from the page's top row). The origin is the open Workspace's: a team's server, or a Local Workspace's `http://127.0.0.1:<port>`. For remote pages Tauri refuses every command that no capability grants, so the setup commands, the approval and settings commands and every plugin command (events, windows, …) are refused.
 2. **Top frame only.** Tauri's own IPC bootstrap (`window.__TAURI_INTERNALS__` and the per-run "invoke key" that every call must carry) and the bridge script are injected in the main frame only. A frame gets neither. The Visual sandbox frame (`/visual-frame`, `sandbox allow-scripts`) has an opaque origin, so it cannot reach into its parent to borrow them.
 3. **A second key of the app's own.** The bridge script holds a random key (new on every start) in a closure and sends it with each call; the commands refuse calls without it (`bridge::check_caller`). This does not depend on Tauri's invoke key.
 4. **A check inside every command**: the call must come from window `main` while that window's page is on the configured origin.
@@ -347,6 +347,7 @@ claude
   --disable-slash-commands
   --no-chrome
   --append-system-prompt=<system>
+  [--model=<model>]
   [--resume=<session id>]
 ```
 
@@ -369,6 +370,7 @@ with `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` 
 | `--disable-slash-commands` | No skills or custom commands. |
 | `--no-chrome` | No browser integration. |
 | `--append-system-prompt=<system>` | The web UI's system text, appended to the default system prompt. Attached with `=` so the text can never be read as an option. |
+| `--model=<model>` | The model the Member chose in the AI sidebar's header (`claude-model.json` in the config directory, for every Workspace on this computer). Only when one is chosen: without it Claude Code uses its own default. Attached with `=`; the value is 1–80 characters of `A-Z a-z 0-9 . _ : [ ] -`, checked in the app. |
 | `--resume=<id>` | Continue the session of an earlier `done`. Only when given. |
 | `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` | Do not load `CLAUDE.md` memory files (user and project instructions). |
 | `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` | Do not use Claude Code's automatic memory. |

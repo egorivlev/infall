@@ -11,7 +11,7 @@ export { page, usePage, useBlock, useSources, normalizeDoi, normalizeUrl, orderB
 export { isNameOnly, todos, useTodos } from './todos'
 export { suggestions, useSuggestions } from './suggestions'
 export { tokens, toolEndpoint } from './tokens'
-export { ai, useAi, useAiFiles } from './ai'
+export { ai, useAi, useAiFiles, useAiModel } from './ai'
 export { MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES } from './ai-files'
 export { runs, useRuns, updateSentence, notSetUpSentence } from './runs'
 export { codeHash, useRunStale, useRunStaleness } from './code-hash'

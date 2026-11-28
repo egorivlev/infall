@@ -135,6 +135,16 @@
     cancel: function (id) {
       return call('claude_cancel', { id: String(id) }).then(function () {});
     },
+    // The model Claude Code uses on this computer (desktop.md, "The sidebar's model"). null is
+    // Claude Code's own choice. The app checks the value; a bad one is rejected.
+    model: function () {
+      return call('claude_model', {}).then(function (model) {
+        return typeof model === 'string' ? model : null;
+      });
+    },
+    setModel: function (model) {
+      return call('claude_set_model', { model: model === null || model === undefined ? null : String(model) }).then(function () {});
+    },
     // M21 (desktop.md): files and a folder for one Conversation. The page never names a path:
     // a file's bytes are copied into the app, and only the system's dialog chooses a folder.
     addFile: addFile,

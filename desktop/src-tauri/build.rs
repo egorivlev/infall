@@ -36,6 +36,9 @@ fn main() {
             "claude_status",
             "claude_send",
             "claude_cancel",
+            // The model the AI sidebar's Claude Code uses (desktop.md, "The sidebar's model").
+            "claude_model",
+            "claude_set_model",
             "switch_workspace",
             // Saving a file and printing the page (docs/specs/portability.md, Contract D).
             "save_file",

@@ -5,6 +5,7 @@ import { createStore } from 'zustand/vanilla'
 import { claudeProvider, openRouterProvider } from './ai-providers'
 import type { AiProvider, AiTurn, ChatMessage } from './ai-providers'
 import { createAiFiles } from './ai-files'
+import { createAiModel } from './ai-model'
 import type { PickedFile } from './ai-files'
 import { CUT_OFF, loadAi, saveAi, withinLimits } from './ai-storage'
 import type { StorageLike, StoredConversation } from './ai-storage'
@@ -160,6 +161,7 @@ export function createAi(options: AiOptions = {}) {
   const clearTimer = options.clearTimer ?? ((h) => globalThis.clearTimeout(h as number))
   const now = options.now ?? Date.now
   const files = createAiFiles(desktop)
+  const claudeModel = createAiModel(desktop)
   const providerFor =
     options.provider ??
     ((setup: AiSetup): AiProvider | null => {
@@ -698,6 +700,8 @@ export function createAi(options: AiOptions = {}) {
     files,
     api: {
       files: filesApi,
+      /** The model Claude Code uses on this computer (desktop.md, "The sidebar's model"). */
+      model: { available: claudeModel.available, refresh: claudeModel.refresh, set: claudeModel.set },
       refresh,
       newConversation,
       open,
@@ -711,6 +715,7 @@ export function createAi(options: AiOptions = {}) {
       setModel,
       models,
     },
+    modelStore: claudeModel.store,
     flush,
     dispose,
   }
@@ -730,4 +735,9 @@ const NO_FILES = { items: [], folder: null, earlier: false } as const
 export function useAiFiles(): { items: readonly { id: string; name: string; size: number }[]; folder: string | null; earlier: boolean } {
   const id = useStore(aiSync.store, (s) => s.current?.id ?? null)
   return useStore(aiSync.files.store, (s) => (id === null ? NO_FILES : (s.byConversation[id] ?? NO_FILES)))
+}
+
+/** The model chosen for Claude Code on this computer; `loaded` once the app has said (desktop.md, "The sidebar's model"). */
+export function useAiModel(): { model: string | null; loaded: boolean } {
+  return useStore(aiSync.modelStore)
 }

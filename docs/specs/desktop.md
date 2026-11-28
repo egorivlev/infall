@@ -732,3 +732,27 @@ Since the app updates itself (release.md, section 11) and a Team server is updat
 Versions are compared, not builds: a server has no build number, so a beta build of the app with the same version as the server counts as the same. A change to `main` that needs a newer server is therefore only noticed once the version number is raised. A Local Workspace's server is inside the app and is never outdated. Adding a Team Workspace and moving a Local one onto a server check that the server answers, not its version; opening it does.
 
 Seen as tests only (`server_version`, `address`, `workspaces`, the server's `auth` test); the message and the refusal were not seen in a running app against a real older server.
+
+## The sidebar's model (built 2026-11-28)
+
+The app starts `claude` with `--setting-sources ""` (ADR 0003), so a model chosen with `/model` in the Member's own Claude Code settings never reaches the sidebar, and the Member always got Claude Code's default. The Member can now choose the model in the sidebar itself. Decided with the person directing the work on 2026-11-28.
+
+**The choice belongs to the device.** It is kept by the app in its own config directory, in `claude-model.json` (`{"model": "<value>"}` or `{"model": null}`), written to a new file beside it and then put in place. It holds for every Workspace on this computer, Local and Team, and is not in a Workspace file, not on a server and not in the page's storage. A missing, unreadable or damaged file, or a value that fails the check below, means Claude Code's own default.
+
+**Bridge.** Added to `window.infallDesktop.claude` under the rules of the rest of the bridge (the open Workspace's origin, the top frame, the main window, the bridge key); the commands are `claude_model` and `claude_set_model`:
+
+```ts
+model(): Promise<string | null>
+  // What the Member chose; null is Claude Code's own default (no flag).
+setModel(model: string | null): Promise<void>
+  // Keeps the choice; null goes back to Claude Code's default. Rejects with a sentence for a
+  // value that is not 1–80 characters of [A-Za-z0-9._:\[\]-]; nothing is written then.
+```
+
+The page is remote content, so the app takes nothing else from it: the check is made in the app, whatever the page checked. An older app lacks both methods; the page shows no picker then.
+
+**How a run is executed.** Every run (the plain run and M21's run with files or a folder) adds `--model=<value>` when a value is set, and no flag otherwise. The value is attached with `=` like `--append-system-prompt=`, so it can never be read as an option, and it is checked again where the arguments are built. The app reads the choice when a run starts: a run's request cannot name a model, and a change applies from the next run. Nothing else about a run changes (tools, permission mode, `--setting-sources ""`).
+
+**What the Member sees.** In the sidebar's header, for the Claude Code provider only, beside its name: a small picker with **Default** (Claude Code decides), **Opus**, **Sonnet**, **Haiku** (the aliases `opus`, `sonnet`, `haiku`, which Claude Code resolves to the current model of each) and **Other…**, which asks for a full model id. The current choice is shown; a full id is shown as "Other: <id>", with the id in the field under the picker to change. An empty field is not taken: the Member is asked for an id or to pick Default. A refusal is said in a sentence under the header. The header's tooltip names the model that wrote the latest answer, as the `done` event reported it ("Latest answer: <model>"). The OpenRouter provider has its own model choice (api.md, AI access) and shows no picker.
+
+**Not here.** A model Claude Code does not know, or that the Member's account may not use, is not checked by the app: Claude Code's error is shown as any run's error is. No per-Conversation or per-Workspace choice.

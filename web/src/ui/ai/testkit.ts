@@ -69,6 +69,13 @@ export function createFakeAiLib() {
       filesStore.setState({ folder: null })
     }),
   }
+  const modelStore = create<{ model: string | null; loaded: boolean }>(() => ({ model: null, loaded: false }))
+  // The model Claude Code uses on this computer; `set` changes what is shown, as the data layer does.
+  const model = {
+    available: vi.fn((): boolean => true),
+    refresh: vi.fn(async (): Promise<void> => {}),
+    set: vi.fn(async (value: string | null): Promise<void> => modelStore.setState({ model: value, loaded: true })),
+  }
   const ai = {
     refresh: vi.fn(async (): Promise<void> => {}),
     newConversation: vi.fn((): void => {}),
@@ -79,6 +86,7 @@ export function createFakeAiLib() {
     stop: vi.fn((): void => {}),
     pin: vi.fn(async (_messageId: string, _card: { id: string; title: string }): Promise<{ block: string }> => ({ block: 'blk-1' })),
     files,
+    model,
   }
 
   const conversation = (messages: AiMessage[], id = 'c1'): AiConversation => ({ id, title: messages[0]?.text ?? '', createdAt: 1, updatedAt: 2, messages })
@@ -86,6 +94,7 @@ export function createFakeAiLib() {
   return {
     aiStore,
     boardStore,
+    modelStore,
     ai,
     /** Show these messages as the current Conversation. */
     show(messages: AiMessage[], extra: Partial<AiSnapshot> = {}) {
@@ -102,6 +111,10 @@ export function createFakeAiLib() {
       boardStore.setState(BOARD, true)
       for (const fn of Object.values(ai)) if (typeof fn === 'function') fn.mockReset()
       filesStore.setState({ items: [], folder: null, earlier: false })
+      modelStore.setState({ model: null, loaded: false })
+      model.available.mockReset().mockImplementation(() => true)
+      model.refresh.mockReset().mockImplementation(async () => {})
+      model.set.mockReset().mockImplementation(async (value) => modelStore.setState({ model: value, loaded: true }))
       files.available.mockReset().mockImplementation(() => true)
       files.add.mockReset().mockImplementation(async (picked) => {
         filesStore.setState((s) => ({ earlier: true, items: [...s.items, ...picked.map((f, i) => ({ id: `f${s.items.length + i}`, name: f.name, size: f.size }))] }))
@@ -118,7 +131,7 @@ export function createFakeAiLib() {
     },
     /** `vi.mock('../../lib', () => fake.module())`. */
     module() {
-      return { ai, useAi: () => aiStore(), useAiFiles: () => filesStore(), useBoard: () => boardStore() }
+      return { ai, useAi: () => aiStore(), useAiFiles: () => filesStore(), useAiModel: () => modelStore(), useBoard: () => boardStore() }
     },
   }
 }

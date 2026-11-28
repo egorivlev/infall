@@ -121,6 +121,7 @@ mod tests {
                 folder: None,
                 files: Vec::new(),
             }),
+            model: None,
         }
     }
 

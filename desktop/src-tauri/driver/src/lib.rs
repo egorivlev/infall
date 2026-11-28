@@ -10,6 +10,7 @@
 mod args;
 pub mod conversation;
 mod events;
+pub mod model;
 pub mod sessions;
 
 use std::ffi::{OsStr, OsString};
@@ -77,6 +78,9 @@ pub struct RunRequest {
     /// The Member's files and folder this run may read (desktop.md, M21); `None`: a run as
     /// before, with no built-in tool at all.
     pub access: Option<Access>,
+    /// The model the Member chose (`--model=<value>`); `None`: Claude Code's own default, and
+    /// no flag. Already checked by `model::is_valid`; checked again when the flag is built.
+    pub model: Option<String>,
 }
 
 /// What a run with files or a folder may read (desktop.md, M21).
@@ -654,6 +658,7 @@ mod tests {
             tools_url: "http://localhost:8787/mcp".into(),
             tools_token: Secret::new("infall_pat_TOPSECRET"),
             access: None,
+            model: None,
         };
         let printed = format!("{request:?} {:#?}", request.tools_token);
         assert!(!printed.contains("TOPSECRET"));

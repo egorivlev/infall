@@ -80,6 +80,7 @@ fn a_run_stays_inside_its_folder_with_read_glob_and_grep() {
         tools_url: "http://127.0.0.1:9/mcp".to_owned(),
         tools_token: Secret::new("infall_pat_test"),
         access: Some(access.clone()),
+        model: None,
     }
     };
     let read = |path: &Path| {

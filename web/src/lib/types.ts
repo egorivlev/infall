@@ -338,6 +338,11 @@ export type InfallDesktop = {
       onEvent: (event: AiEvent) => void,
     ): Promise<void>
     cancel(id: string): Promise<void>
+    // The model Claude Code uses on this computer (desktop.md, "The sidebar's model"); null is Claude Code's own choice.
+    // Absent in an older app: check before calling.
+    model?(): Promise<string | null>
+    /** Rejects with a sentence for a value that is not a model name (1–80 characters of [A-Za-z0-9._:[\]-]). */
+    setModel?(model: string | null): Promise<void>
     // M21 (desktop.md): files and a folder for the Conversation `conversation` (1–64 characters of [A-Za-z0-9_-]).
     // Absent in an older app: check before calling.
     /** Copies a file the page has into the Conversation's folder; rejects with a sentence over a limit. */

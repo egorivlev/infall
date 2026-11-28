@@ -1,17 +1,18 @@
-import { useCallback, useId, useRef, useState } from 'react'
-import { ai } from '../../lib'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { ai, useAiModel } from '../../lib'
 import type { AiSnapshot } from '../../lib'
 import { aiPanel } from '../bridge'
 import { formatShortDate } from '../shell/dates'
 import { Icon } from '../shell/Icon'
 import { useDismiss } from '../shell/useDismiss'
 import { CollapseIcon, CrossIcon, ListIcon } from './icons'
-import { providerWords } from './words'
+import { MODEL_CHOICES, providerWords } from './words'
 
 /** "AI", what answers, New Conversation, the Conversations menu, and collapse. */
 export function Header({ snapshot }: { snapshot: AiSnapshot }) {
   const { setup, busy } = snapshot
-  const provider = providerWords(setup)
+  const answeredBy = setup.provider === 'claude-code' ? latestModel(snapshot) : undefined
+  const provider = providerWords(setup, answeredBy)
   const ready = setup.provider !== 'none'
   return (
     <div className="qa-head">
@@ -19,6 +20,7 @@ export function Header({ snapshot }: { snapshot: AiSnapshot }) {
       <span className="qa-head__provider" title={provider.title}>
         {provider.label}
       </span>
+      {setup.provider === 'claude-code' && <ModelPicker title={provider.title} />}
       <span className="qa-head__space" />
       {ready && (
         <>
@@ -39,6 +41,111 @@ export function Header({ snapshot }: { snapshot: AiSnapshot }) {
         <CollapseIcon />
       </button>
     </div>
+  )
+}
+
+/** The model that wrote the latest finished answer of the current Conversation, as `done` reported it. */
+function latestModel(snapshot: AiSnapshot): string | undefined {
+  const messages = snapshot.current?.messages ?? []
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m.role === 'assistant' && m.status === 'done' && m.model) return m.model
+  }
+  return undefined
+}
+
+const OTHER = '__other__'
+const DEFAULT = '__default__'
+
+/** Which model Claude Code uses on this computer (desktop.md, "The sidebar's model"). Not shown without the app's support. */
+function ModelPicker({ title }: { title?: string }) {
+  const { model, loaded } = useAiModel()
+  const available = ai.model.available()
+  const [typing, setTyping] = useState(false)
+  const [text, setText] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const errorId = useId()
+  useEffect(() => {
+    if (available) void ai.model.refresh()
+  }, [available])
+  if (!available) return null
+
+  const alias = model !== null && MODEL_CHOICES.some((c) => c.value === model)
+  const selected = model === null ? DEFAULT : alias ? model : OTHER
+  const choose = async (value: string | null) => {
+    setError(null)
+    try {
+      await ai.model.set(value)
+      setTyping(false)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'The model could not be changed.')
+    }
+  }
+  const showInput = typing || (loaded && selected === OTHER)
+  // A full id saved earlier is what the field holds until the Member types.
+  const shown = typing ? text : selected === OTHER && model !== null ? model : ''
+
+  return (
+    <>
+      <select
+        className="qa-model"
+        aria-label="Model"
+        title={[title, 'The model Claude Code uses on this computer. Default: Claude Code decides.'].filter(Boolean).join(' · ')}
+        value={typing ? OTHER : selected}
+        onChange={(e) => {
+          const value = e.target.value
+          if (value === OTHER) {
+            setText(model !== null && !alias ? model : '')
+            setTyping(true)
+          } else void choose(value === DEFAULT ? null : value)
+        }}
+      >
+        <option value={DEFAULT}>Default</option>
+        {MODEL_CHOICES.map((c) => (
+          <option key={c.value} value={c.value}>
+            {c.name}
+          </option>
+        ))}
+        <option value={OTHER}>{!typing && model !== null && !alias ? `Other: ${model}` : 'Other…'}</option>
+      </select>
+      {showInput && (
+        <form
+          className="qa-model__other"
+          onSubmit={(e) => {
+            e.preventDefault()
+            const value = shown.trim()
+            if (value === '') {
+              setError('Type a model id, or pick Default.')
+              return
+            }
+            void choose(value)
+          }}
+        >
+          <input
+            className="qa-model__input"
+            aria-label="Model id"
+            placeholder="e.g. claude-opus-4-5"
+            value={shown}
+            maxLength={80}
+            spellCheck={false}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={error ? errorId : undefined}
+            onChange={(e) => {
+              setText(e.target.value)
+              setTyping(true)
+            }}
+          />
+          <button type="submit" className="q-btn q-btn--sm">
+            Use
+          </button>
+        </form>
+      )}
+      {error && (
+        <span id={errorId} role="alert" className="qa-model__error">
+          {error}
+        </span>
+      )}
+    </>
   )
 }
 

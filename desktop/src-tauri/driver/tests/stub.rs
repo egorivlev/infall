@@ -59,6 +59,7 @@ fn request() -> RunRequest {
         tools_url: "http://localhost:8787/mcp".into(),
         tools_token: Secret::new(TOKEN),
         access: None,
+        model: None,
     }
 }
 
@@ -285,6 +286,31 @@ fn the_prompt_goes_to_standard_input_and_the_system_text_is_one_argument() {
         vec![&format!("--append-system-prompt={}", request.system)]
     );
     assert!(!args.iter().any(|a| a.starts_with("--resume")));
+}
+
+#[test]
+fn the_model_flag_is_passed_only_when_one_is_set_and_valid() {
+    let model_args = |model: Option<&str>, files: bool| {
+        let stub = stub("answer");
+        let mut req = if files {
+            with_files(&stub).0
+        } else {
+            request()
+        };
+        req.model = model.map(str::to_owned);
+        run(&stub, &req);
+        argv(&stub)
+            .into_iter()
+            .filter(|a| a.starts_with("--model") || a == "opus")
+            .collect::<Vec<_>>()
+    };
+    assert!(model_args(None, false).is_empty());
+    assert_eq!(model_args(Some("opus"), false), ["--model=opus"]);
+    // The run with files takes it too.
+    assert_eq!(model_args(Some("sonnet"), true), ["--model=sonnet"]);
+    // A value that is not a model name is never put on the command line.
+    assert!(model_args(Some("opus --dangerously-skip-permissions"), false).is_empty());
+    assert!(model_args(Some(""), true).is_empty());
 }
 
 #[test]

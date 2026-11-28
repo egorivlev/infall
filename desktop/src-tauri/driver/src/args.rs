@@ -121,6 +121,15 @@ pub fn build_args(request: &RunRequest, mcp_config: &Path) -> Vec<OsString> {
         Some(access) => format!("{}\n\n{}", request.system, access_note(access)),
     };
     args.push(format!("--append-system-prompt={system}").into());
+    // The Member's choice of model, if any (desktop.md, "The sidebar's model"). Attached with
+    // `=` like the system text, and only when it passes the same check as at the bridge.
+    if let Some(model) = request
+        .model
+        .as_deref()
+        .filter(|m| crate::model::is_valid(m))
+    {
+        args.push(format!("--model={model}").into());
+    }
     if let Some(session) = &request.resume {
         args.push(format!("--resume={session}").into());
     }
@@ -198,6 +207,7 @@ mod tests {
             tools_url: "http://localhost:8787/mcp".into(),
             tools_token: Secret::new("infall_pat_SECRETSECRET"),
             access: None,
+            model: None,
         }
     }
 
@@ -253,6 +263,25 @@ mod tests {
                 "--resume=abc-123",
             ]
         );
+    }
+
+    #[test]
+    fn the_model_is_attached_with_equals_only_when_set() {
+        let flag = |r: &RunRequest| {
+            strings(&build_args(r, Path::new("/t/mcp.json")))
+                .into_iter()
+                .filter(|a| a.starts_with("--model"))
+                .collect::<Vec<_>>()
+        };
+        let mut r = request(None);
+        assert!(flag(&r).is_empty());
+        r.model = Some("claude-opus-4-5".into());
+        assert_eq!(flag(&r), ["--model=claude-opus-4-5"]);
+        let mut files = with_access(None);
+        files.model = Some("haiku".into());
+        assert_eq!(flag(&files), ["--model=haiku"]);
+        r.model = Some("--x y".into());
+        assert!(flag(&r).is_empty());
     }
 
     #[test]

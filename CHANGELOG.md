@@ -4,6 +4,10 @@ What changed in Infall, newest first. The format follows [Keep a Changelog](http
 
 ## [Unreleased]
 
+### Added
+
+- **A model for the AI sidebar's Claude Code** (desktop app). The sidebar's header has a small picker beside "Claude Code": **Default** (Claude Code decides), **Opus**, **Sonnet**, **Haiku**, or **Other…** for a full model id. The choice is kept on this computer for every Workspace, Local and Team, and applies from the next question; until now the sidebar always used Claude Code's default, whatever was set in Claude Code itself. The header's tooltip names the model that wrote the latest answer. A browser, an older app and the OpenRouter provider show no picker. *Seen as tests only, not yet by hand in the packaged app.* ([desktop.md](docs/specs/desktop.md#the-sidebars-model-built-2026-11-28))
+
 ## [0.9.2] — not yet released
 
 The first version of Infall published as open source, under the Apache License 2.0, and the version three researchers are to try on real work before 1.0. Everything built until now is in it: the sections below list what is new since the internal builds of 0.1.0, and [Before 0.9.0](#before-090) lists what came before. There was no release of 0.9.0 or 0.9.1: those numbers were only the Team server's container images of 26 November 2026, so this section covers them too.

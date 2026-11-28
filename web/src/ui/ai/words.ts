@@ -27,11 +27,23 @@ export function proposed(tools: readonly string[] | undefined): boolean {
 }
 
 /** What answers, for the header: the label, and what the tooltip adds. */
-export function providerWords(setup: AiSetup): { label: string; title?: string } {
-  if (setup.provider === 'claude-code') return { label: setup.label, title: setup.version ? `${setup.label} ${setup.version}` : undefined }
+export function providerWords(setup: AiSetup, answeredBy?: string): { label: string; title?: string } {
+  if (setup.provider === 'claude-code') {
+    const first = setup.version ? `${setup.label} ${setup.version}` : undefined
+    // The model that wrote the latest answer, as Claude Code reported it in `done`.
+    const last = answeredBy ? `Latest answer: ${answeredBy}` : undefined
+    return { label: setup.label, title: [first, last].filter(Boolean).join(' · ') || undefined }
+  }
   if (setup.provider === 'openrouter') return { label: setup.label, title: `OpenRouter · ${setup.model}` }
   return { label: setup.reason === 'loading' ? 'checking…' : 'no model' }
 }
+
+/** The choices the model picker offers besides "Default" and "Other…": a name and the alias Claude Code knows it by. */
+export const MODEL_CHOICES = [
+  { name: 'Opus', value: 'opus' },
+  { name: 'Sonnet', value: 'sonnet' },
+  { name: 'Haiku', value: 'haiku' },
+] as const
 
 type ErrorLike = { code?: unknown; status?: unknown }
 /** Why a question could not be sent, in plain words. */
