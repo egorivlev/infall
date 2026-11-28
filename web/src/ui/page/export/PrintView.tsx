@@ -112,7 +112,7 @@ export function PrintView({ card, blocks, sources, nameOf, onDone }: Props) {
 
   return createPortal(
     <div className="qp-print" ref={rootRef} data-testid="page-print">
-      <h1 className="qp-print__title">{card.title ? <TitleText title={card.title} /> : 'Untitled'}</h1>
+      <h1 className="qp-print__title"><TitleText title={card.title} /></h1>
       {card.summary.trim() && <p className="qp-print__summary">{card.summary}</p>}
       {blocks.map((b) => (
         <div className="qp-print__block" key={b.id}>

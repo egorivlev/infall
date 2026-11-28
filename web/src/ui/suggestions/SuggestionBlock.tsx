@@ -40,7 +40,7 @@ function CardName({ card }: { card: CardVM }) {
       title="Show this Card on the Board"
       onClick={() => boardBridge.focus('card', card.id)}
     >
-      {card.title ? <TitleText title={card.title} /> : 'Untitled'}
+      <TitleText title={card.title} />
     </button>
   )
 }
@@ -191,6 +191,9 @@ function SuggestionBlockImpl({ vm, me, people, owners, cards, branchId, previewi
       <>
         <CardName card={fromCard} /> {conn.kind === 'directed' ? '→' : '—'} <CardName card={toCard} />
       </>
+    ) : s.kind === 'card' || s.kind === 'block' ? (
+      // The title of a new Card, or of the Card whose Page changes.
+      <TitleText title={vm.title} />
     ) : (
       vm.title
     )
@@ -289,7 +292,7 @@ function SuggestionBlockImpl({ vm, me, people, owners, cards, branchId, previewi
       {offering && (
         <div className="qs-offer" data-testid={`suggestion-offer-${s.id}`}>
           <div className="qs-offer__added">
-            ✓ Source added to Card: <TitleText title={addedTo?.title || forCard?.title || 'Untitled'} />
+            ✓ Source added to Card: <TitleText title={addedTo?.title || forCard?.title || ''} />
           </div>
           <div className="qs-offer__row">
             <label className="qs-offer__check">

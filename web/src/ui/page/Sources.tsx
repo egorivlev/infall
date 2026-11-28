@@ -11,6 +11,7 @@ import { exportFile } from './export/exportFile'
 import { fileName } from './files'
 import { LOOKUP_NEEDS_ID, listWords, lookupFailure, registryOf } from './lookupText'
 import { identifierText, parseIdentifier, sourceLink } from './sourceId'
+import { cardTitleText } from './cardTitle'
 import { PdfLine } from './SourcePdf'
 import { usePdfDrop, usePdfWork } from './sourcePdfWork'
 import type { PdfWorkApi } from './sourcePdfWork'
@@ -410,7 +411,7 @@ export function Sources({ cardId, cardTitle, sources, canEdit }: Props) {
   const rootRef = useRef<HTMLElement>(null)
   const [form, setForm] = useState<string | null>(null)
   const [importing, setImporting] = useState<HTMLElement | null>(null)
-  const exportBibtex = () => void exportFile(fileName(`${cardTitle || 'Untitled'} - Sources`, 'bib'), toBibtex(sources), 'application/x-bibtex')
+  const exportBibtex = () => void exportFile(fileName(`${cardTitleText(cardTitle)} - Sources`, 'bib'), toBibtex(sources), 'application/x-bibtex')
   const returnTo = useRef<string | null>(null)
   const shown = canEdit ? form : null
 

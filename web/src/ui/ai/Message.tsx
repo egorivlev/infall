@@ -3,11 +3,12 @@ import { ai, useBoard } from '../../lib'
 import type { AiMessage } from '../../lib'
 import { pagePanel, suggestionsPanel } from '../bridge'
 import { MarkdownView } from '../page/MarkdownView'
+import { TitleText } from '../page/TitleText'
 import { useOnBoard } from '../shell/useOnBoard'
 import { PinIcon } from './icons'
 import { sidebarState } from './state'
 import { useCopy } from './useCopy'
-import { proposed, readTools, scopeLabel, sendError, titleOf } from './words'
+import { proposed, readTools, scopeLabel, sendError } from './words'
 
 const NO_CARD_TITLE = 'Select a Card to pin this to its Page'
 const READ_ONLY_TITLE = 'This copy is read-only. Open the Workspace on its server to pin answers.'
@@ -23,7 +24,7 @@ export const UserMessage = memo(function UserMessage({ message, showScope }: { m
   return (
     <div className="qa-user">
       <span className="q-sr">You asked</span>
-      {showScope && message.scope && <span className="qa-user__scope">{scopeLabel(message.scope)}</span>}
+      {showScope && message.scope && <span className="qa-user__scope">{message.scope.card ? <>Card: <TitleText title={message.scope.card.title} /></> : scopeLabel(message.scope)}</span>}
       <div className="qa-bubble">{message.text}</div>
     </div>
   )
@@ -122,7 +123,7 @@ function Actions({ message, cardId, cardTitle }: { message: AiMessage; cardId: s
           onClick={() => onBoard(() => pagePanel.open(p.card))}
         >
           <span aria-hidden="true">✓</span>
-          <span className="qa-act__text">Pinned to Page · {titleOf({ title: p.cardTitle })}</span>
+          <span className="qa-act__text">Pinned to Page · <TitleText title={p.cardTitle} /></span>
         </button>
       ))}
       {cardId === null || readOnly ? (
@@ -135,7 +136,7 @@ function Actions({ message, cardId, cardTitle }: { message: AiMessage; cardId: s
         !pinnedHere && (
           <button type="button" className="qa-act qa-act--pin" disabled={pinning} onClick={pin}>
             <PinIcon />
-            <span className="qa-act__text">Pin to Page · {titleOf({ title: cardTitle })}</span>
+            <span className="qa-act__text">Pin to Page · <TitleText title={cardTitle} /></span>
           </button>
         )
       )}

@@ -2,6 +2,7 @@ import { memo } from 'react'
 import { splitTitleMath } from './markdown'
 import type { TitlePart } from './markdown'
 import { Tex } from './Tex'
+import { UNTITLED } from './cardTitle'
 
 const CACHE_MAX = 500
 const parsed = new Map<string, TitlePart[] | null>()
@@ -21,12 +22,15 @@ function parts(title: string): TitlePart[] | null {
 /**
  * A Card's title as visible text. The title is stored as plain text; inline `$…$` in it is drawn as a
  * formula, by the rule of a Page's text block. A title without `$` is returned as it is, with no
- * KaTeX work. Places that need plain text (tooltips, aria-labels, the document title, search,
- * exports) keep using the raw title; the field being edited shows the raw title too.
+ * KaTeX work. An empty title (or one of only spaces) reads "Untitled". Callers hand over the Card's title and
+ * nothing else. Places that need plain text (tooltips, aria-labels, the document title, search, exports) use
+ * `cardTitleText` or the raw title; the field being edited shows the raw title.
  */
 export const TitleText = memo(function TitleText({ title }: { title: string }) {
-  const list = parts(title)
-  if (list === null) return <>{title}</>
+  const shown = title.trim()
+  if (shown === '') return <>{UNTITLED}</>
+  const list = parts(shown)
+  if (list === null) return <>{shown}</>
   return (
     <>
       {list.map((p, n) => (typeof p === 'string' ? p : <Tex key={n} tex={p.tex} />))}

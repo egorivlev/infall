@@ -1,4 +1,5 @@
 export { Todos } from './Todos'
 export { ForYou } from './ForYou'
 export { TodoTabs } from './TodoTabs'
-export { cardWords, useOpenMention } from './openMention'
+export { CardWords } from './CardWords'
+export { useOpenMention } from './openMention'

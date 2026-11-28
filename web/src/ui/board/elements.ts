@@ -1,6 +1,7 @@
 // Derive React Flow nodes/edges from the snapshot plus local UI state.
 // Each item keeps its identity while its inputs are unchanged, so memoised node/edge components skip work.
 import type { CardVM, ConnectionVM, FrameVM } from '../../lib'
+import { cardTitleText } from '../page/cardTitle'
 import { STATUS_LABEL } from './status'
 import type { BoardNode, CardNodeType, ConnectionEdgeType, FrameNodeType } from './types'
 import type { Transient } from './uiStore'
@@ -90,7 +91,7 @@ export function createNodeBuilder() {
           connectable: !i.readOnly,
           deletable: false,
           zIndex: raised ? 10 : 0,
-          ariaLabel: `${vm.title || 'Untitled'} — ${STATUS_LABEL[vm.status]}`,
+          ariaLabel: `${cardTitleText(vm.title)} — ${STATUS_LABEL[vm.status]}`,
           domAttributes: CARD_DOM,
         }
         e = { vm, selected, t, raised, readOnly: i.readOnly, suggested, node }
@@ -118,8 +119,8 @@ export function createEdgeBuilder() {
     const out: ConnectionEdgeType[] = []
     for (const vm of connections) {
       const isSel = selected.has(vm.id)
-      const from = cards.get(vm.from)?.title || 'Untitled'
-      const to = cards.get(vm.to)?.title || 'Untitled'
+      const from = cardTitleText(cards.get(vm.from)?.title ?? '')
+      const to = cardTitleText(cards.get(vm.to)?.title ?? '')
       let e = cache.get(vm.id)
       if (!e || e.vm !== vm || e.selected !== isSel || e.from !== from || e.to !== to) {
         const arrow = vm.kind === 'directed' ? '→' : vm.kind === 'contradicts' ? 'contradicts' : '—'

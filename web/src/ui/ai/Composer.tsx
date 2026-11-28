@@ -1,11 +1,12 @@
 import { useEffect, useId, useRef } from 'react'
 import type { KeyboardEvent } from 'react'
 import { ai } from '../../lib'
+import { TitleText } from '../page/TitleText'
 import { CrossIcon } from './icons'
 import { Files } from './Files'
 import { sidebarState, useSidebarState } from './state'
 import type { Scope } from './useScope'
-import { scopeLabel, sendError, titleOf } from './words'
+import { scopeLabel, sendError } from './words'
 
 type Props = {
   scope: Scope
@@ -70,7 +71,7 @@ export function Composer({ scope, busy, ready, files = false }: Props) {
           <>
             <span className="qa-chip qa-chip--card">
               <span className="qa-chip__kind">Card:</span>
-              <span className="qa-chip__name">{titleOf(scope.card)}</span>
+              <span className="qa-chip__name"><TitleText title={scope.card.title} /></span>
               <button
                 type="button"
                 className="qa-chip__x"

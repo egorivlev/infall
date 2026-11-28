@@ -10,13 +10,13 @@ import {
   conflictAnchor,
   conflictHeadingId,
   conflictNumber,
-  conflictTitle,
   EDIT_BY_HAND,
   editHint,
   startingText,
   typeLabel,
   whoWhen,
 } from './copy'
+import { ConflictTitle } from './ConflictName'
 
 type Slot = 'target' | 'source' | 'custom'
 
@@ -98,7 +98,7 @@ export function ConflictBlock({ conflict: c, index, source, target, people, read
         <span className="q-merge-conflict__num">{conflictNumber(index)}</span>
         <span className="q-merge-conflict__type">{typeLabel(c)}</span>
         <h2 id={conflictHeadingId(index)} className="q-merge-conflict__title" tabIndex={-1}>
-          {conflictTitle(c)}
+          <ConflictTitle conflict={c} />
         </h2>
         <span className="q-merge-conflict__headline">{c.headline}</span>
         <span className={`q-merge-conflict__state${c.choice === null ? '' : ' q-merge-conflict__state--done'}`}>

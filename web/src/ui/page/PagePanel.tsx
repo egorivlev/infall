@@ -26,6 +26,7 @@ import { PageTodos } from './PageTodos'
 import { count, firstName, memberName } from './people'
 import { Sources } from './Sources'
 import { pdfReader, usePdfReader } from '../pdf/readerStore'
+import { cardTitleText, isUntitled } from './cardTitle'
 import { TitleText } from './TitleText'
 
 // M19: the reader (and pdf.js behind it) loads only when a PDF is opened.
@@ -112,8 +113,8 @@ function Title({ card, canEdit, headingRef }: { card: CardVM; canEdit: boolean; 
     buttonRef.current?.focus({ preventScroll: true })
   }, [editing])
 
-  const shown = card.title ? <TitleText title={card.title} /> : 'Untitled'
-  const empty = card.title ? '' : ' is-empty'
+  const shown = <TitleText title={card.title} />
+  const empty = isUntitled(card.title) ? ' is-empty' : ''
   return (
     <h1 className="qp-title" ref={headingRef} tabIndex={-1}>
       {editing && canEdit ? (
@@ -192,7 +193,7 @@ const Connections = memo(function Connections({ connections }: { connections: Pa
                   {label && <span className="qp-conn__label">{label}</span>}
                   {label && ' '}
                   <span className="qp-conn__mark">{MARK[c.direction]}</span>{' '}
-                  <span className="qp-conn__title">{c.other.title ? <TitleText title={c.other.title} /> : 'Untitled'}</span>
+                  <span className="qp-conn__title"><TitleText title={c.other.title} /></span>
                 </button>
               </li>
             )
@@ -245,7 +246,7 @@ export function PagePanel({ cardId, full, onClose }: Props) {
   const exportMarkdown = () => {
     if (!card) return
     const text = pageMarkdown({ title: card.title, summary: card.summary, blocks: vm.blocks, sources: vm.sources, nameOf })
-    void exportFile(fileName(card.title || 'Untitled', 'md'), text, 'text/markdown')
+    void exportFile(fileName(cardTitleText(card.title), 'md'), text, 'text/markdown')
   }
   const tools = [
     { label: 'Export as Markdown', onPick: exportMarkdown },
@@ -270,7 +271,7 @@ export function PagePanel({ cardId, full, onClose }: Props) {
       : board.pending > 0
         ? 'Syncing…'
         : 'Synced'
-  const label = card ? `Page of ${card.title || 'Untitled'}` : waiting ? 'Page' : 'Page of a removed Card'
+  const label = card ? `Page of ${cardTitleText(card.title)}` : waiting ? 'Page' : 'Page of a removed Card'
 
   if (reading) {
     return (

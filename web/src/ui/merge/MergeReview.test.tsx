@@ -505,3 +505,23 @@ describe('merging', () => {
     expect(calls.apply).toBe(3)
   })
 })
+
+describe('a Card’s title with a formula', () => {
+  const MATH = { ...TITLE, entityTitle: 'Softmax on $x^2$' }
+  // By selector: jsdom cannot compute accessible names once KaTeX's markup is on the page.
+
+  it('draws it in the Conflict’s title and in the side list', () => {
+    store.setState({ ...READY, conflicts: [MATH] })
+    renderReview()
+    const head = block(1).querySelector('.q-merge-conflict__title')!
+    expect(head.querySelector('.katex')).not.toBeNull()
+    expect(head.textContent).toMatch(/^Card: Softmax on /)
+    expect(document.querySelector('.q-merge-nav__title .katex')).not.toBeNull()
+  })
+
+  it('leaves a Page or an Attachment, named with a sentence, as it is', () => {
+    store.setState({ ...READY, conflicts: [{ ...MATH, entityKind: 'Block', entityTitle: 'Page: Softmax on $x^2$' }] })
+    renderReview()
+    expect(document.querySelector('.q-merge-conflict__title .katex')).toBeNull()
+  })
+})

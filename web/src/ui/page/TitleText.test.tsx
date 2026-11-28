@@ -1,6 +1,7 @@
 import { cleanup, render } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 import { splitTitleMath } from './markdown'
+import { cardTitleText, isUntitled } from './cardTitle'
 import { TitleText } from './TitleText'
 
 afterEach(cleanup)
@@ -48,5 +49,27 @@ describe('TitleText', () => {
     const { container } = render(<TitleText title={'Only \\$5'} />)
     expect(container.querySelector('.katex')).toBeNull()
     expect(container.textContent).toBe('Only $5')
+  })
+})
+
+describe('TitleText: an empty title', () => {
+  it('reads "Untitled" for an empty title and for one of only spaces', () => {
+    expect(render(<TitleText title="" />).container.textContent).toBe('Untitled')
+    cleanup()
+    expect(render(<TitleText title="   " />).container.textContent).toBe('Untitled')
+  })
+
+  it('shows a title trimmed', () => {
+    expect(render(<TitleText title="  Plain title " />).container.innerHTML).toBe('Plain title')
+  })
+})
+
+describe('cardTitleText', () => {
+  it('is the plain text of a Card’s title, "Untitled" when there is none', () => {
+    expect(cardTitleText(' Softmax on $x^2$ ')).toBe('Softmax on $x^2$')
+    expect(cardTitleText('')).toBe('Untitled')
+    expect(cardTitleText('  ')).toBe('Untitled')
+    expect(isUntitled(' ')).toBe(true)
+    expect(isUntitled('a')).toBe(false)
   })
 })

@@ -8,7 +8,8 @@ import { Link } from '../shell/Link'
 import { branchPath, MAIN } from '../shell/router'
 import { useDelayedFlag } from '../shell/useDelayedFlag'
 import { ConflictBlock } from './ConflictBlock'
-import { applyFailure, choiceLabel, conflictAnchor, conflictHeadingId, conflictShort } from './copy'
+import { applyFailure, choiceLabel, conflictAnchor, conflictHeadingId } from './copy'
+import { ConflictShort } from './ConflictName'
 import './merge.css'
 
 const BRANCHES = '/branches'
@@ -259,7 +260,7 @@ export function MergeReview({ from, into }: { from: string; into: string }) {
                     <span className="q-merge-nav__dot" aria-hidden="true">
                       {c.choice !== null && '✓'}
                     </span>
-                    <span className="q-merge-nav__title">{conflictShort(c)}</span>
+                    <span className="q-merge-nav__title"><ConflictShort conflict={c} /></span>
                     <span className="q-merge-nav__state">
                       {c.choice === null ? 'Needs a decision' : `Decided · ${choiceLabel(c.choice, from, into)}`}
                     </span>

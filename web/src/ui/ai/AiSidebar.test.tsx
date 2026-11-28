@@ -693,3 +693,30 @@ describe('no AI set up', () => {
     expect(screen.queryByRole('heading', { name: /isn't set up/ })).toBeNull()
   })
 })
+
+describe('a Card’s title with a formula', () => {
+  const MATH = { id: 'c1', title: 'Softmax on $x^2$' }
+  // By selector: jsdom cannot compute accessible names once KaTeX's markup is on the page.
+
+  it('draws it in the Card chip of the composer, and keeps the raw title in the placeholder', () => {
+    boardFocus.set(MATH)
+    renderSidebar()
+    expect(document.querySelector('.qa-chip__name .katex')).not.toBeNull()
+    expect(composer()).toHaveAttribute('placeholder', 'Ask about Card: Softmax on $x^2$…')
+  })
+
+  it('draws it in "Pin to Page · <title>"', () => {
+    boardFocus.set(MATH)
+    fake.show([asked('q'), answer('Roughly.', { id: 'a1' })])
+    renderSidebar()
+    expect(log().querySelector('.qa-act--pin .qa-act__text .katex')).not.toBeNull()
+  })
+
+  it('draws it in the scope of a question, and says "Untitled" for an empty title', () => {
+    fake.show([asked('q', cardScope('c1', 'On $x^2$')), answer('A'), asked('r', cardScope('c2', '  ')), answer('B')])
+    renderSidebar()
+    const chips = [...log().querySelectorAll('.qa-user__scope')]
+    expect(chips[0]!.querySelector('.katex')).not.toBeNull()
+    expect(chips[1]!.textContent).toBe('Card: Untitled')
+  })
+})

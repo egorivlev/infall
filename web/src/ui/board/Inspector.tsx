@@ -8,6 +8,7 @@ import { StatusGlyph } from './StatusGlyph'
 import { StatusMenu } from './StatusMenu'
 import { STATUS_LABEL, STATUS_TOKEN } from './status'
 import { useBoardActions } from './useBoardActions'
+import { isUntitled } from '../page/cardTitle'
 import { TitleText } from '../page/TitleText'
 
 type Props = {
@@ -118,7 +119,7 @@ export function Inspector({ card, connections, cards, readOnly, onSelectCard, on
         </button>
         {readOnly ? (
           <>
-            <h2 className={`qb-inspector__title${card.title ? '' : ' is-empty'}`}>{card.title ? <TitleText title={card.title} /> : 'Untitled'}</h2>
+            <h2 className={`qb-inspector__title${isUntitled(card.title) ? ' is-empty' : ''}`}><TitleText title={card.title} /></h2>
             <div className="qb-inspector__status" style={{ color: `var(--q-st-${STATUS_TOKEN[card.status]})` }}>
               <StatusGlyph status={card.status} size={11} label={null} />
               <span>{STATUS_LABEL[card.status]}</span>
@@ -160,7 +161,7 @@ export function Inspector({ card, connections, cards, readOnly, onSelectCard, on
                     <span className="qb-inspector__mark" aria-hidden="true">
                       {r.mark}
                     </span>
-                    <span className="qb-inspector__other">{r.other.title ? <TitleText title={r.other.title} /> : 'Untitled'}</span>
+                    <span className="qb-inspector__other"><TitleText title={r.other.title} /></span>
                     {(r.label || r.kind === 'contradicts') && (
                       <span className="qb-inspector__kind q-mono">{r.label || 'contradicts'}</span>
                     )}

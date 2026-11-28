@@ -1,5 +1,6 @@
 // Pure helpers for the To-dos screen: who gets a column, and what a To-do's Card pointer means right now.
 import type { BoardSnapshot, BranchInfo, Member, Todo } from '../../lib'
+import { cardTitleText } from '../page/cardTitle'
 
 /** The data layer takes 1 to 500 characters. */
 export const MAX_TEXT = 500
@@ -46,8 +47,6 @@ export type CardRef =
   | { kind: 'removed'; title: string }
   | { kind: 'pending'; title: string } // the Board has not loaded yet: nothing can be said about the Card
 
-const titleOf = (text: string) => text.trim() || 'Untitled'
-
 /** What the Card pointer of a To-do leads to, given the Board that is open and the Branches that exist. */
 export function cardRefOf(
   card: NonNullable<Todo['card']>,
@@ -55,8 +54,8 @@ export function cardRefOf(
   branches: BranchInfo[],
 ): CardRef {
   const live = board.cards.find((c) => c.id === card.id)
-  if (live) return { kind: 'live', id: live.id, title: titleOf(live.title) }
-  const title = titleOf(card.title)
+  if (live) return { kind: 'live', id: live.id, title: cardTitleText(live.title) }
+  const title = cardTitleText(card.title)
   const other = branches.find((b) => b.id === card.branch)
   if (other && other.id !== board.branch?.id) return { kind: 'branch', id: card.id, title, branch: other.name }
   if (!board.branch || board.status === 'idle' || board.status === 'loading') return { kind: 'pending', title }

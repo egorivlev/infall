@@ -12,15 +12,6 @@ export const conflictNumber = (index: number) => String(index + 1).padStart(2, '
 export const conflictAnchor = (index: number) => `q-merge-c${index + 1}`
 export const conflictHeadingId = (index: number) => `${conflictAnchor(index)}-h`
 
-/** "Card: Threshold ≈ 1%" */
-export const conflictTitle = (c: ConflictVM) => `${c.entityKind}: ${c.entityTitle}`
-
-/** The side list's shorter name: "Threshold ≈ 1% · Title"; just the title when a whole Card is in question. */
-export function conflictShort(c: ConflictVM): string {
-  if (c.field === null || c.field === '') return c.entityTitle
-  return `${c.entityTitle} · ${c.field.charAt(0).toUpperCase()}${c.field.slice(1)}`
-}
-
 export const typeLabel = (c: ConflictVM) => (c.type === 'field' ? 'Same field' : 'Edited · deleted')
 
 /** Which side a choice takes, in the words the options use: a Branch name, or "Edit by hand". */

@@ -1,12 +1,11 @@
 // The sidebar's wording, in one place.
 import type { AiScope, AiSetup } from '../../lib'
+import { cardTitleText } from '../page/cardTitle'
 
-export const UNTITLED = 'Untitled'
-export const titleOf = (card: { title: string }): string => card.title.trim() || UNTITLED
 
 /** "Card: Surface code basics" / "Board: main". */
 export function scopeLabel(scope: Pick<AiScope, 'branchName' | 'card'>): string {
-  return scope.card ? `Card: ${titleOf(scope.card)}` : `Board: ${scope.branchName}`
+  return scope.card ? `Card: ${cardTitleText(scope.card.title)}` : `Board: ${scope.branchName}`
 }
 
 export function sameScope(a: AiScope | undefined, b: AiScope | undefined): boolean {

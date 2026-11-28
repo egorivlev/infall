@@ -10,6 +10,7 @@ import { markedParts, pdfResultText, pdfResults, snippetAround } from './searchP
 import type { PdfResult } from './searchPdf'
 import { useDismiss } from './useDismiss'
 import { useOnBoard } from './useOnBoard'
+import { isUntitled } from '../page/cardTitle'
 import { TitleText } from '../page/TitleText'
 
 const HINT = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'
@@ -153,7 +154,7 @@ export function SearchBox() {
                   onMouseEnter={() => setActive(i)}
                   onClick={() => choose(c.id)}
                 >
-                  <span className={`q-search__title${c.title ? '' : ' q-search__title--empty'}`}>{c.title ? <TitleText title={c.title} /> : 'Untitled'}</span>
+                  <span className={`q-search__title${isUntitled(c.title) ? ' q-search__title--empty' : ''}`}><TitleText title={c.title} /></span>
                   {c.summary && <span className="q-search__sum">{c.summary}</span>}
                 </li>
               ))}

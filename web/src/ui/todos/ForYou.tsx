@@ -8,7 +8,8 @@ import { firstName, memberName } from '../page/people'
 import { initials } from '../shell/initials'
 import { useDelayedFlag } from '../shell/useDelayedFlag'
 import { MentionSnippet } from './MentionSnippet'
-import { cardWords, useOpenMention } from './openMention'
+import { CardWords } from './CardWords'
+import { useOpenMention } from './openMention'
 import { TodoTabs } from './TodoTabs'
 import './todos.css'
 
@@ -77,7 +78,6 @@ export function ForYou({ me }: { me: Member }) {
           {snap.items.map((item) => {
             const author = memberName(people, item.author)
             const who = people.find((m) => m.id === item.author)
-            const where = cardWords(item.card, board.cards)
             return (
               <li key={item.comment}>
                 <button type="button" className={item.seen ? 'qf-item' : 'qf-item is-new'} onClick={() => open(item)}>
@@ -86,7 +86,7 @@ export function ForYou({ me }: { me: Member }) {
                   </span>
                   <span className="qf-item__text">
                     <span className="qf-item__line">
-                      <b>{firstName(author.name)}</b> mentioned you on {where}
+                      <b>{firstName(author.name)}</b> mentioned you on <CardWords card={item.card} cards={board.cards} />
                     </span>
                     <MentionSnippet snippet={item.snippet} className="qf-item__snippet" />
                     <span className="qf-item__when">{formatWhen(item.at)}</span>

@@ -5,7 +5,8 @@ import { forYou, useBoard, useMembers } from '../../lib'
 import type { ForYouItem } from '../../lib'
 import { firstName, memberName } from '../page/people'
 import { MentionSnippet } from '../todos/MentionSnippet'
-import { cardWords, useOpenMention } from '../todos/openMention'
+import { CardWords } from '../todos/CardWords'
+import { useOpenMention } from '../todos/openMention'
 
 export const NOTICE_MS = 8000
 
@@ -35,7 +36,7 @@ export function MentionNotice() {
           onBlur={() => setHeld(false)}
         >
           <span className="q-notice__text">
-            <b>{firstName(memberName(people, item.author).name)}</b> mentioned you on {cardWords(item.card, cards)}.
+            <b>{firstName(memberName(people, item.author).name)}</b> mentioned you on <CardWords card={item.card} cards={cards} />.
             <MentionSnippet snippet={item.snippet} className="q-notice__snippet" />
           </span>
           <button
