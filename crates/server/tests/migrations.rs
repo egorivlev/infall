@@ -189,6 +189,13 @@ fn a_file_of_every_released_schema_version_upgrades_and_keeps_everything() {
                     assert_eq!(row.pop(), Some(Cell::Null), "v{old}");
                 }
             }
+            if table == "suggestions" {
+                // Version 9 added `payload` (null) and `held` (0) to every Suggestion there was.
+                for row in &mut after {
+                    assert_eq!(row.pop(), Some(Cell::Integer(0)), "v{old}");
+                    assert_eq!(row.pop(), Some(Cell::Null), "v{old}");
+                }
+            }
             assert_eq!(&after, before, "v{old}: {table}");
             let used = [
                 "members",
@@ -257,6 +264,95 @@ fn a_file_of_every_released_schema_version_upgrades_and_keeps_everything() {
         drop(store);
         assert_eq!(rows(&db), again_rows);
     }
+}
+
+/// The columns of `suggestions`, in order.
+fn suggestion_columns(db: &Path) -> Vec<String> {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT name FROM pragma_table_info('suggestions')")
+        .unwrap();
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn a_file_of_schema_version_8_gains_the_payload_and_held_of_suggestions() {
+    // A version 8 file: the version 7 fixture as the M19 build left it (version 8 only
+    // added the PDF tables, which this build also makes), without `payload` and `held`.
+    let dir = tempfile::tempdir().unwrap();
+    let db = copy_of("v7.sqlite", dir.path());
+    drop(SqliteStore::open(&db).unwrap());
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE suggestions DROP COLUMN held;
+             ALTER TABLE suggestions DROP COLUMN payload;
+             PRAGMA user_version = 8;",
+        )
+        .unwrap();
+    }
+    assert_eq!(version(&db), 8);
+    let columns = suggestion_columns(&db);
+    assert!(!columns.contains(&"payload".to_string()));
+    assert!(!columns.contains(&"held".to_string()));
+    let before = rows(&db);
+    let pending: usize = before
+        .iter()
+        .find(|(t, _)| t == "suggestions")
+        .map_or(0, |(_, r)| r.len());
+    assert!(pending > 0, "the fixture holds Suggestions");
+
+    let store = SqliteStore::open(&db).unwrap();
+    assert_eq!(version(&db), SCHEMA_VERSION);
+    assert!(!migration_copy_path(&db, 8).exists());
+    let columns = suggestion_columns(&db);
+    assert_eq!(columns[columns.len() - 2..], ["payload", "held"]);
+    for (table, rows_before) in &before {
+        let mut after = rows(&db).into_iter().find(|(t, _)| t == table).unwrap().1;
+        if table == "suggestions" {
+            for row in &mut after {
+                assert_eq!(row.pop(), Some(Cell::Integer(0)), "not held");
+                assert_eq!(row.pop(), Some(Cell::Null));
+            }
+        }
+        assert_eq!(&after, rows_before, "{table}");
+    }
+
+    // The upgraded file stores and reads the new kinds.
+    let main = store.load_workspace().unwrap().unwrap();
+    let branch = main.branch_by_name("main").unwrap().id();
+    let member = store.members().unwrap()[0].id;
+    let card = uuid::Uuid::new_v4();
+    let block = infall_server::store::SuggestionRecord {
+        id: uuid::Uuid::new_v4(),
+        branch,
+        kind: infall_server::store::SuggestionKind::Block,
+        card: Some(card),
+        source: None,
+        connection: None,
+        new_card: None,
+        block: Some(infall_server::store::SuggestedBlock {
+            action: infall_server::store::BlockAction::Replace,
+            text: "New\ntext".into(),
+            target: Some(uuid::Uuid::new_v4()),
+            base: Some("Old".into()),
+        }),
+        reason: "r".into(),
+        created_by: member,
+        model: None,
+        created_at: 1,
+        state: infall_server::store::SuggestionState::Pending,
+        decided_by: None,
+        decided_at: None,
+        held: true,
+    };
+    store.insert_suggestion(&block).unwrap();
+    drop(store);
+    let store = SqliteStore::open(&db).unwrap();
+    assert_eq!(store.suggestion(block.id).unwrap(), Some(block));
 }
 
 #[test]

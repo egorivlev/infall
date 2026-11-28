@@ -49,6 +49,10 @@ struct Small {
     replica: String,
     cavity: String,
     deleted: String,
+    frame: String,
+    /// The two text Blocks of `spin`'s Page: "# Overview" (first), then the energy.
+    overview: String,
+    energy: String,
 }
 
 /// Three live Cards and a deleted one; a Frame around `spin` and `replica`; a Page on
@@ -175,6 +179,9 @@ async fn small_board(w: &World) -> Small {
         replica: replica.clone(),
         cavity: cavity.clone(),
         deleted: deleted.clone(),
+        frame: frame.clone(),
+        overview: b1.clone(),
+        energy: b2.clone(),
     }
 }
 
@@ -342,12 +349,12 @@ async fn malformed_and_oversized_messages_are_refused_as_json_rpc_errors() {
 }
 
 #[tokio::test]
-async fn tools_list_gives_the_eight_tools_with_schemas_and_annotations() {
+async fn tools_list_gives_the_ten_tools_with_schemas_and_annotations() {
     let w = world().await;
     let res = w.app.rpc(&w.token, "tools/list", json!({})).await;
     assert_eq!(res.status, StatusCode::OK);
     let tools = res.body["result"]["tools"].as_array().unwrap();
-    let expected: [(&str, &[&str], &[&str], bool); 8] = [
+    let expected: [(&str, &[&str], &[&str], bool); 10] = [
         ("list_branches", &[], &[], true),
         ("list_cards", &["branch", "query", "frame"], &[], true),
         ("get_card", &["branch", "card"], &["card"], true),
@@ -366,6 +373,30 @@ async fn tools_list_gives_the_eight_tools_with_schemas_and_annotations() {
             "suggest_connection",
             &["branch", "from", "to", "kind", "label", "reason", "model"],
             &["from", "to", "reason"],
+            false,
+        ),
+        (
+            "suggest_card",
+            &[
+                "branch",
+                "title",
+                "summary",
+                "status",
+                "frame",
+                "text",
+                "related_to",
+                "reason",
+                "model",
+            ],
+            &["title", "reason"],
+            false,
+        ),
+        (
+            "suggest_block",
+            &[
+                "branch", "card", "text", "replace", "after", "reason", "model",
+            ],
+            &["card", "text", "reason"],
             false,
         ),
     ];
@@ -401,6 +432,22 @@ async fn tools_list_gives_the_eight_tools_with_schemas_and_annotations() {
     assert_eq!(
         tools[7]["inputSchema"]["properties"]["kind"]["enum"],
         json!(["related", "directed", "contradicts"])
+    );
+    assert_eq!(
+        tools[8]["inputSchema"]["properties"]["status"]["enum"],
+        json!(["idea", "reading", "understood", "open_question", "dead_end"])
+    );
+    // What a model must be told about the text it proposes.
+    for tool in &tools[8..] {
+        let description = tool["description"].as_str().unwrap();
+        assert!(description.contains("Markdown"), "{}", tool["name"]);
+        assert!(description.contains("TeX"), "{}", tool["name"]);
+    }
+    let block = tools[9]["description"].as_str().unwrap();
+    assert!(block.contains("only to correct or rewrite it"), "{block}");
+    assert!(
+        block.contains("never to remove what a Member wrote"),
+        "{block}"
     );
 }
 
@@ -517,6 +564,8 @@ async fn a_bad_tool_call_is_a_protocol_error_but_bad_arguments_are_a_tool_error(
         "list_suggestions",
         "suggest_source",
         "suggest_connection",
+        "suggest_card",
+        "suggest_block",
     ] {
         let got = w
             .app
@@ -524,7 +573,7 @@ async fn a_bad_tool_call_is_a_protocol_error_but_bad_arguments_are_a_tool_error(
                 &w.token,
                 tool,
                 json!({ "branch": "nowhere", "card": s.spin, "from": s.spin, "to": s.replica,
-                        "doi": "10.1/x", "reason": "r" }),
+                        "doi": "10.1/x", "title": "New", "text": "Text", "reason": "r" }),
             )
             .await;
         assert_eq!(
@@ -669,6 +718,15 @@ async fn the_read_tools_describe_a_small_board() {
             "# Overview\n\nThe energy is $H = -\\sum J_{ij} s_i s_j$."
         );
         assert_eq!(
+            card["blocks"],
+            json!([
+                { "id": s.overview, "type": "text", "text": "# Overview", "ai": false },
+                { "id": s.energy, "type": "text",
+                  "text": "The energy is $H = -\\sum J_{ij} s_i s_j$.", "ai": false },
+            ])
+        );
+        assert!(card.get("blocks_truncated").is_none());
+        assert_eq!(
             card["sources"],
             json!([{
                 "title": "Solvable Model of a Spin-Glass",
@@ -713,6 +771,7 @@ async fn the_read_tools_describe_a_small_board() {
             ]
         );
         assert_eq!(replica["page"], "");
+        assert_eq!(replica["blocks"], json!([]));
         let cavity = w
             .app
             .tool_ok(&w.token, "get_card", json!({ "card": s.cavity }))
@@ -865,6 +924,14 @@ async fn long_lists_and_pages_are_cut_and_flagged() {
     assert_eq!(page.chars().count(), 20_001);
     assert!(page.starts_with("aaaa"));
     assert!(page.ends_with("c…"));
+    // The Blocks' text: the first two fit in 20 000 characters, the third would pass it.
+    let listed_blocks = card["blocks"].as_array().unwrap();
+    assert_eq!(listed_blocks.len(), 3);
+    assert_eq!(listed_blocks[0]["text"], "a".repeat(9_000));
+    assert_eq!(listed_blocks[1]["text"], "b".repeat(9_000));
+    assert!(listed_blocks[2].get("text").is_none());
+    assert_eq!(listed_blocks[2]["type"], "text");
+    assert_eq!(card["blocks_truncated"], true);
     assert_eq!(listed["cards"][0]["blocks"], 0);
     let listed = w
         .app
@@ -1379,6 +1446,487 @@ async fn a_branch_holds_at_most_100_pending_suggestions() {
     assert_eq!(res.status, StatusCode::OK);
 }
 
+#[tokio::test]
+async fn get_card_lists_the_blocks_of_the_page_with_their_ids() {
+    let w = world().await;
+    let s = small_board(&w).await;
+    let (visual, run, pinned, untyped, gone) = (new_id(), new_id(), new_id(), new_id(), new_id());
+    w.app
+        .ops(
+            &w.admin,
+            &w.main,
+            json!([
+                create(
+                    &visual,
+                    "Block",
+                    json!({
+                        "card": reference(&s.spin), "type": text("visual"), "order": text("c"),
+                        "text": text("<canvas></canvas>"), "title": text("Phase diagram")
+                    })
+                ),
+                create(
+                    &run,
+                    "Block",
+                    json!({
+                        "card": reference(&s.spin), "type": text("run"), "order": text("d"),
+                        "text": text("print(1)")
+                    })
+                ),
+                create(
+                    &pinned,
+                    "Block",
+                    json!({
+                        "card": reference(&s.spin), "type": text("text"), "order": text("e"),
+                        "text": text("From an AI."), "ai_model": text("m"),
+                        "ai_pinned_by": text(&new_id()), "ai_pinned_at": float(1.0)
+                    })
+                ),
+                create(
+                    &untyped,
+                    "Block",
+                    json!({
+                        "card": reference(&s.spin), "order": text("f"), "text": text("No type.")
+                    })
+                ),
+                create(
+                    &gone,
+                    "Block",
+                    json!({
+                        "card": reference(&s.spin), "type": text("text"), "order": text("g"),
+                        "text": text("Deleted.")
+                    })
+                ),
+                delete_op(&gone),
+            ]),
+        )
+        .await;
+    let card = w
+        .app
+        .tool_ok(&w.token, "get_card", json!({ "card": s.spin }))
+        .await;
+    assert_eq!(
+        card["blocks"],
+        json!([
+            { "id": s.overview, "type": "text", "text": "# Overview", "ai": false },
+            { "id": s.energy, "type": "text",
+              "text": "The energy is $H = -\\sum J_{ij} s_i s_j$.", "ai": false },
+            { "id": visual, "type": "visual", "ai": false },
+            { "id": run, "type": "run", "ai": false },
+            { "id": pinned, "type": "text", "text": "From an AI.", "ai": true },
+            { "id": untyped, "type": "text", "text": "No type.", "ai": false },
+        ])
+    );
+    assert!(card.get("blocks_truncated").is_none());
+    // The Page is as it was: Visuals and Runs are rendered there.
+    assert!(card["page"].as_str().unwrap().contains("<canvas></canvas>"));
+}
+
+#[tokio::test]
+async fn suggest_card_makes_a_pending_suggestion_of_a_new_card() {
+    for store in [
+        Arc::new(MemoryStore::new()) as Arc<dyn Store>,
+        Arc::new(SqliteStore::open_in_memory().unwrap()),
+    ] {
+        let w = world_on(store).await;
+        let s = small_board(&w).await;
+        w.app.clock.advance(1_000);
+        let made = w
+            .app
+            .tool_ok(
+                &w.token,
+                "suggest_card",
+                json!({
+                    "title": "  Parisi solution ",
+                    "summary": " Full replica symmetry breaking ",
+                    "status": "open_question",
+                    "frame": " mean FIELD ",
+                    "text": "## RSB\r\n\r\nThe order parameter $q(x)$.\r\tIndented.\n",
+                    "related_to": s.replica,
+                    "reason": "The replica trick leads to it.",
+                    "model": "claude-test"
+                }),
+            )
+            .await;
+        let id = made["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            made,
+            json!({ "id": id, "state": "pending", "note": "A Member will review this Suggestion." })
+        );
+        let list = suggestions(&w, &w.main).await;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["kind"], "card");
+        assert!(list[0].get("card").is_none());
+        assert!(list[0].get("block").is_none());
+        assert!(list[0].get("source").is_none());
+        assert_eq!(
+            list[0]["new_card"],
+            json!({
+                "title": "Parisi solution",
+                "summary": "Full replica symmetry breaking",
+                "status": "open_question",
+                "frame": s.frame,
+                "text": "## RSB\n\nThe order parameter $q(x)$.\n\tIndented.",
+                "related_to": s.replica
+            })
+        );
+        assert_eq!(list[0]["model"], "claude-test");
+        assert_eq!(list[0]["created_at"], START + 1_000);
+        assert_eq!(
+            w.app.tool_ok(&w.token, "list_suggestions", json!({})).await,
+            json!([{
+                "id": id,
+                "kind": "card",
+                "summary": "Add the Card \"Parisi solution\" in the Frame \"Mean field\", connected to Card \"Replica trick\"",
+                "reason": "The replica trick leads to it."
+            }])
+        );
+
+        // The same title, ignoring case and spaces, is the same Suggestion.
+        let again = w
+            .app
+            .tool_ok(
+                &w.token,
+                "suggest_card",
+                json!({ "title": "PARISI SOLUTION", "reason": "Again." }),
+            )
+            .await;
+        assert_eq!(again["id"], id);
+        // Only a title and a reason are needed; absent fields are left out.
+        w.app.clock.advance(1_000);
+        let plain = w
+            .app
+            .tool_ok(
+                &w.token,
+                "suggest_card",
+                json!({ "title": "TAP equations", "text": "  ", "reason": "Missing." }),
+            )
+            .await;
+        assert_ne!(plain["id"], id);
+        let list = suggestions(&w, &w.main).await;
+        assert_eq!(list[0]["new_card"], json!({ "title": "TAP equations" }));
+        let listed = w.app.tool_ok(&w.token, "list_suggestions", json!({})).await;
+        assert_eq!(listed[0]["summary"], "Add the Card \"TAP equations\"");
+    }
+}
+
+#[tokio::test]
+async fn suggest_card_refuses_what_the_rules_refuse() {
+    let w = world().await;
+    let s = small_board(&w).await;
+    let card = |change: Value| {
+        let mut args = json!({ "title": "New idea", "reason": "A reason." });
+        for (k, v) in change.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    let cases: Vec<(Value, String)> = vec![
+        (
+            card(json!({ "title": " spin GLASSES " })),
+            format!(
+                "A Card titled \"Spin glasses\" is already on this Branch (id {}).",
+                s.spin
+            ),
+        ),
+        (card(json!({ "title": "  " })), "`title` is required".into()),
+        (
+            card(json!({ "title": "x".repeat(501) })),
+            "`title` may be at most 500 characters.".into(),
+        ),
+        (
+            card(json!({ "title": "two\nlines" })),
+            "`title` must be one line".into(),
+        ),
+        (
+            card(json!({ "summary": "x".repeat(501) })),
+            "`summary` may be at most 500 characters.".into(),
+        ),
+        (
+            card(json!({ "summary": "a\nb" })),
+            "`summary` must be one line".into(),
+        ),
+        (
+            card(json!({ "status": "done" })),
+            "`status` must be one of idea, reading, understood, open_question or dead_end".into(),
+        ),
+        (
+            card(json!({ "frame": "Nowhere" })),
+            "There is no Frame titled \"Nowhere\" on this Branch.".into(),
+        ),
+        (
+            card(json!({ "related_to": s.deleted })),
+            "There is no Card with id".into(),
+        ),
+        (
+            card(json!({ "related_to": new_id() })),
+            "There is no Card with id".into(),
+        ),
+        (
+            card(json!({ "text": "x".repeat(20_001) })),
+            "`text` may be at most 20000 characters.".into(),
+        ),
+        (
+            card(json!({ "text": "bell\u{7}" })),
+            "`text` may hold line breaks and tabs but no other control characters.".into(),
+        ),
+        (card(json!({ "reason": "" })), "`reason` is required".into()),
+        (
+            card(json!({ "model": "m".repeat(81) })),
+            "`model` may be at most 80".into(),
+        ),
+        (
+            card(json!({ "title": 5 })),
+            "`title` must be a string.".into(),
+        ),
+        (json!({ "reason": "r" }), "`title` is required.".into()),
+    ];
+    for (arguments, sentence) in cases {
+        let got = w
+            .app
+            .tool_err(&w.token, "suggest_card", arguments.clone())
+            .await;
+        assert!(got.starts_with(&sentence), "{arguments}: {got}");
+    }
+    // The title of a deleted Card is free again; the limits themselves are fine.
+    w.app
+        .tool_ok(
+            &w.token,
+            "suggest_card",
+            card(json!({ "title": "Deleted spin card", "text": "é".repeat(20_000) })),
+        )
+        .await;
+    assert_eq!(suggestions(&w, &w.main).await.len(), 1);
+}
+
+#[tokio::test]
+async fn suggest_block_proposes_an_added_or_a_rewritten_block() {
+    for store in [
+        Arc::new(MemoryStore::new()) as Arc<dyn Store>,
+        Arc::new(SqliteStore::open_in_memory().unwrap()),
+    ] {
+        let w = world_on(store).await;
+        let s = small_board(&w).await;
+        let added = w
+            .app
+            .tool_ok(
+                &w.token,
+                "suggest_block",
+                json!({ "card": s.spin, "text": "The Edwards–Anderson order parameter.\r\n",
+                        "after": s.overview, "reason": "It is missing." }),
+            )
+            .await;
+        let list = suggestions(&w, &w.main).await;
+        assert_eq!(list[0]["id"], added["id"]);
+        assert_eq!(list[0]["kind"], "block");
+        assert_eq!(list[0]["card"], s.spin);
+        assert!(list[0].get("new_card").is_none());
+        assert_eq!(
+            list[0]["block"],
+            json!({ "action": "add", "text": "The Edwards–Anderson order parameter.",
+                    "target": s.overview })
+        );
+        w.app.clock.advance(1_000);
+        let at_end = w
+            .app
+            .tool_ok(
+                &w.token,
+                "suggest_block",
+                json!({ "card": s.spin, "text": "A closing remark.", "reason": "Summary." }),
+            )
+            .await;
+        assert_eq!(
+            suggestions(&w, &w.main).await[0]["block"],
+            json!({ "action": "add", "text": "A closing remark." })
+        );
+        w.app.clock.advance(1_000);
+        let rewritten = w
+            .app
+            .tool_ok(
+                &w.token,
+                "suggest_block",
+                json!({ "card": s.spin, "text": "The energy is $H = -\\sum_{i<j} J_{ij} s_i s_j$.",
+                        "replace": s.energy, "reason": "Each pair once." }),
+            )
+            .await;
+        let list = suggestions(&w, &w.main).await;
+        assert_eq!(list[0]["id"], rewritten["id"]);
+        assert_eq!(
+            list[0]["block"],
+            json!({
+                "action": "replace",
+                "text": "The energy is $H = -\\sum_{i<j} J_{ij} s_i s_j$.",
+                "target": s.energy,
+                "base": "The energy is $H = -\\sum J_{ij} s_i s_j$."
+            })
+        );
+        let listed = w.app.tool_ok(&w.token, "list_suggestions", json!({})).await;
+        assert_eq!(
+            listed[0]["summary"],
+            "Rewrite a Block on the Page of Card \"Spin glasses\": \"The energy is $H = -\\sum_{i<j} J_{ij} s_i s_j$.\""
+        );
+        assert_eq!(
+            listed[1]["summary"],
+            "Add a Block at the end of the Page of Card \"Spin glasses\": \"A closing remark.\""
+        );
+        assert_eq!(
+            listed[2]["summary"],
+            "Add a Block to the Page of Card \"Spin glasses\": \"The Edwards–Anderson order parameter.\""
+        );
+
+        // The same Card, action, target and text is the same Suggestion; anything else is not.
+        for (arguments, same) in [
+            (
+                json!({ "card": s.spin, "text": "The Edwards–Anderson order parameter.",
+                     "after": s.overview, "reason": "Again." }),
+                &added,
+            ),
+            (
+                json!({ "card": s.spin, "text": "A closing remark.", "reason": "Again." }),
+                &at_end,
+            ),
+        ] {
+            let again = w.app.tool_ok(&w.token, "suggest_block", arguments).await;
+            assert_eq!(again["id"], same["id"]);
+        }
+        let elsewhere = w
+            .app
+            .tool_ok(
+                &w.token,
+                "suggest_block",
+                json!({ "card": s.spin, "text": "A closing remark.", "after": s.energy,
+                        "reason": "Elsewhere." }),
+            )
+            .await;
+        assert_ne!(elsewhere["id"], at_end["id"]);
+        assert_eq!(suggestions(&w, &w.main).await.len(), 4);
+    }
+}
+
+#[tokio::test]
+async fn suggest_block_refuses_what_the_rules_refuse() {
+    let w = world().await;
+    let s = small_board(&w).await;
+    let (visual, other, gone, huge) = (new_id(), new_id(), new_id(), new_id());
+    w.app
+        .ops(
+            &w.admin,
+            &w.main,
+            json!([
+                create(
+                    &visual,
+                    "Block",
+                    json!({
+                        "card": reference(&s.spin), "type": text("visual"), "order": text("c"),
+                        "text": text("<p>hi</p>")
+                    })
+                ),
+                create(
+                    &other,
+                    "Block",
+                    json!({
+                        "card": reference(&s.replica), "type": text("text"), "order": text("a"),
+                        "text": text("Not on spin.")
+                    })
+                ),
+                create(
+                    &gone,
+                    "Block",
+                    json!({
+                        "card": reference(&s.spin), "type": text("text"), "order": text("d"),
+                        "text": text("Deleted.")
+                    })
+                ),
+                create(
+                    &huge,
+                    "Block",
+                    json!({
+                        "card": reference(&s.spin), "type": text("text"), "order": text("e"),
+                        "text": text(&"x".repeat(20_001))
+                    })
+                ),
+                delete_op(&gone),
+            ]),
+        )
+        .await;
+    let block = |change: Value| {
+        let mut args = json!({ "card": s.spin, "text": "New text.", "reason": "A reason." });
+        for (k, v) in change.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    };
+    let no_block = |id: &str| {
+        format!(
+            "There is no Block with id \"{id}\" on the Page of this Card. Use get_card to find Block ids."
+        )
+    };
+    let cases: Vec<(Value, String)> = vec![
+        (block(json!({ "card": s.deleted })), "There is no Card with id".into()),
+        (block(json!({ "card": new_id() })), "There is no Card with id".into()),
+        (block(json!({ "text": " \n " })), "`text` is required".into()),
+        (block(json!({ "text": "x".repeat(20_001) })), "`text` may be at most 20000 characters.".into()),
+        (block(json!({ "text": "nul\u{0}" })), "`text` may hold line breaks and tabs but no other control characters.".into()),
+        (
+            block(json!({ "replace": s.energy, "after": s.overview })),
+            "Give `replace` or `after`, not both.".into(),
+        ),
+        (block(json!({ "replace": other })), no_block(&other)),
+        (block(json!({ "replace": gone })), no_block(&gone)),
+        (block(json!({ "replace": s.spin })), no_block(&s.spin)),
+        (block(json!({ "replace": "nonsense" })), no_block("nonsense")),
+        (block(json!({ "after": other })), no_block(&other)),
+        (block(json!({ "after": gone })), no_block(&gone)),
+        (
+            block(json!({ "replace": visual })),
+            "Only a text Block can be rewritten; this one is a visual Block. Propose an added Block instead.".into(),
+        ),
+        (
+            block(json!({ "replace": huge })),
+            "This Block's text is longer than 20000 characters, too long to rewrite here. Propose an added Block instead.".into(),
+        ),
+        (
+            block(json!({ "replace": s.energy, "text": "The energy is $H = -\\sum J_{ij} s_i s_j$.\r\n" })),
+            "The proposed `text` is the same as the Block's text now.".into(),
+        ),
+        (block(json!({ "reason": "a\nb" })), "`reason` must be one line".into()),
+        (json!({ "card": s.spin, "reason": "r" }), "`text` is required.".into()),
+        (json!({ "text": "t", "reason": "r" }), "`card` is required.".into()),
+    ];
+    for (arguments, sentence) in cases {
+        let got = w
+            .app
+            .tool_err(&w.token, "suggest_block", arguments.clone())
+            .await;
+        assert!(got.starts_with(&sentence), "{arguments}: {got}");
+    }
+    assert!(
+        suggestions(&w, &w.main).await.is_empty(),
+        "nothing was stored"
+    );
+    // A Block of unset type is a text Block.
+    let untyped = new_id();
+    w.app
+        .ops(
+            &w.admin,
+            &w.main,
+            json!([create(
+                &untyped,
+                "Block",
+                json!({
+                    "card": reference(&s.spin), "order": text("f"), "text": text("Plain.")
+                })
+            )]),
+        )
+        .await;
+    w.app
+        .tool_ok(
+            &w.token,
+            "suggest_block",
+            block(json!({ "replace": untyped })),
+        )
+        .await;
+}
+
 // ---------------------------------------------------------------- tools never change the Workspace
 
 #[tokio::test]
@@ -1434,6 +1982,30 @@ async fn no_tool_call_changes_the_workspace() {
                 json!({ "from": s.spin, "to": s.spin, "reason": "r" }),
             ),
             ("suggest_connection", json!({ "from": 1, "to": 2 })),
+            (
+                "suggest_card",
+                json!({ "title": "Parisi solution", "frame": "Mean field", "text": "RSB.",
+                        "related_to": s.spin, "reason": "Because." }),
+            ),
+            (
+                "suggest_card",
+                json!({ "title": "spin GLASSES", "reason": "Already there." }),
+            ),
+            (
+                "suggest_block",
+                json!({ "card": s.spin, "text": "More.", "after": s.overview,
+                        "reason": "Because." }),
+            ),
+            (
+                "suggest_block",
+                json!({ "card": s.spin, "text": "Better.", "replace": s.energy,
+                        "reason": "Because." }),
+            ),
+            (
+                "suggest_block",
+                json!({ "card": s.spin, "text": "x", "replace": s.energy, "after": s.overview,
+                        "reason": "r" }),
+            ),
             ("list_suggestions", json!({})),
             ("list_cards", json!({ "branch": "nowhere" })),
         ];
@@ -1460,8 +2032,8 @@ async fn no_tool_call_changes_the_workspace() {
             w.app.get("/api/branches", Some(&w.admin)).await.text,
             branches
         );
-        // The two that succeeded did make Suggestions — and only those.
-        assert_eq!(suggestions(&w, &w.main).await.len(), 2);
+        // The five that succeeded did make Suggestions — and only those.
+        assert_eq!(suggestions(&w, &w.main).await.len(), 5);
     }
 }
 

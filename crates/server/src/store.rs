@@ -168,6 +168,10 @@ pub struct AccessTokenRecord {
 pub enum SuggestionKind {
     Source,
     Connection,
+    /// A new Card (contract §21).
+    Card,
+    /// A new text Block, or new text for one, on a Card's Page (contract §21).
+    Block,
 }
 
 impl SuggestionKind {
@@ -175,6 +179,8 @@ impl SuggestionKind {
         match self {
             SuggestionKind::Source => "source",
             SuggestionKind::Connection => "connection",
+            SuggestionKind::Card => "card",
+            SuggestionKind::Block => "block",
         }
     }
 
@@ -182,6 +188,8 @@ impl SuggestionKind {
         match s {
             "source" => Some(SuggestionKind::Source),
             "connection" => Some(SuggestionKind::Connection),
+            "card" => Some(SuggestionKind::Card),
+            "block" => Some(SuggestionKind::Block),
             _ => None,
         }
     }
@@ -241,19 +249,64 @@ pub struct SuggestedConnection {
     pub label: Option<String>,
 }
 
-/// A stored Suggestion (contract §12); this is also its JSON shape.
+/// The Card a Suggestion of kind `card` proposes (contract §21).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuggestedCard {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// `idea`, `reading`, `understood`, `open_question` or `dead_end`; absent: `idea`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// The Frame it goes inside, by id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<Uuid>,
+    /// The Markdown of a first text Block of its Page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The Card it goes next to, joined to it by a `related` Connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_to: Option<Uuid>,
+}
+
+/// What a Suggestion of kind `block` does to a Page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockAction {
+    Add,
+    Replace,
+}
+
+/// The Page text a Suggestion of kind `block` proposes (contract §21).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuggestedBlock {
+    pub action: BlockAction,
+    pub text: String,
+    /// Add: the Block it goes after (absent: at the end); replace: the Block it rewrites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Uuid>,
+    /// Replace only: that Block's text when the Suggestion was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+}
+
+/// A stored Suggestion (contract §12, §21); this is also its JSON shape.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SuggestionRecord {
     pub id: Uuid,
     pub branch: BranchId,
     pub kind: SuggestionKind,
-    /// Kind `source`: the Card to attach to.
+    /// Kind `source`: the Card to attach to; kind `block`: the Card whose Page it changes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub card: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<SuggestedSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connection: Option<SuggestedConnection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_card: Option<SuggestedCard>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block: Option<SuggestedBlock>,
     pub reason: String,
     /// The Member whose access token proposed it.
     pub created_by: MemberId,
@@ -265,6 +318,9 @@ pub struct SuggestionRecord {
     pub decided_by: Option<MemberId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decided_at: Option<i64>,
+    /// Seen only by `created_by` until they share it (contract §22); `held: true` in JSON.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 /// A Member's OpenRouter key as it is kept: sealed, never in the clear (contract §14).
@@ -398,6 +454,9 @@ pub trait Store: Send + Sync + 'static {
         to: SuggestionState,
         decided: Option<(MemberId, i64)>,
     ) -> StoreResult<bool>;
+    /// Makes a held pending Suggestion no longer held (contract §22); false, and nothing
+    /// changed, if it is not held or not pending.
+    fn share_suggestion(&self, id: Uuid) -> StoreResult<bool>;
     /// Atomically saves the Workspace (as `save_workspace`) and marks a pending Suggestion accepted;
     /// false, and nothing written, if the Suggestion is not pending.
     fn save_workspace_accepting(
@@ -537,7 +596,7 @@ fn unsupported() -> StoreError {
 // ---------------------------------------------------------------- SQLite
 
 /// The schema version this binary writes; kept in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE members (
@@ -724,6 +783,14 @@ CREATE TABLE pdf_text (
 );
 ";
 
+/// M20 (contract §21): what a Suggestion of kind `card` or `block` proposes, as the JSON of
+/// its `new_card` or `block`; null for the other kinds, which keep their own columns. M21
+/// (contract §22): whether only its creator sees it.
+const SCHEMA_V9: &str = "
+ALTER TABLE suggestions ADD COLUMN payload TEXT;
+ALTER TABLE suggestions ADD COLUMN held INTEGER NOT NULL DEFAULT 0;
+";
+
 /// The setting that changes whenever a Workspace file replaces the Research Content
 /// (`import_prepared`). A server that read the Workspace before such a change refuses to
 /// write it over the new one (see `SqliteStore::check_epoch`).
@@ -752,6 +819,8 @@ const MIGRATIONS: &[Step] = &[
     Step::Sql(SCHEMA_V7),
     // Version 8: M19, PDFs on Sources.
     Step::Sql(SCHEMA_V8),
+    // Version 9: M20, Suggestions of new Cards and of Page text; M21, held Suggestions.
+    Step::Sql(SCHEMA_V9),
 ];
 
 /// The SQLite store: one connection behind a mutex.
@@ -1204,7 +1273,7 @@ fn token_row(r: &Row<'_>) -> rusqlite::Result<AccessTokenRecord> {
 
 const SUGGESTION_COLS: &str = "id, branch, kind, card, source_url, source_doi, source_title, \
      source_authors, source_year, conn_from, conn_to, conn_kind, conn_label, reason, \
-     created_by, model, created_at, state, decided_by, decided_at";
+     created_by, model, created_at, state, decided_by, decided_at, payload, held";
 
 fn bad_text(what: &str, s: &str) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(
@@ -1244,6 +1313,12 @@ fn suggestion_row(r: &Row<'_>) -> rusqlite::Result<SuggestionRecord> {
         }),
         _ => None,
     };
+    let payload: Option<String> = r.get(20)?;
+    let (new_card, block) = match (kind, payload.as_deref()) {
+        (SuggestionKind::Card, Some(json)) => (Some(payload_of(json)?), None),
+        (SuggestionKind::Block, Some(json)) => (None, Some(payload_of(json)?)),
+        _ => (None, None),
+    };
     Ok(SuggestionRecord {
         id: parse_uuid(&r.get::<_, String>(0)?)?,
         branch: BranchId(parse_uuid(&r.get::<_, String>(1)?)?),
@@ -1251,6 +1326,8 @@ fn suggestion_row(r: &Row<'_>) -> rusqlite::Result<SuggestionRecord> {
         card: opt_uuid(r.get(3)?)?,
         source,
         connection,
+        new_card,
+        block,
         reason: r.get(13)?,
         created_by: MemberId(parse_uuid(&r.get::<_, String>(14)?)?),
         model: r.get(15)?,
@@ -1258,7 +1335,26 @@ fn suggestion_row(r: &Row<'_>) -> rusqlite::Result<SuggestionRecord> {
         state,
         decided_by: opt_uuid(r.get(18)?)?.map(MemberId),
         decided_at: r.get(19)?,
+        held: r.get::<_, i64>(21)? != 0,
     })
+}
+
+/// The `payload` column of a Suggestion read back.
+fn payload_of<T: serde::de::DeserializeOwned>(json: &str) -> rusqlite::Result<T> {
+    serde_json::from_str(json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(20, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+/// The `payload` column of a Suggestion to store: the JSON of `new_card` or `block`.
+fn payload_json(s: &SuggestionRecord) -> StoreResult<Option<String>> {
+    let json = match (&s.new_card, &s.block) {
+        (Some(card), _) => serde_json::to_string(card),
+        (None, Some(block)) => serde_json::to_string(block),
+        (None, None) => return Ok(None),
+    };
+    json.map(Some)
+        .map_err(|e| StoreError::Backend(format!("a Suggestion could not be written: {e}")))
 }
 
 /// Marks a Suggestion decided (or pending again) if it is in state `from`.
@@ -1816,6 +1912,11 @@ impl Store for SqliteStore {
         tx.execute("DELETE FROM todos WHERE owner = ?1", params![id])?;
         tx.execute("DELETE FROM ai_settings WHERE member_id = ?1", params![id])?;
         tx.execute("DELETE FROM for_you WHERE member = ?1", params![id])?;
+        // No one else may see their held Suggestions (contract §22).
+        tx.execute(
+            "DELETE FROM suggestions WHERE created_by = ?1 AND held = 1",
+            params![id],
+        )?;
         let n = tx.execute("DELETE FROM members WHERE id = ?1", params![id])?;
         tx.commit()?;
         Ok(n > 0)
@@ -2159,8 +2260,9 @@ impl Store for SqliteStore {
     fn insert_suggestion(&self, s: &SuggestionRecord) -> StoreResult<()> {
         let sql = format!(
             "INSERT INTO suggestions ({SUGGESTION_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-             ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)"
+             ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)"
         );
+        let payload = payload_json(s)?;
         let source = s.source.as_ref();
         let conn = s.connection.as_ref();
         self.conn()?.execute(
@@ -2186,6 +2288,8 @@ impl Store for SqliteStore {
                 s.state.as_str(),
                 s.decided_by.map(|m| m.0.to_string()),
                 s.decided_at,
+                payload,
+                i64::from(s.held),
             ],
         )?;
         Ok(())
@@ -2199,6 +2303,14 @@ impl Store for SqliteStore {
         decided: Option<(MemberId, i64)>,
     ) -> StoreResult<bool> {
         decide_suggestion_on(&*self.conn()?, id, from, to, decided)
+    }
+
+    fn share_suggestion(&self, id: Uuid) -> StoreResult<bool> {
+        let n = self.conn()?.execute(
+            "UPDATE suggestions SET held = 0 WHERE id = ?1 AND held = 1 AND state = 'pending'",
+            params![id.to_string()],
+        )?;
+        Ok(n > 0)
     }
 
     fn save_workspace_accepting(
@@ -2462,6 +2574,7 @@ impl Store for MemoryStore {
         m.todos.retain(|t| t.owner != id);
         m.ai.remove(&id);
         m.for_you.remove(&id);
+        m.suggestions.retain(|s| !(s.held && s.created_by == id));
         let before = m.members.len();
         m.members.retain(|x| x.id != id);
         Ok(m.members.len() < before)
@@ -2716,6 +2829,21 @@ impl Store for MemoryStore {
         decided: Option<(MemberId, i64)>,
     ) -> StoreResult<bool> {
         Ok(self.lock()?.decide_suggestion(id, from, to, decided))
+    }
+
+    fn share_suggestion(&self, id: Uuid) -> StoreResult<bool> {
+        let mut m = self.lock()?;
+        match m
+            .suggestions
+            .iter_mut()
+            .find(|s| s.id == id && s.held && s.state == SuggestionState::Pending)
+        {
+            Some(s) => {
+                s.held = false;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     fn save_workspace_accepting(

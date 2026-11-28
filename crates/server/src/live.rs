@@ -4,9 +4,9 @@
 //! Guests (contract §13) get none of that: after `subscribed` their connection is only ever
 //! sent `refresh` frames, and they are not part of presence.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::extract::State;
@@ -66,11 +66,15 @@ enum Event {
         frame: Utf8Bytes,
     },
     /// A `suggestions` frame, for the Branch's Member and Admin subscribers; `version` grows
-    /// with every Suggestion change on any Branch.
+    /// with every Suggestion change on any Branch. `shared` is the list without held
+    /// Suggestions; a Member who has held ones gets their own frame from `held`. When `only`
+    /// is set, no one but that Member is sent anything (the change was to a held one).
     Suggestions {
         branch: BranchId,
         version: u64,
-        frame: Utf8Bytes,
+        only: Option<MemberId>,
+        shared: Utf8Bytes,
+        held: Arc<BTreeMap<MemberId, Utf8Bytes>>,
     },
     /// The Member's account is gone: close their connections.
     Kick { member: MemberId },
@@ -244,15 +248,41 @@ impl Hub {
         let _ = st.hub.tx.send(Event::Todos { version, frame });
     }
 
-    /// Sends the Suggestion list of `branch` to every Member and Admin subscribed to it,
-    /// never to Guests. Called while `suggestion_order` is held.
-    pub fn broadcast_suggestions(st: &Shared, branch: BranchId, suggestions: &[SuggestionRecord]) {
-        let frame = suggestions_frame(branch, suggestions);
+    /// Sends the Suggestion list of `branch` (all of it, held ones of every Member included)
+    /// to every Member and Admin subscribed to it, each without the held Suggestions of
+    /// others (contract §22), never to Guests; to `only` alone when that is given. Called
+    /// while `suggestion_order` is held.
+    pub fn broadcast_suggestions(
+        st: &Shared,
+        branch: BranchId,
+        suggestions: &[SuggestionRecord],
+        only: Option<MemberId>,
+    ) {
+        let shared: Vec<SuggestionRecord> =
+            suggestions.iter().filter(|s| !s.held).cloned().collect();
+        let holders: BTreeSet<MemberId> = suggestions
+            .iter()
+            .filter(|s| s.held)
+            .map(|s| s.created_by)
+            .collect();
+        let held = holders
+            .into_iter()
+            .map(|m| {
+                let theirs: Vec<SuggestionRecord> = suggestions
+                    .iter()
+                    .filter(|s| crate::suggestions::visible_to(s, m))
+                    .cloned()
+                    .collect();
+                (m, suggestions_frame(branch, &theirs))
+            })
+            .collect();
         let version = st.hub.suggestions_version.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = st.hub.tx.send(Event::Suggestions {
             branch,
             version,
-            frame,
+            only,
+            shared: suggestions_frame(branch, &shared),
+            held: Arc::new(held),
         });
     }
 
@@ -661,14 +691,18 @@ impl Connection {
                 Ok(vec![frame])
             }
             Event::Todos { .. } => Ok(Vec::new()),
+            Event::Suggestions { only: Some(m), .. } if m != self.who.id() => Ok(Vec::new()),
             Event::Suggestions {
                 branch,
                 version,
-                frame,
+                shared,
+                held,
+                ..
             } => match &mut self.sub {
                 Some(sub) if sub.branch == branch && version > sub.suggestions_version => {
                     sub.suggestions_version = version;
-                    Ok(vec![frame])
+                    let mine = held.get(&self.who.id()).cloned();
+                    Ok(vec![mine.unwrap_or(shared)])
                 }
                 _ => Ok(Vec::new()),
             },
@@ -873,7 +907,8 @@ impl Connection {
         }
         if let Some(branch) = self.sub.as_ref().map(|s| s.branch) {
             let _order = self.st.hub.suggestion_order.lock().await;
-            if let Ok(list) = crate::suggestions::listed(&self.st, branch).await {
+            let who = self.who.id();
+            if let Ok(list) = crate::suggestions::listed_for(&self.st, branch, who).await {
                 let version = self.st.hub.suggestions_version.load(Ordering::SeqCst);
                 if let Some(sub) = &mut self.sub {
                     sub.suggestions_version = version;
@@ -998,7 +1033,9 @@ mod tests {
             Event::Suggestions {
                 branch,
                 version: u64::MAX,
-                frame: frame(),
+                only: None,
+                shared: frame(),
+                held: Arc::new(BTreeMap::from([(MemberId::new(), frame())])),
             },
             Event::Kick {
                 member: MemberId::new(),

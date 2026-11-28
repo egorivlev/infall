@@ -394,7 +394,7 @@ async fn accepting_after_the_card_was_deleted_is_409_stale_and_leaves_it_pending
         assert_eq!(res.code(), "stale");
         assert_eq!(
             res.body["error"]["message"],
-            "The Card this Suggestion was for is no longer on this Branch."
+            "The Board changed after this was suggested, so it can no longer be accepted as it is."
         );
         let res = w
             .act(
@@ -1078,4 +1078,408 @@ async fn accepting_is_one_transaction_with_the_workspace() {
         assert_eq!(stored.decided_by, Some(by));
         assert_eq!(stored.decided_at, Some(START + 9));
     }
+}
+// ---------------------------------------------------------------- new Cards and Page text
+
+/// A Frame, and a text Block on Card A, on top of `world`: (frame, block).
+async fn page_and_frame(w: &World) -> (String, String) {
+    let (frame, block) = (new_id(), new_id());
+    w.app
+        .ops(
+            &w.admin,
+            &w.main,
+            json!([
+                create(&frame, "Frame", json!({
+                    "title": { "Text": "Theory" }, "x": { "Float": 0.0 }, "y": { "Float": 0.0 },
+                    "w": { "Float": 600.0 }, "h": { "Float": 400.0 }
+                })),
+                create(&block, "Block", json!({
+                    "card": { "Ref": w.a }, "type": { "Text": "text" }, "order": { "Text": "m" },
+                    "text": { "Text": "What a Member wrote." }
+                })),
+            ]),
+        )
+        .await;
+    (frame, block)
+}
+
+impl World {
+    async fn suggest(&self, tool: &str, arguments: Value) -> String {
+        self.app.tool_ok(&self.token, tool, arguments).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// The ops the UI builds for a Card Suggestion related to Card A.
+    fn card_ops(&self, card: &str, block: &str, connection: &str) -> Value {
+        json!([
+            create(
+                card,
+                "Card",
+                json!({
+                    "title": { "Text": "Parisi solution" }, "status": { "Text": "idea" },
+                    "x": { "Float": 300.0 }, "y": { "Float": 0.0 }
+                })
+            ),
+            create(
+                block,
+                "Block",
+                json!({
+                    "card": { "Ref": card }, "type": { "Text": "text" }, "order": { "Text": "a" },
+                    "text": { "Text": "RSB." }, "ai_model": { "Text": "unknown" },
+                    "ai_pinned_by": { "Text": self.bea_id }, "ai_pinned_at": { "Float": 1.0 }
+                })
+            ),
+            create(
+                connection,
+                "Connection",
+                json!({
+                    "from": { "Ref": self.a }, "to": { "Ref": card }, "kind": { "Text": "related" }
+                })
+            ),
+        ])
+    }
+
+    fn add_block_ops(&self, block: &str) -> Value {
+        json!([create(
+            block,
+            "Block",
+            json!({
+                "card": { "Ref": self.a }, "type": { "Text": "text" }, "order": { "Text": "n" },
+                "text": { "Text": "Added." }, "ai_model": { "Text": "unknown" },
+                "ai_pinned_by": { "Text": self.bea_id }, "ai_pinned_at": { "Float": 1.0 }
+            })
+        )])
+    }
+
+    fn replace_ops(&self, block: &str) -> Value {
+        json!([{ "Set": { "entity": block, "field": "text", "value": { "Text": "Rewritten." } } }])
+    }
+}
+
+#[tokio::test]
+async fn accepting_a_card_creates_the_card_its_page_and_its_connection() {
+    for store in stores() {
+        let w = world_on(store).await;
+        let (frame, _) = page_and_frame(&w).await;
+        let id = w
+            .suggest(
+                "suggest_card",
+                json!({ "title": "Parisi solution", "frame": "Theory", "text": "RSB.",
+                        "related_to": w.a, "reason": "A leads to it." }),
+            )
+            .await;
+        // A Frame that has gone does not make it stale.
+        w.app
+            .ops(&w.admin, &w.main, json!([delete_op(&frame)]))
+            .await;
+        let (card, block, connection) = (new_id(), new_id(), new_id());
+        let res = w
+            .act(
+                &w.bea,
+                &id,
+                "accept",
+                json!({ "ops": w.card_ops(&card, &block, &connection) }),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+        assert_eq!(res.body["changes"].as_array().unwrap().len(), 3);
+        assert_eq!(res.body["suggestion"]["state"], "accepted");
+        assert_eq!(res.body["suggestion"]["decided_by"], w.bea_id);
+        assert_eq!(res.body["suggestion"]["new_card"]["frame"], frame);
+        let got = w
+            .app
+            .tool_ok(&w.token, "get_card", json!({ "card": card }))
+            .await;
+        assert_eq!(got["title"], "Parisi solution");
+        assert_eq!(
+            got["blocks"],
+            json!([{ "id": block, "type": "text", "text": "RSB.", "ai": true }])
+        );
+        assert_eq!(got["connections"][0]["other"]["id"], w.a);
+    }
+}
+
+#[tokio::test]
+async fn accepting_a_block_adds_one_or_sets_the_text_of_one() {
+    for store in stores() {
+        let w = world_on(store).await;
+        let (_, block) = page_and_frame(&w).await;
+        let add = w
+            .suggest(
+                "suggest_block",
+                json!({ "card": w.a, "text": "Added.", "after": block, "reason": "More." }),
+            )
+            .await;
+        let replace = w
+            .suggest(
+                "suggest_block",
+                json!({ "card": w.a, "text": "Rewritten.", "replace": block, "reason": "Clearer." }),
+            )
+            .await;
+        let added = new_id();
+        let res = w
+            .act(
+                &w.bea,
+                &add,
+                "accept",
+                json!({ "ops": w.add_block_ops(&added) }),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+        let res = w
+            .act(
+                &w.bea,
+                &replace,
+                "accept",
+                json!({ "ops": w.replace_ops(&block) }),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+        assert_eq!(
+            res.body["suggestion"]["block"]["base"],
+            "What a Member wrote."
+        );
+        let got = w
+            .app
+            .tool_ok(&w.token, "get_card", json!({ "card": w.a }))
+            .await;
+        assert_eq!(
+            got["blocks"],
+            json!([
+                { "id": block, "type": "text", "text": "Rewritten.", "ai": false },
+                { "id": added, "type": "text", "text": "Added.", "ai": true },
+            ])
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_card_or_block_suggestion_is_stale_when_what_it_builds_on_has_changed() {
+    for store in stores() {
+        let w = world_on(store).await;
+        let (_, block) = page_and_frame(&w).await;
+        let stale = |res: &Res| {
+            assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.text);
+            assert_eq!(res.code(), "stale");
+            // True whatever changed: a Card, a Block's text, its type or its place.
+            assert_eq!(
+                res.body["error"]["message"],
+                "The Board changed after this was suggested, so it can no longer be accepted as it is."
+            );
+        };
+
+        // card: the Card it is related to is deleted.
+        let card = w
+            .suggest(
+                "suggest_card",
+                json!({ "title": "Next to B", "related_to": w.b, "reason": "r" }),
+            )
+            .await;
+        // block: its Card is deleted (Card B gets a Page of its own first).
+        let on_b = w
+            .suggest(
+                "suggest_block",
+                json!({ "card": w.b, "text": "On B.", "reason": "r" }),
+            )
+            .await;
+        w.app.ops(&w.admin, &w.main, json!([delete_op(&w.b)])).await;
+        let stored = w.app.workspace_bytes();
+        let ops = json!({ "ops": [create_card(&new_id(), "Next to B")] });
+        stale(&w.act(&w.bea, &card, "accept", ops.clone()).await);
+        stale(&w.act(&w.bea, &on_b, "accept", ops.clone()).await);
+        assert_eq!(w.app.workspace_bytes(), stored, "nothing was applied");
+        for id in [&card, &on_b] {
+            assert_eq!(w.state_of(id).await, "pending");
+        }
+
+        // replace: the target's text changed, it became another type, it moved to
+        // another Card, or it was deleted. Each is undone before the next.
+        let rewrite = w
+            .suggest(
+                "suggest_block",
+                json!({ "card": w.a, "text": "Rewritten.", "replace": block, "reason": "r" }),
+            )
+            .await;
+        let spare = new_id();
+        w.app
+            .ops(&w.admin, &w.main, json!([create_card(&spare, "Card C")]))
+            .await;
+        let set = |field: &str, value: Value| json!([{ "Set": { "entity": block, "field": field, "value": value } }]);
+        for (change, undo) in [
+            (
+                set("text", json!({ "Text": "Changed by a Member." })),
+                set("text", json!({ "Text": "What a Member wrote." })),
+            ),
+            (
+                set("type", json!({ "Text": "visual" })),
+                set("type", json!({ "Text": "text" })),
+            ),
+            (
+                set("card", json!({ "Ref": spare })),
+                set("card", json!({ "Ref": w.a })),
+            ),
+            (
+                json!([delete_op(&block)]),
+                json!([{ "Undelete": { "entity": block } }]),
+            ),
+        ] {
+            w.app.ops(&w.admin, &w.main, change.clone()).await;
+            let stored = w.app.workspace_bytes();
+            stale(
+                &w.act(
+                    &w.bea,
+                    &rewrite,
+                    "accept",
+                    json!({ "ops": w.replace_ops(&block) }),
+                )
+                .await,
+            );
+            assert_eq!(w.app.workspace_bytes(), stored, "{change}");
+            assert_eq!(w.state_of(&rewrite).await, "pending");
+            w.app.ops(&w.admin, &w.main, undo).await;
+        }
+        // With everything as it was, it is accepted.
+        let res = w
+            .act(
+                &w.bea,
+                &rewrite,
+                "accept",
+                json!({ "ops": w.replace_ops(&block) }),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+
+        // add: the Block it was to follow has gone; it is not stale.
+        let after = new_id();
+        w.app
+            .ops(
+                &w.admin,
+                &w.main,
+                json!([create(&after, "Block", json!({
+                    "card": { "Ref": w.a }, "type": { "Text": "text" }, "order": { "Text": "z" },
+                    "text": { "Text": "Soon gone." }
+                }))]),
+            )
+            .await;
+        let add = w
+            .suggest(
+                "suggest_block",
+                json!({ "card": w.a, "text": "Added.", "after": after, "reason": "r" }),
+            )
+            .await;
+        w.app
+            .ops(&w.admin, &w.main, json!([delete_op(&after)]))
+            .await;
+        let res = w
+            .act(
+                &w.bea,
+                &add,
+                "accept",
+                json!({ "ops": w.add_block_ops(&new_id()) }),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+    }
+}
+
+#[tokio::test]
+async fn guests_cannot_see_or_decide_card_and_block_suggestions() {
+    let w = world().await;
+    let (_, block) = page_and_frame(&w).await;
+    let card = w
+        .suggest(
+            "suggest_card",
+            json!({ "title": "Hidden idea", "reason": "r" }),
+        )
+        .await;
+    let rewrite = w
+        .suggest(
+            "suggest_block",
+            json!({ "card": w.a, "text": "Hidden text.", "replace": block, "reason": "r" }),
+        )
+        .await;
+    let stored = w.app.workspace_bytes();
+    for (id, ops) in [
+        (&card, w.card_ops(&new_id(), &new_id(), &new_id())),
+        (&rewrite, w.replace_ops(&block)),
+    ] {
+        for action in ["accept", "reject", "reopen"] {
+            let res = w
+                .act(&w.guest, id, action, json!({ "ops": ops.clone() }))
+                .await;
+            assert_eq!(
+                (res.status, res.code()),
+                (StatusCode::FORBIDDEN, "forbidden")
+            );
+        }
+        assert_eq!(w.state_of(id).await, "pending");
+    }
+    let res = w
+        .app
+        .get(
+            &format!("/api/suggestions?branch={}", w.main),
+            Some(&w.guest),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+    assert!(!res.text.contains("Hidden"));
+    assert_eq!(w.app.workspace_bytes(), stored);
+}
+
+#[tokio::test]
+async fn card_and_block_suggestions_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("infall.db");
+    let (token, a, main, list) = {
+        let w = world_on(Arc::new(SqliteStore::open(&path).unwrap())).await;
+        let (frame, block) = page_and_frame(&w).await;
+        w.suggest(
+            "suggest_card",
+            json!({ "title": "Kept", "summary": "S", "status": "reading", "frame": "Theory",
+                    "text": "Line one\nLine two", "related_to": w.a, "reason": "r", "model": "m" }),
+        )
+        .await;
+        w.app.clock.advance(1_000);
+        w.suggest(
+            "suggest_block",
+            json!({ "card": w.a, "text": "Kept text.", "replace": block, "reason": "r" }),
+        )
+        .await;
+        w.app.clock.advance(1_000);
+        w.suggest(
+            "suggest_block",
+            json!({ "card": w.a, "text": "After.", "after": block, "reason": "r" }),
+        )
+        .await;
+        let list = w.list().await;
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[2]["new_card"]["frame"], frame);
+        (w.token.clone(), w.a.clone(), w.main.clone(), list)
+    };
+    let app = TestApp::with_store(Arc::new(SqliteStore::open(&path).unwrap()));
+    let admin = app.login("admin@example.org", PASSWORD).await.cookie();
+    let after = app
+        .get(&format!("/api/suggestions?branch={main}"), Some(&admin))
+        .await;
+    assert_eq!(after.body["suggestions"], json!(list));
+    // The duplicate rules still know them.
+    let again = app
+        .tool_ok(
+            &token,
+            "suggest_card",
+            json!({ "title": "kept", "reason": "Again." }),
+        )
+        .await;
+    assert_eq!(again["id"], list[2]["id"]);
+    let again = app
+        .tool_ok(
+            &token,
+            "suggest_block",
+            json!({ "card": a, "text": "After.", "after": list[0]["block"]["target"],
+                    "reason": "Again." }),
+        )
+        .await;
+    assert_eq!(again["id"], list[0]["id"]);
 }

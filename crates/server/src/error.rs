@@ -49,7 +49,8 @@ pub enum ApiError {
     InviteExpired,
     #[error("too many attempts")]
     TooManyAttempts,
-    /// Accepting a Suggestion whose Card is no longer live on its Branch.
+    /// Accepting a Suggestion when what it builds on has changed at the Branch head: a Card it
+    /// is for is gone, or (contract §21) the Block it rewrites changed.
     #[error("suggestion stale")]
     SuggestionStale,
     /// A Suggestion that is not in the state the action needs.
@@ -200,7 +201,8 @@ impl ApiError {
             SuggestionStale => (
                 StatusCode::CONFLICT,
                 "stale",
-                "The Card this Suggestion was for is no longer on this Branch.".into(),
+                "The Board changed after this was suggested, so it can no longer be accepted as it is."
+                    .into(),
             ),
             AlreadyDecided => (
                 StatusCode::CONFLICT,

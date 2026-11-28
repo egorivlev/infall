@@ -1171,16 +1171,24 @@ async fn no_tool_writes_code_or_a_result() {
             "list_sources",
             "list_suggestions",
             "suggest_source",
-            "suggest_connection"
+            "suggest_connection",
+            "suggest_card",
+            "suggest_block"
         ]
     );
-    // The two that write take nothing that could be code or a result.
+    // The ones that write take nothing that could be code or a result. Only the two that
+    // propose Page text take a `text`, and that is a text Block's Markdown (below).
     for tool in tools
         .iter()
         .filter(|t| t["annotations"]["readOnlyHint"] != true)
     {
         let properties = tool["inputSchema"]["properties"].as_object().unwrap();
-        for forbidden in ["code", "text", "result", "type", "ops"] {
+        let takes_text =
+            ["suggest_card", "suggest_block"].contains(&tool["name"].as_str().unwrap());
+        for forbidden in ["code", "text", "result", "type", "ops", "lang", "env"] {
+            if forbidden == "text" && takes_text {
+                continue;
+            }
             assert!(
                 !properties.contains_key(forbidden),
                 "{}: {forbidden}",
@@ -1188,4 +1196,17 @@ async fn no_tool_writes_code_or_a_result() {
             );
         }
     }
+    // A Run's code cannot be proposed as a rewrite: only a text Block's text can.
+    let err = w
+        .app
+        .tool_err(
+            &token,
+            "suggest_block",
+            json!({ "card": w.card, "replace": w.run, "text": "print('else')", "reason": "r" }),
+        )
+        .await;
+    assert!(
+        err.starts_with("Only a text Block can be rewritten"),
+        "{err}"
+    );
 }

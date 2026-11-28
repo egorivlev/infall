@@ -18,14 +18,14 @@ use serde_json::{Map, Value, json};
 use crate::app::{BODY_LIMIT, Shared, blocking};
 use crate::auth::origin_allowed;
 use crate::error::ApiError;
-use crate::suggestions::{self, ConnectionInput, SourceInput};
+use crate::suggestions::{self, BlockInput, CardInput, ConnectionInput, SourceInput};
 use crate::tokens::bearer_member;
 use crate::tools::{self, shown};
 
 /// Protocol versions this server speaks, newest first.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Infall is a shared research workspace: a team maps a topic as Cards on a Board, each with a Page of notes, attached Sources and Connections to other Cards, on one or more Branches. These tools read that Workspace; the only change you can make is to propose a Suggestion (a Source for a Card, or a Connection between two Cards), which is added only if a Member reviews and accepts it.";
+const INSTRUCTIONS: &str = "Infall is a shared research workspace: a team maps a topic as Cards on a Board, each with a Page of notes, attached Sources and Connections to other Cards, on one or more Branches. These tools read that Workspace; the only change you can make is to propose a Suggestion (a Source for a Card, a Connection between two Cards, a new Card, or text for a Card's Page), which is added only if a Member reviews and accepts it.";
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -33,6 +33,10 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
 const INTERNAL_SENTENCE: &str = "Something went wrong on the server. Try again later.";
+
+/// The request header that makes a request's Suggestions held (contract §22), with the one
+/// value that does.
+const HOLD_HEADER: &str = "x-infall-hold";
 
 // ---------------------------------------------------------------- HTTP
 
@@ -126,12 +130,16 @@ pub async fn post(State(st): State<Shared>, req: Request) -> Response {
             );
         }
     };
-    handle(&st, who.member.id, message).await
+    let hold = parts
+        .headers
+        .get(HOLD_HEADER)
+        .is_some_and(|v| v.as_bytes() == b"1");
+    handle(&st, who.member.id, hold, message).await
 }
 
 // ---------------------------------------------------------------- JSON-RPC
 
-async fn handle(st: &Shared, who: MemberId, message: Value) -> Response {
+async fn handle(st: &Shared, who: MemberId, hold: bool, message: Value) -> Response {
     let invalid =
         |id: &Value, why: &str| rpc_error(StatusCode::BAD_REQUEST, id, INVALID_REQUEST, why);
     let Value::Object(msg) = message else {
@@ -179,7 +187,7 @@ async fn handle(st: &Shared, who: MemberId, message: Value) -> Response {
                 );
             };
             let arguments = params.and_then(|p| p.get("arguments"));
-            match call(st, who, name, arguments).await {
+            match call(st, who, hold, name, arguments).await {
                 Some(outcome) => rpc_result(id, tool_result(outcome)),
                 None => rpc_error(
                     StatusCode::OK,
@@ -238,7 +246,7 @@ fn schema(properties: Value, required: &[&str]) -> Value {
     })
 }
 
-/// The eight tools as `tools/list` gives them.
+/// The ten tools as `tools/list` gives them.
 pub fn definitions() -> Value {
     let branch = json!({ "type": "string", "description": BRANCH_ARG });
     let read_only = json!({ "readOnlyHint": true });
@@ -276,7 +284,7 @@ pub fn definitions() -> Value {
         {
             "name": "get_card",
             "title": "Read a Card",
-            "description": format!("Reads one Card in full: {{ id, title, status, summary, frame?, page, sources, connections }}. `page` is the Card's Page as Markdown (TeX math allowed), cut after 20,000 characters with \"…\". A Page may hold Simulations: a Visual is given as its HTML/JavaScript source, and a Run as its code followed by what its last execution gave — which Member executed it and when, the exit code, whether the code has changed since, how many figures it made (images are never included) and the end of its captured output. You can read Runs but cannot create, change or execute them. `sources` are the papers and web pages attached to it ({{ title, authors, year, url, doi }}, only the fields that are set). `connections` are its links to other Cards: {{ other: {{ id, title }}, direction, kind, label? }}, where `kind` is related, directed or contradicts and `direction` is \"out\" or \"in\" for a directed Connection and \"none\" otherwise. {DATA_NOTE}"),
+            "description": format!("Reads one Card in full: {{ id, title, status, summary, frame?, page, blocks, blocks_truncated?, sources, connections }}. `page` is the Card's Page as Markdown (TeX math allowed), cut after 20,000 characters with \"…\". `blocks` are the Page's Blocks in order, {{ id, type, text?, ai }}: `type` is text, visual or run; `text` is given for text Blocks only, as stored; `ai` is true for text an AI produced that a Member pinned or accepted. Use a Block's `id` with suggest_block. The `text` of all Blocks together is at most 20,000 characters: past that it is left out and `blocks_truncated` is true. A Page may hold Simulations: a Visual is given as its HTML/JavaScript source, and a Run as its code followed by what its last execution gave — which Member executed it and when, the exit code, whether the code has changed since, how many figures it made (images are never included) and the end of its captured output. You can read Runs but cannot create, change or execute them. `sources` are the papers and web pages attached to it ({{ title, authors, year, url, doi }}, only the fields that are set). `connections` are its links to other Cards: {{ other: {{ id, title }}, direction, kind, label? }}, where `kind` is related, directed or contradicts and `direction` is \"out\" or \"in\" for a directed Connection and \"none\" otherwise. {DATA_NOTE}"),
             "inputSchema": schema(json!({
                 "branch": branch,
                 "card": { "type": "string", "description": "The id of the Card, as returned by list_cards." },
@@ -300,7 +308,7 @@ pub fn definitions() -> Value {
         {
             "name": "list_suggestions",
             "title": "List pending Suggestions",
-            "description": format!("Lists the Suggestions on a Branch that are waiting for a Member's review, as a JSON array of {{ id, kind, summary, reason }} (`kind` is source or connection). Check this before suggesting something, so you do not repeat what is already waiting. {DATA_NOTE}"),
+            "description": format!("Lists the Suggestions on a Branch that are waiting for a Member's review, as a JSON array of {{ id, kind, summary, reason }} (`kind` is source, connection, card or block). Check this before suggesting something, so you do not repeat what is already waiting. {DATA_NOTE}"),
             "inputSchema": schema(json!({ "branch": branch }), &[]),
             "annotations": read_only,
         },
@@ -334,6 +342,38 @@ pub fn definitions() -> Value {
                 "reason": reason,
                 "model": model,
             }), &["from", "to", "reason"]),
+            "annotations": proposes,
+        },
+        {
+            "name": "suggest_card",
+            "title": "Suggest a new Card",
+            "description": "Proposes a new Card for the Board: a topic, question, finding or idea that the map is missing. This does NOT add anything to the Board: it creates a Suggestion that a Member of the team reviews and accepts or rejects, so nothing changes until a Member accepts it. Check list_cards first: a Card with the same title must not exist already (the call fails if one does; then propose Page text, a Source or a Connection for that Card instead). Give a `title`; if you can, a one-line `summary`, a `status`, the `frame` it belongs in (the title of a Frame, as list_cards gives it), a first `text` for its Page — Markdown with TeX math ($…$ inline, $$…$$ displayed) — and `related_to`, the id of the Card it follows from, which places it next to that Card and connects the two. Give a concrete `reason`: why this Card belongs on the Board. Returns { id, state: \"pending\", note }. If a Suggestion of a Card with the same title is already waiting, that one is returned.",
+            "inputSchema": schema(json!({
+                "branch": branch,
+                "title": { "type": "string", "minLength": 1, "maxLength": 500, "description": "The title of the new Card, one line." },
+                "summary": { "type": "string", "maxLength": 500, "description": "A one-line summary of the Card." },
+                "status": { "type": "string", "enum": ["idea", "reading", "understood", "open_question", "dead_end"], "description": "Where the research on it stands. Defaults to idea." },
+                "frame": { "type": "string", "description": "The title of the Frame to place the Card in, as list_cards gives it." },
+                "text": { "type": "string", "maxLength": 20000, "description": "A first text for the Card's Page: Markdown with TeX math, several lines allowed, at most 20,000 characters." },
+                "related_to": { "type": "string", "description": "The id of a Card, as returned by list_cards: the new Card is placed next to it and joined to it by a related Connection." },
+                "reason": reason,
+                "model": model,
+            }), &["title", "reason"]),
+            "annotations": proposes,
+        },
+        {
+            "name": "suggest_block",
+            "title": "Suggest text for a Card's Page",
+            "description": "Proposes text for a Card's Page: a new text Block, or new text for one of its text Blocks. This does NOT change the Page: it creates a Suggestion that a Member of the team reviews and accepts or rejects, so nothing changes until a Member accepts it. Read the Card with get_card first: its `blocks` give each Block's id, type and text. `text` is Markdown with TeX math ($…$ inline, $$…$$ displayed). Without `replace`, the text is added as a new Block, right after the Block given as `after`, or at the end of the Page. With `replace` (the id of a text Block) it is proposed as that Block's new text: replace a Block only to correct or rewrite it, never to remove what a Member wrote — to add something, add a Block. Give a concrete `reason`: what this text adds or corrects. Returns { id, state: \"pending\", note }. If the same text for the same place is already waiting, that Suggestion is returned.",
+            "inputSchema": schema(json!({
+                "branch": branch,
+                "card": { "type": "string", "description": "The id of the Card whose Page it is, as returned by list_cards." },
+                "text": { "type": "string", "minLength": 1, "maxLength": 20000, "description": "The Markdown of the Block, with TeX math; several lines allowed, at most 20,000 characters." },
+                "replace": { "type": "string", "description": "The id of the text Block (from get_card's `blocks`) whose text this replaces. Leave it out to add a new Block." },
+                "after": { "type": "string", "description": "The id of the Block (from get_card's `blocks`) the new Block goes after. Leave it out to add at the end of the Page. Not together with `replace`." },
+                "reason": reason,
+                "model": model,
+            }), &["card", "text", "reason"]),
             "annotations": proposes,
         },
     ])
@@ -420,10 +460,12 @@ fn proposed(suggestion: &crate::store::SuggestionRecord) -> Value {
 /// the server come back as a sentence that says nothing about them.
 ///
 /// This is the one way a tool is run: `/mcp` calls it for the Member of the access token,
-/// and the chat loop of the AI sidebar (contract §14) for the signed-in Member.
+/// and the chat loop of the AI sidebar (contract §14) for the signed-in Member. With `hold`
+/// the Suggestions it makes are held for `who` (contract §22).
 pub async fn call(
     st: &Shared,
     who: MemberId,
+    hold: bool,
     name: &str,
     arguments: Option<&Value>,
 ) -> Option<Result<Value, String>> {
@@ -433,7 +475,7 @@ pub async fn call(
     {
         return None;
     }
-    Some(match run(st, who, name, arguments).await {
+    Some(match run(st, who, hold, name, arguments).await {
         Ok(value) => Ok(value),
         Err(Failure::Told(sentence)) => Err(sentence),
         Err(Failure::Internal(cause)) => {
@@ -446,6 +488,7 @@ pub async fn call(
 async fn run(
     st: &Shared,
     who: MemberId,
+    hold: bool,
     name: &str,
     arguments: Option<&Value>,
 ) -> Result<Value, Failure> {
@@ -475,7 +518,8 @@ async fn run(
         "list_connections" => Ok(tools::list_connections(&head_board(&ws, branch)?)),
         "list_sources" => Ok(tools::list_sources(&head_board(&ws, branch)?)),
         "list_suggestions" => {
-            let pending = suggestions::pending(st, branch).await?;
+            let mut pending = suggestions::pending(st, branch).await?;
+            pending.retain(|s| suggestions::visible_to(s, who));
             Ok(tools::list_suggestions(&head_board(&ws, branch)?, &pending))
         }
         "suggest_source" => {
@@ -489,7 +533,7 @@ async fn run(
                 reason: args.required("reason")?.to_string(),
                 model: args.owned("model")?,
             };
-            let made = suggestions::propose(st, &ws, branch, who, |board| {
+            let made = suggestions::propose(st, &ws, branch, who, hold, |board| {
                 suggestions::draft_source(board, &input)
             })
             .await??;
@@ -504,8 +548,40 @@ async fn run(
                 reason: args.required("reason")?.to_string(),
                 model: args.owned("model")?,
             };
-            let made = suggestions::propose(st, &ws, branch, who, |board| {
+            let made = suggestions::propose(st, &ws, branch, who, hold, |board| {
                 suggestions::draft_connection(board, &input)
+            })
+            .await??;
+            Ok(proposed(&made))
+        }
+        "suggest_card" => {
+            let input = CardInput {
+                title: args.required("title")?.to_string(),
+                summary: args.owned("summary")?,
+                status: args.owned("status")?,
+                frame: args.owned("frame")?,
+                text: args.owned("text")?,
+                related_to: args.owned("related_to")?,
+                reason: args.required("reason")?.to_string(),
+                model: args.owned("model")?,
+            };
+            let made = suggestions::propose(st, &ws, branch, who, hold, |board| {
+                suggestions::draft_card(board, &input)
+            })
+            .await??;
+            Ok(proposed(&made))
+        }
+        "suggest_block" => {
+            let input = BlockInput {
+                card: args.required("card")?.to_string(),
+                text: args.required("text")?.to_string(),
+                replace: args.owned("replace")?,
+                after: args.owned("after")?,
+                reason: args.required("reason")?.to_string(),
+                model: args.owned("model")?,
+            };
+            let made = suggestions::propose(st, &ws, branch, who, hold, |board| {
+                suggestions::draft_block(board, &input)
             })
             .await??;
             Ok(proposed(&made))
@@ -551,7 +627,9 @@ mod tests {
                 "list_sources",
                 "list_suggestions",
                 "suggest_source",
-                "suggest_connection"
+                "suggest_connection",
+                "suggest_card",
+                "suggest_block"
             ]
         );
         for t in tools {
@@ -579,5 +657,7 @@ mod tests {
     fn the_instructions_are_two_sentences() {
         assert_eq!(INSTRUCTIONS.matches(". ").count() + 1, 2);
         assert!(INSTRUCTIONS.contains("Suggestion"));
+        assert!(INSTRUCTIONS.contains("a new Card"));
+        assert!(INSTRUCTIONS.contains("Page"));
     }
 }

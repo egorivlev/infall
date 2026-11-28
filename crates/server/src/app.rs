@@ -156,6 +156,7 @@ pub fn router(st: Shared) -> Router {
         .route("/suggestions/{id}/accept", post(suggestions::accept))
         .route("/suggestions/{id}/reject", post(suggestions::reject))
         .route("/suggestions/{id}/reopen", post(suggestions::reopen))
+        .route("/suggestions/{id}/share", post(suggestions::share))
         .route("/ai/status", get(ai::get_status))
         .route("/ai/key", put(ai::put_key).delete(ai::delete_key))
         .route("/ai/model", put(ai::put_model))

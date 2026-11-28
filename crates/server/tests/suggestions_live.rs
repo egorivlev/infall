@@ -373,3 +373,136 @@ async fn a_stale_or_refused_accept_sends_no_frame() {
     quiet(&mut bea).await;
     assert_eq!(w.frame(&w.main).await["suggestions"][0]["state"], "pending");
 }
+
+#[tokio::test]
+async fn card_and_block_suggestions_go_out_in_their_own_shapes_and_not_to_guests() {
+    let w = world().await;
+    let mut bea = subscribed(w.addr, &w.bea, &w.main).await;
+    let mut guest = guest_subscribed(w.addr, &w.guest, &w.main).await;
+
+    let card = w
+        .app
+        .tool_ok(
+            &w.token,
+            "suggest_card",
+            json!({ "title": "A new idea", "text": "Its Page.", "related_to": w.a,
+                    "reason": "Missing." }),
+        )
+        .await;
+    let expected = w.frame(&w.main).await;
+    assert_eq!(next_news(&mut bea).await, expected);
+    assert_eq!(expected["suggestions"][0]["id"], card["id"]);
+    assert_eq!(
+        expected["suggestions"][0]["new_card"],
+        json!({ "title": "A new idea", "text": "Its Page.", "related_to": w.a })
+    );
+
+    w.app.clock.advance(1_000);
+    let block = w
+        .app
+        .tool_ok(
+            &w.token,
+            "suggest_block",
+            json!({ "card": w.b, "text": "More on B.", "reason": "Missing." }),
+        )
+        .await;
+    let expected = w.frame(&w.main).await;
+    assert_eq!(next_news(&mut bea).await, expected);
+    assert_eq!(expected["suggestions"][0]["id"], block["id"]);
+    assert_eq!(expected["suggestions"][0]["card"], w.b);
+    assert_eq!(
+        expected["suggestions"][0]["block"],
+        json!({ "action": "add", "text": "More on B." })
+    );
+    quiet(&mut guest).await;
+}
+
+/// A tool call over `/mcp` with `X-Infall-Hold: 1`.
+async fn held_call(app: &TestApp, token: &str, tool: &str, arguments: Value) -> Value {
+    use axum::body::Body;
+    use axum::http::{Method, Request, header};
+    let body = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": tool, "arguments": arguments }
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("x-infall-hold", "1")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = app.send(req).await;
+    assert_eq!(res.body["result"]["isError"], false, "{}", res.text);
+    serde_json::from_str(res.body["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_held_suggestion_reaches_only_its_creators_sockets_until_it_is_shared() {
+    let w = world().await;
+    let beas = w.app.access_token(&w.bea, "bea's").await;
+    let mut bea = subscribed(w.addr, &w.bea, &w.main).await;
+    let mut admin = subscribed(w.addr, &w.admin, &w.main).await;
+    let mut guest = guest_subscribed(w.addr, &w.guest, &w.main).await;
+
+    let made = held_call(
+        &w.app,
+        &beas,
+        "suggest_connection",
+        json!({ "from": w.a, "to": w.b, "reason": "From my files." }),
+    )
+    .await;
+    let id = made["id"].as_str().unwrap().to_string();
+    let frame = next_news(&mut bea).await;
+    assert_eq!(frame["type"], "suggestions");
+    assert_eq!(frame["suggestions"][0]["id"], id);
+    assert_eq!(frame["suggestions"][0]["held"], true);
+    // Nobody else hears anything of it, not even that something happened.
+    quiet(&mut admin).await;
+    quiet(&mut guest).await;
+
+    // Rejected and reopened: still only Bea.
+    for action in ["reject", "reopen"] {
+        let res = w
+            .app
+            .post(
+                &format!("/api/suggestions/{id}/{action}"),
+                Some(&w.bea),
+                json!({}),
+            )
+            .await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+        assert_eq!(next_news(&mut bea).await["suggestions"][0]["id"], id);
+        quiet(&mut admin).await;
+    }
+    // A public change goes to everyone, each with their own list.
+    w.app
+        .tool_ok(
+            &w.token,
+            "suggest_source",
+            json!({ "card": w.a, "doi": "10.1/public", "reason": "Public." }),
+        )
+        .await;
+    let to_bea = next_news(&mut bea).await;
+    let to_admin = next_news(&mut admin).await;
+    assert_eq!(to_bea["suggestions"].as_array().unwrap().len(), 2);
+    assert_eq!(to_admin["suggestions"].as_array().unwrap().len(), 1);
+    assert!(!to_admin.to_string().contains(&id));
+
+    // Shared: everyone hears of it.
+    let res = w
+        .app
+        .post(
+            &format!("/api/suggestions/{id}/share"),
+            Some(&w.bea),
+            json!({}),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+    let to_admin = next_news(&mut admin).await;
+    assert_eq!(to_admin, w.frame(&w.main).await);
+    assert!(to_admin.to_string().contains(&id));
+    assert_eq!(next_news(&mut bea).await, to_admin);
+    quiet(&mut guest).await;
+}
