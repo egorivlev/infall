@@ -5,6 +5,7 @@ import type { BlockVM, CardVM, RunResult } from '../../../lib'
 import { MarkdownView } from '../MarkdownView'
 import { figureSrc, formatDuration } from '../runs/format'
 import { sourceLink } from '../sourceId'
+import { TitleText } from '../TitleText'
 import { longDate } from './markdown'
 import type { MarkdownSource } from './markdown'
 
@@ -111,7 +112,7 @@ export function PrintView({ card, blocks, sources, nameOf, onDone }: Props) {
 
   return createPortal(
     <div className="qp-print" ref={rootRef} data-testid="page-print">
-      <h1 className="qp-print__title">{card.title || 'Untitled'}</h1>
+      <h1 className="qp-print__title">{card.title ? <TitleText title={card.title} /> : 'Untitled'}</h1>
       {card.summary.trim() && <p className="qp-print__summary">{card.summary}</p>}
       {blocks.map((b) => (
         <div className="qp-print__block" key={b.id}>

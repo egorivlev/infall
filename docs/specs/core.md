@@ -15,6 +15,7 @@ Research Content on a Board is a set of entities. Each has a stable id, a kind, 
 | Source | `url`, `doi`, `title`, `authors`, `year`, `note` Text; `pdf`, `pdf_name` Text; `pdf_size`, `pdf_pages` Float | — |
 | Attachment | `card` Ref, `source` Ref | — |
 
+- A Card's `title` is plain text; the core and the server never read it as anything else (2026-11-28). The web UI draws inline TeX math in it wherever the title is shown as text: `$…$` becomes a formula by the same rule as a text Block of a Page (the opening `$` touches the formula, the closing `$` touches it and is not followed by a digit, so "$5 and $10" is money; `\$` is a dollar sign and `\\` a backslash). Only inline: `$$…$$` and the rest of Markdown stay text in a title. Titles without `$` are shown as they are. While a title is being edited the raw text is shown. Where plain text is needed the raw title, TeX included, is kept: the window or document title, tooltips, aria-labels, search matching, Export as Markdown, BibTeX, and the AI tools.
 - `status` is one of `idea`, `reading`, `understood`, `open_question`, `dead_end`.
 - `kind` is one of `related`, `directed`, `contradicts`; unset means `related`.
 - Any field may be `Null`; `Null` and "never set" are the same thing.

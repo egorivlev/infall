@@ -167,6 +167,47 @@ function closeMath(src: string, open: number): number {
   return -1
 }
 
+/** A piece of a Card title: plain text, or the TeX between one pair of `$`. */
+export type TitlePart = string | { tex: string }
+
+/**
+ * A Card title cut into text and inline formulas, by the same rule as `renderInline` (`closeMath`,
+ * `\$` for a dollar sign and `\\` for a backslash), or null when it has no `$` at all, the usual case, which costs one
+ * scan. Only inline math: `$$` stays text, and nothing else of Markdown is read in a title.
+ */
+export function splitTitleMath(src: string): TitlePart[] | null {
+  if (!src.includes('$')) return null
+  const out: TitlePart[] = []
+  let text = ''
+  let i = 0
+  while (i < src.length) {
+    const ch = src[i]!
+    if (ch === '\\' && (src[i + 1] === '$' || src[i + 1] === '\\')) {
+      text += src[i + 1]
+      i += 2
+    } else if (ch === '$' && src[i + 1] === '$') {
+      text += '$$'
+      i += 2
+    } else if (ch === '$') {
+      const end = closeMath(src, i)
+      if (end === -1) {
+        text += ch
+        i++
+      } else {
+        if (text) out.push(text)
+        text = ''
+        out.push({ tex: src.slice(i + 1, end) })
+        i = end + 1
+      }
+    } else {
+      text += ch
+      i++
+    }
+  }
+  if (text) out.push(text)
+  return out
+}
+
 /** Finds the closing `*` (width 1) or `**` (width 2) for emphasis whose content starts at `from`. */
 function closeEmphasis(src: string, from: number, width: 1 | 2): number {
   let ticks = true

@@ -26,6 +26,7 @@ import { PageTodos } from './PageTodos'
 import { count, firstName, memberName } from './people'
 import { Sources } from './Sources'
 import { pdfReader, usePdfReader } from '../pdf/readerStore'
+import { TitleText } from './TitleText'
 
 // M19: the reader (and pdf.js behind it) loads only when a PDF is opened.
 const PdfReader = lazy(() => import('../pdf/PdfReader').then((m) => ({ default: m.PdfReader })))
@@ -111,7 +112,7 @@ function Title({ card, canEdit, headingRef }: { card: CardVM; canEdit: boolean; 
     buttonRef.current?.focus({ preventScroll: true })
   }, [editing])
 
-  const shown = card.title || 'Untitled'
+  const shown = card.title ? <TitleText title={card.title} /> : 'Untitled'
   const empty = card.title ? '' : ' is-empty'
   return (
     <h1 className="qp-title" ref={headingRef} tabIndex={-1}>
@@ -191,7 +192,7 @@ const Connections = memo(function Connections({ connections }: { connections: Pa
                   {label && <span className="qp-conn__label">{label}</span>}
                   {label && ' '}
                   <span className="qp-conn__mark">{MARK[c.direction]}</span>{' '}
-                  <span className="qp-conn__title">{c.other.title || 'Untitled'}</span>
+                  <span className="qp-conn__title">{c.other.title ? <TitleText title={c.other.title} /> : 'Untitled'}</span>
                 </button>
               </li>
             )

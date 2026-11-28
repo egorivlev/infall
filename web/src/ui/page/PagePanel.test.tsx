@@ -102,6 +102,35 @@ describe('Page panel: frame', () => {
     expect(screen.getByRole('heading', { level: 1, name: 'QRL on CartPole' })).toHaveFocus()
   })
 
+  it('draws inline math in the title and the Connections, and keeps the raw TeX in the label', () => {
+    const M = card('m', 'Softmax on $\\Delta_n^\\circ$', { x: 40, y: 600 })
+    boardStore.setState({
+      cards: [M, B, C],
+      connections: [{ id: 'k9', from: 'm', to: 'b', kind: 'related', label: '' }, { id: 'k8', from: 'm', to: 'c', kind: 'related', label: '' }],
+    })
+    boardStore.setState((s) => ({ cards: s.cards.map((c) => (c.id === 'c' ? { ...c, title: 'Costs \\$5' } : c.id === 'b' ? { ...c, title: 'Needs $x^2$' } : c)) }))
+    open('m')
+    expect(panel().querySelector('.qp-title .katex')).not.toBeNull()
+    expect(screen.getByRole('region', { name: 'Page of Softmax on $\\Delta_n^\\circ$' })).toBeInTheDocument()
+    const conns = panel().querySelectorAll('.qp-conn__title')
+    expect(conns[0]!.querySelector('.katex')).not.toBeNull()
+    expect(conns[1]!.querySelector('.katex')).toBeNull()
+    expect(conns[1]).toHaveTextContent('Costs $5')
+  })
+
+  it('shows a plain title as it is, and the raw text while it is edited', () => {
+    open()
+    expect(panel().querySelector('.qp-title')!.querySelector('.katex')).toBeNull()
+    cleanup()
+    boardStore.setState((s) => ({ cards: s.cards.map((c) => (c.id === 'a' ? { ...c, title: 'Edit $x^2$' } : c)) }))
+    open()
+    expect(panel().querySelector('.qp-title')!.querySelector('.katex')).not.toBeNull()
+    expect(panel().querySelector('.qp-title__btn')).toHaveAttribute('title', 'Edit the title')
+    fireEvent.click(panel().querySelector<HTMLElement>('.qp-title__btn')!)
+    expect(panel().querySelector('.qp-title .katex')).toBeNull()
+    expect(panel().querySelector<HTMLTextAreaElement>('.qp-title textarea')!.value).toBe('Edit $x^2$')
+  })
+
   it('shows the header: Frame › Page, status, sync text, full width and close', () => {
     open()
     const head = within(panel().querySelector('header')!)

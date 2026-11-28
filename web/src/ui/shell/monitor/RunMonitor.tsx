@@ -8,6 +8,7 @@ import { useDismiss } from '../useDismiss'
 import { useOnBoard } from '../useOnBoard'
 import { formatBytes, formatCount, formatEstimate, formatLeft, formatPercent, formatProcessor, fraction } from './format'
 import './monitor.css'
+import { TitleText } from '../../page/TitleText'
 
 /**
  * How long a running Run may go without a usage sample before the popover stops saying it is measuring.
@@ -203,7 +204,7 @@ function Monitor({ live }: { live: RunLive }) {
             {card ? (
               <button type="button" className="q-mon__card" title="Open the Page of this Card and show the Run" onClick={openCard}>
                 <span className="q-caps">Card</span>
-                <span className="q-mon__card-title">{card.title.trim() || 'Untitled'}</span>
+                <span className="q-mon__card-title">{card.title.trim() ? <TitleText title={card.title.trim()} /> : 'Untitled'}</span>
               </button>
             ) : (
               <span className="q-mon__quiet q-mon__elsewhere">{here ? 'No longer on its Page' : 'On another Branch than the one shown'}</span>

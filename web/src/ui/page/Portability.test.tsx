@@ -137,6 +137,19 @@ describe('Page tools', () => {
     expect(screen.queryByTestId('page-print')).toBeNull()
   })
 
+  it('Print… draws a formula in the Card’s title', () => {
+    vi.stubGlobal('print', vi.fn())
+    boardStore.setState({ cards: [card('a', 'Softmax on $x^2$'), card('b', 'Other')], frames: [], connections: [] })
+    open()
+    // By selector: jsdom cannot compute accessible names once KaTeX's markup is on the page.
+    fireEvent.click(document.querySelector('button[aria-label="Page tools"]')!)
+    const print = [...document.querySelectorAll('[role="menuitem"]')].find((e) => e.textContent === 'Print…')!
+    fireEvent.click(print)
+    const heading = screen.getByTestId('page-print').querySelector('h1')!
+    expect(heading.querySelector('.katex')).not.toBeNull()
+    expect(heading.textContent).toMatch(/^Softmax on /)
+  })
+
   it('Guests can export and print what they read', () => {
     boardStore.setState({ readOnly: true })
     sessionStore.setState({ status: 'signed_in', member: GUEST })

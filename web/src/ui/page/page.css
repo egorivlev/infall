@@ -406,6 +406,21 @@
 .qp-math--display { display: block; padding: 2px 0; overflow-x: auto; overflow-y: hidden; text-align: center; }
 .qp-math--display .katex-display { margin: 0; }
 .qp-math--raw { font: calc(13px * var(--q-text, 1))/1.5 var(--q-mono); color: var(--q-ink-2); }
+/* A formula inside a Card title: no bigger than the text around it, so the line height and the Card's
+   two- or three-line clamp stay as they were. A long one is cut by the title's own overflow. */
+.qb-card__title .qp-math .katex,
+.qb-inspector__title .qp-math .katex,
+.qb-inspector__other .qp-math .katex,
+.qp-title .qp-math .katex,
+.qp-conn__title .qp-math .katex,
+.q-search__title .qp-math .katex,
+.qs-card .qp-math .katex,
+.qt-chip__title .qp-math .katex,
+.q-mon__card-title .qp-math .katex,
+.qp-print__title .qp-math .katex,
+.qs-offer__added .qp-math .katex { font-size: 1em; line-height: 1.1; }
+.qb-card__title .qp-math--raw,
+.qp-title .qp-math--raw { font-size: 0.9em; }
 
 /* ---- Sources ---- */
 .qp-sources { border: 1px solid var(--q-line-soft); border-radius: 6px; overflow: hidden; }

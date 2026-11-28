@@ -11,6 +11,7 @@ import type { CardNodeType } from '../types'
 import { ui, useBoardUi } from '../uiStore'
 import { useBoardActions } from '../useBoardActions'
 import { useZoomLevel } from '../useZoomLevel'
+import { TitleText } from '../../page/TitleText'
 
 /** M18: a Card's thread on the Board: a speech mark and the count, a tick when resolved. Words for screen readers. */
 function CommentBadge({ count, compact = false }: { count: CommentCount; compact?: boolean }) {
@@ -106,7 +107,7 @@ function CardNodeImpl({ id, data, selected, isConnectable }: NodeProps<CardNodeT
                 className={`qb-card__title${card.title ? '' : ' is-empty'}`}
                 onDoubleClick={canEdit ? (e) => (e.stopPropagation(), ui.edit(id, 'title')) : undefined}
               >
-                {card.title || 'Untitled'}
+                {card.title ? <TitleText title={card.title} /> : 'Untitled'}
               </div>
             )}
             {editing === 'summary' ? (
@@ -153,7 +154,7 @@ function CardNodeImpl({ id, data, selected, isConnectable }: NodeProps<CardNodeT
               <span>{STATUS_SHORT[card.status]}</span>
               {comments && <CommentBadge count={comments} compact />}
             </span>
-            <div className={`qb-card__title${card.title ? '' : ' is-empty'}`}>{card.title || 'Untitled'}</div>
+            <div className={`qb-card__title${card.title ? '' : ' is-empty'}`}>{card.title ? <TitleText title={card.title} /> : 'Untitled'}</div>
           </>
         )}
         {level === 'tile' && (
@@ -161,7 +162,7 @@ function CardNodeImpl({ id, data, selected, isConnectable }: NodeProps<CardNodeT
             <span className="qb-card__status qb-card__status--tile">
               <StatusGlyph status={card.status} size={40} label={null} />
             </span>
-            <div className={`qb-card__title${card.title ? '' : ' is-empty'}`}>{card.title || 'Untitled'}</div>
+            <div className={`qb-card__title${card.title ? '' : ' is-empty'}`}>{card.title ? <TitleText title={card.title} /> : 'Untitled'}</div>
           </>
         )}
       </div>

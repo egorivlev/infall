@@ -7,6 +7,7 @@ import { MarkdownView } from '../page/MarkdownView'
 import { firstName } from '../page/people'
 import { ACCEPT_HELD, HELD_LINE, codeOf, decidedLine, failureSentence, viaLine } from './words'
 import type { People } from './words'
+import { TitleText } from '../page/TitleText'
 
 type Props = {
   vm: SuggestionVM
@@ -39,7 +40,7 @@ function CardName({ card }: { card: CardVM }) {
       title="Show this Card on the Board"
       onClick={() => boardBridge.focus('card', card.id)}
     >
-      {card.title || 'Untitled'}
+      {card.title ? <TitleText title={card.title} /> : 'Untitled'}
     </button>
   )
 }
@@ -288,7 +289,7 @@ function SuggestionBlockImpl({ vm, me, people, owners, cards, branchId, previewi
       {offering && (
         <div className="qs-offer" data-testid={`suggestion-offer-${s.id}`}>
           <div className="qs-offer__added">
-            ✓ Source added to Card: {addedTo?.title || forCard?.title || 'Untitled'}
+            ✓ Source added to Card: <TitleText title={addedTo?.title || forCard?.title || 'Untitled'} />
           </div>
           <div className="qs-offer__row">
             <label className="qs-offer__check">

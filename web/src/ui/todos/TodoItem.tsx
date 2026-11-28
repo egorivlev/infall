@@ -9,6 +9,7 @@ import { branchPath } from '../shell/router'
 import { useOnBoard } from '../shell/useOnBoard'
 import { firstName, MAX_TEXT } from './model'
 import type { CardRef } from './model'
+import { TitleText } from '../page/TitleText'
 
 export const CARD_REMOVED_TITLE = 'The To-do is kept; the Card it pointed to was removed.'
 
@@ -184,7 +185,7 @@ function CardChip({ card }: { card: CardRef }) {
         onClick={() => onBoard(() => boardBridge.focus('card', card.id))}
       >
         <span className="qt-chip__key">Card:</span>{SP}
-        <span className="qt-chip__title">{card.title}</span>
+        <span className="qt-chip__title"><TitleText title={card.title} /></span>
       </button>
     )
   }
@@ -205,7 +206,7 @@ function CardChip({ card }: { card: CardRef }) {
           {card.branch}
         </span>{SP}
         <span className="qt-chip__key">· Card:</span>{SP}
-        <span className="qt-chip__title">{card.title}</span>{SP}
+        <span className="qt-chip__title"><TitleText title={card.title} /></span>{SP}
         <span className="qt-chip__arrow" aria-hidden="true">
           ↗
         </span>
@@ -216,7 +217,7 @@ function CardChip({ card }: { card: CardRef }) {
     return (
       <span className="qt-chip">
         <span className="qt-chip__key">Card:</span>{SP}
-        <span className="qt-chip__title">{card.title}</span>
+        <span className="qt-chip__title"><TitleText title={card.title} /></span>
       </span>
     )
   }
@@ -227,7 +228,7 @@ function CardChip({ card }: { card: CardRef }) {
         <path d="M3 3 L7 7 M7 3 L3 7" />
       </svg>
       <span className="qt-chip__key">Card removed ·</span>{SP}
-      <span className="qt-chip__title qt-chip__title--gone">{card.title}</span>
+      <span className="qt-chip__title qt-chip__title--gone"><TitleText title={card.title} /></span>
     </span>
   )
 }
