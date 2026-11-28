@@ -4,6 +4,8 @@ import { useStore } from 'zustand'
 import { createStore } from 'zustand/vanilla'
 import { claudeProvider, openRouterProvider } from './ai-providers'
 import type { AiProvider, AiTurn, ChatMessage } from './ai-providers'
+import { createAiFiles } from './ai-files'
+import type { PickedFile } from './ai-files'
 import { CUT_OFF, loadAi, saveAi, withinLimits } from './ai-storage'
 import type { StorageLike, StoredConversation } from './ai-storage'
 import { sync } from './board-sync'
@@ -135,6 +137,9 @@ function sentence(e: unknown): string {
   return e.message.trim() === '' ? NO_ANSWER : e.message.slice(0, MAX_ERROR)
 }
 
+/** What the desktop app answers when a session that read files is resumed without them (desktop.md, M21). */
+const FILES_GONE = 'This Conversation used your files, which are gone now. Start a new conversation.'
+
 const LOADING: AiSetup = { provider: 'none', reason: 'loading', desktop: false, openrouter: { enabled: false } }
 const NO_SUMMARIES: Summary[] = []
 
@@ -154,12 +159,13 @@ export function createAi(options: AiOptions = {}) {
   const setTimer = options.setTimer ?? ((fn, ms) => globalThis.setTimeout(fn, ms))
   const clearTimer = options.clearTimer ?? ((h) => globalThis.clearTimeout(h as number))
   const now = options.now ?? Date.now
+  const files = createAiFiles(desktop)
   const providerFor =
     options.provider ??
     ((setup: AiSetup): AiProvider | null => {
       if (setup.provider === 'openrouter') return openRouterProvider()
       const bridge = setup.provider === 'claude-code' ? desktop() : undefined
-      return bridge ? claudeProvider(bridge) : null
+      return bridge ? claudeProvider(bridge, files) : null
     })
 
   const store = createStore<AiSnapshot>(() => ({ setup: LOADING, conversations: NO_SUMMARIES, current: null, busy: false }))
@@ -238,7 +244,8 @@ export function createAi(options: AiOptions = {}) {
     if (owner === null) return
     const conversations: StoredConversation[] = list.map((c) => {
       const session = sessions.get(c.id)
-      return session === undefined ? c : { ...c, session }
+      // The session of a Conversation that read files stays in memory only (desktop.md, M21).
+      return session === undefined || files.ever(c.id) ? c : { ...c, session }
     })
     saveAi(storage(), owner, { conversations, current: currentId })
   }
@@ -255,9 +262,18 @@ export function createAi(options: AiOptions = {}) {
     if (saving) write()
   }
 
+  // A Conversation the page lets go of that ever had a file or a folder: the app forgets it, and so does the page —
+  // its Claude session still holds what was read, so a Conversation reopened later must start a new one (desktop.md, M21).
+  function dropFiles(id: string | null) {
+    if (id === null || !files.ever(id)) return
+    sessions.delete(id)
+    void files.forget(id)
+  }
+
   function enforceLimits() {
     const kept = withinLimits(list, [currentId, run?.conversation ?? null])
     if (kept === list) return
+    for (const c of list) if (!kept.includes(c)) dropFiles(c.id)
     list = kept
     for (const id of [...sessions.keys()]) if (!list.some((c) => c.id === id)) sessions.delete(id)
   }
@@ -317,6 +333,8 @@ export function createAi(options: AiOptions = {}) {
         settle(r, 'done', { model: event.model ?? fallbackModel, session: event.session })
       } else if (event.type === 'error') {
         const message = event.message.trim()
+        // The app will not resume a session that read files which are gone: the next turn starts a new one.
+        if (message === FILES_GONE) sessions.delete(r.conversation)
         settle(r, 'error', { error: message === '' ? NO_ANSWER : message.slice(0, MAX_ERROR) })
       } else {
         if (event.type === 'delta') r.text += event.text
@@ -392,6 +410,7 @@ export function createAi(options: AiOptions = {}) {
     }
     const resume = sessions.get(conversation.id)
     if (resume) turn.resume = resume
+    turn.conversation = conversation.id
     const next: AiConversation = {
       ...conversation,
       title: conversation.title === '' ? titleOf(prompt) : conversation.title,
@@ -429,6 +448,7 @@ export function createAi(options: AiOptions = {}) {
     }
     const resume = sessions.get(conversation.id)
     if (resume) turn.resume = resume
+    turn.conversation = conversation.id
     replaceConversation(conversation.id, (c) => ({ ...c, messages: c.messages.map((m) => (m.id === messageId ? answer : m)) }))
     const r = begin(conversation.id, answer.id)
     publish()
@@ -438,7 +458,10 @@ export function createAi(options: AiOptions = {}) {
   // ---- Conversations ----
 
   function newConversation() {
-    if (owner === null || draft?.id === currentId) return
+    if (owner === null || (draft?.id === currentId && !(currentId !== null && files.ever(currentId)))) return
+    // Its files and folder go with it (desktop.md, M21).
+    dropFiles(currentId)
+    if (draft?.id === currentId) draft = null
     const at = now()
     draft = { id: newId(), title: '', createdAt: at, updatedAt: at, messages: [] }
     currentId = draft.id
@@ -448,6 +471,7 @@ export function createAi(options: AiOptions = {}) {
 
   function open(id: string) {
     if (id === currentId || !list.some((c) => c.id === id)) return
+    dropFiles(currentId)
     draft = null
     currentId = id
     publish()
@@ -460,9 +484,33 @@ export function createAi(options: AiOptions = {}) {
     if (draft?.id === id) draft = null
     list = list.filter((c) => c.id !== id)
     sessions.delete(id)
+    dropFiles(id)
     if (currentId === id) currentId = null
     publish()
     save()
+  }
+
+  // ---- files and a folder for the current Conversation (M21) ----
+
+  // The id of the current Conversation; an empty one is made when there is none yet.
+  function currentConversation(): string {
+    member('give the AI files')
+    if (!find(currentId)) {
+      const at = now()
+      draft = { id: newId(), title: '', createdAt: at, updatedAt: at, messages: [] }
+      currentId = draft.id
+      publish()
+      save()
+    }
+    return currentId!
+  }
+
+  const filesApi = {
+    available: () => setup.provider === 'claude-code' && files.available(),
+    add: (picked: readonly PickedFile[]) => files.add(currentConversation(), picked),
+    remove: (id: string) => files.remove(currentConversation(), id),
+    openFolder: () => files.openFolder(currentConversation()),
+    closeFolder: () => files.closeFolder(currentConversation()),
   }
 
   // ---- Pin ----
@@ -593,6 +641,7 @@ export function createAi(options: AiOptions = {}) {
     flush()
     ownerKey = key
     owner = s.status === 'signed_in' && s.member.role !== 'guest' ? s.member.id : null
+    for (const c of [...list, ...(draft ? [draft] : [])]) dropFiles(c.id)
     sessions.clear()
     draft = null
     list = []
@@ -646,7 +695,9 @@ export function createAi(options: AiOptions = {}) {
 
   return {
     store,
+    files,
     api: {
+      files: filesApi,
       refresh,
       newConversation,
       open,
@@ -671,4 +722,12 @@ export const ai = aiSync.api
 
 export function useAi(): AiSnapshot {
   return useStore(aiSync.store)
+}
+
+const NO_FILES = { items: [], folder: null, earlier: false } as const
+
+/** The files and folder of the current Conversation (M21). */
+export function useAiFiles(): { items: readonly { id: string; name: string; size: number }[]; folder: string | null; earlier: boolean } {
+  const id = useStore(aiSync.store, (s) => s.current?.id ?? null)
+  return useStore(aiSync.files.store, (s) => (id === null ? NO_FILES : (s.byConversation[id] ?? NO_FILES)))
 }

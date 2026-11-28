@@ -6,9 +6,9 @@ import { ops } from './ops'
 import { membersStore } from './people'
 import { sessionStore } from './session-store'
 import type { SuggestionWorld } from './suggestions'
-import { createSuggestions, sourceMeta, toSuggestionVMs } from './suggestions'
+import { acceptOps, createSuggestions, sourceMeta, toSuggestionVMs } from './suggestions'
 import { FakeServer, FakeSocket, FakeTimers, GUEST, ME, OTHER, settle } from './testing'
-import type { CardVM, Op, SourceVM, Suggestion } from './types'
+import type { BlockVM, CardVM, FrameVM, Op, SourceVM, Suggestion } from './types'
 
 let server: FakeServer
 let timers: FakeTimers
@@ -694,6 +694,54 @@ describe('reject and reopen', () => {
   })
 })
 
+describe('M21: held Suggestions', () => {
+  it('lists a held one for its creator, and shares it: shown as shared at once, then as the server says', async () => {
+    const held = server.suggest({ card: 'a', source: WANG }, ME.id, undefined, true)
+    await openLive()
+    expect(item(held.id).suggestion.held).toBe(true)
+    const gate = deferred()
+    server.suggestionGate = gate.promise
+    const sharing = suggestions.share(held.id)
+    expect(item(held.id).suggestion).not.toHaveProperty('held')
+    gate.release()
+    await sharing
+    expect(calls('POST')).toEqual([{ method: 'POST', path: `/api/suggestions/${held.id}/share`, body: undefined }])
+    expect(item(held.id).suggestion).not.toHaveProperty('held')
+    expect(server.suggestions[0]).not.toHaveProperty('held')
+  })
+  it('takes a share back when the server refuses', async () => {
+    const held = server.suggest({ card: 'a', source: WANG }, ME.id, undefined, true)
+    await openLive()
+    server.suggestionFail = { status: 500, code: 'internal' }
+    await expect(suggestions.share(held.id)).rejects.toMatchObject({ status: 500 })
+    expect(item(held.id).suggestion.held).toBe(true)
+  })
+  it('refuses without a request: one that is not held, one already decided, an unknown one', async () => {
+    const open = server.suggest({ card: 'a', source: WANG })
+    const done = server.suggest({ card: 'b', source: WANG }, ME.id, undefined, true)
+    await openLive()
+    await suggestions.reject(done.id)
+    const sent = calls('POST').length
+    await expect(suggestions.share(open.id)).rejects.toMatchObject({ status: 404, code: 'not_found' })
+    await expect(suggestions.share(done.id)).rejects.toMatchObject({ status: 409, code: 'already_decided' })
+    await expect(suggestions.share('ghost')).rejects.toMatchObject({ status: 404 })
+    expect(calls('POST')).toHaveLength(sent)
+  })
+  it('a held one of someone else is not in the fake list, and cannot be shared by another Member', async () => {
+    const theirs = server.suggest({ card: 'a', source: WANG }, OTHER.id, undefined, true)
+    await openLive()
+    expect(items()).toEqual([])
+    const r = await server.fetch(`/api/suggestions/${theirs.id}/share`, { method: 'POST' })
+    expect(r.status).toBe(404)
+  })
+  it('a held one can be accepted and rejected like any other, and stays held when rejected', async () => {
+    const held = server.suggest({ card: 'a', source: WANG }, ME.id, undefined, true)
+    await openLive()
+    await suggestions.reject(held.id)
+    expect(item(held.id).suggestion.held).toBe(true)
+  })
+})
+
 describe('a Guest', () => {
   beforeEach(() => {
     server.suggest({ card: 'a', source: WANG })
@@ -720,6 +768,198 @@ describe('a Guest', () => {
     expect(items()).toHaveLength(1)
     sessionStore.setState({ status: 'signed_in', member: GUEST }, true)
     expect(items()).toEqual([])
+  })
+})
+
+// ---- M20: new Cards and Page text ----
+
+const blockVM = (id: string, card: string, order: string, text: string, over: Partial<BlockVM> = {}): BlockVM => ({ id, card, type: 'text', text, title: '', order, ...over })
+const frameVM = (id: string, title: string, x = 1000, y = 1000): FrameVM => ({ id, title, x, y, w: 800, h: 500 })
+const forNewCard = (new_card: NonNullable<Suggestion['new_card']>, over: Partial<Suggestion> = {}): Suggestion => ({
+  id: `x${made++}`,
+  branch: 'main-id',
+  kind: 'card',
+  new_card,
+  reason: 'Because.',
+  created_by: OTHER.id,
+  created_at: 1,
+  state: 'pending',
+  ...over,
+})
+const forBlock = (card: string, block: NonNullable<Suggestion['block']>, over: Partial<Suggestion> = {}): Suggestion => ({
+  id: `x${made++}`,
+  branch: 'main-id',
+  kind: 'block',
+  card,
+  block,
+  reason: 'Because.',
+  created_by: OTHER.id,
+  created_at: 1,
+  state: 'pending',
+  ...over,
+})
+const pageOf = (...list: BlockVM[]) => new Map([['a', list]])
+const ctxOf = (w: Partial<SuggestionWorld> = {}) => ({ world: world(w), me: 'me-1', now: 1234.6 })
+const ACCEPT_MARKS = (model: string) => ({ ai_model: { Text: model }, ai_pinned_by: { Text: 'me-1' }, ai_pinned_at: { Float: 1235 }, ai_reviewed_by: 'Null' })
+
+describe('M20: a new Card ready to show', () => {
+  it('shows the title, the status word and the Frame, and joins the Card it relates to', () => {
+    const w = world({ frames: [frameVM('f', 'Noise')] })
+    expect(one(forNewCard({ title: 'Decoder limits', status: 'open_question', frame: 'f', related_to: 'a', text: 'x' }), w)).toMatchObject({
+      title: 'Decoder limits',
+      meta: 'Open question · in Frame Noise',
+      target: 'Board: main',
+      cards: ['a'],
+      stale: false,
+      frame: 'Noise',
+    })
+    expect(one(forNewCard({ title: 'T' }), w)).toMatchObject({ meta: 'Idea', cards: [], stale: false })
+  })
+  it('does not name a Frame that has gone, and is not stale for it', () => {
+    const vm = one(forNewCard({ title: 'T', frame: 'gone' }))
+    expect(vm.meta).toBe('Idea')
+    expect(vm.stale).toBe(false)
+    expect(vm).not.toHaveProperty('frame')
+  })
+  it('is stale when the Card it relates to is not live', () => {
+    expect(one(forNewCard({ title: 'T', related_to: 'zzz' }))).toMatchObject({ stale: true, staleReason: 'The Card it relates to was removed.', cards: [] })
+  })
+})
+
+describe('M20: Page text ready to show', () => {
+  const base = { action: 'replace' as const, text: 'New', target: 'b1', base: 'Old' }
+  const w = (text = 'Old', over: Partial<BlockVM> = {}) => world({ blocks: pageOf(blockVM('b1', 'a', 'U', text, over)) })
+  it('names the Card and what it does', () => {
+    expect(one(forBlock('a', { action: 'add', text: 'More' }))).toMatchObject({ title: 'Threshold', target: 'for Card: Threshold', meta: 'Adds text to the Page', cards: ['a'], stale: false })
+    expect(one(forBlock('a', base), w())).toMatchObject({ meta: 'Replaces text on the Page', stale: false })
+  })
+  it('is stale when the Card is not live', () => {
+    expect(one(forBlock('zzz', { action: 'add', text: 'x' }))).toMatchObject({ stale: true, staleReason: 'The Card was removed.', cards: [] })
+  })
+  it('replace is stale when the Block was changed, is no longer text, is on another Card, or has gone; add never is for a Block that has gone', () => {
+    expect(one(forBlock('a', base), w('Edited'))).toMatchObject({ stale: true, staleReason: 'The block was changed after this was suggested.' })
+    expect(one(forBlock('a', base), w('Old', { type: 'run' }))).toMatchObject({ stale: true, staleReason: 'The block was changed after this was suggested.' })
+    expect(one(forBlock('a', base), world({ blocks: new Map([['b', [blockVM('b1', 'b', 'U', 'Old')]]]) }))).toMatchObject({ stale: true, staleReason: 'The block was removed.' })
+    expect(one(forBlock('a', base))).toMatchObject({ stale: true, staleReason: 'The block was removed.' })
+    expect(one(forBlock('a', { action: 'add', text: 'x', target: 'gone' }))).toMatchObject({ stale: false })
+  })
+})
+
+describe('M20: acceptOps', () => {
+  const NEW = /^[0-9a-f-]{36}$/
+  it('a Card with only a title: one Create at a place, status idea', () => {
+    const r = acceptOps(one(forNewCard({ title: 'T' })), ctxOf())
+    expect(r.cardId).toMatch(NEW)
+    expect(r.ops).toEqual([{ Create: { entity: r.cardId, kind: 'Card', fields: { x: { Float: expect.any(Number) }, y: { Float: expect.any(Number) }, title: { Text: 'T' }, status: { Text: 'idea' } } } }])
+  })
+  it('a Card with summary, status, text and related_to: Card, marked text Block, related Connection from the other Card', () => {
+    const r = acceptOps(one(forNewCard({ title: 'T', summary: 'S', status: 'reading', text: '# Hi', related_to: 'a' }, { model: 'claude-x' })), ctxOf())
+    expect(r.ops).toHaveLength(3)
+    expect(r.ops[0]).toMatchObject({ Create: { entity: r.cardId, kind: 'Card', fields: { title: { Text: 'T' }, summary: { Text: 'S' }, status: { Text: 'reading' } } } })
+    expect(r.ops[1]).toEqual({
+      Create: { entity: expect.stringMatching(NEW), kind: 'Block', fields: { card: { Ref: r.cardId }, type: { Text: 'text' }, order: { Text: expect.any(String) }, text: { Text: '# Hi' }, ...ACCEPT_MARKS('claude-x') } },
+    })
+    expect(r.ops[2]).toEqual({ Create: { entity: expect.stringMatching(NEW), kind: 'Connection', fields: { from: { Ref: 'a' }, to: { Ref: r.cardId }, kind: { Text: 'related' } } } })
+  })
+  it('puts the Card next to related_to, inside a live Frame, and beside the Cards otherwise', () => {
+    const at = (s: Suggestion, w: Partial<SuggestionWorld>) => {
+      const op = acceptOps(one(s, world(w)), ctxOf(w)).ops[0] as unknown as { Create: { fields: { x: { Float: number }; y: { Float: number } } } }
+      return { x: op.Create.fields.x.Float, y: op.Create.fields.y.Float }
+    }
+    const cards = [{ ...cardVM('a', 'A'), x: 0, y: 0 }]
+    const frames = [frameVM('f', 'F')]
+    expect(at(forNewCard({ title: 'T', related_to: 'a', frame: 'f' }), { cards, frames })).toEqual({ x: 256, y: 0 })
+    const inFrame = at(forNewCard({ title: 'T', frame: 'f' }), { cards, frames })
+    expect(inFrame.x).toBeGreaterThanOrEqual(1000)
+    expect(inFrame.y).toBeGreaterThanOrEqual(1000)
+    expect(at(forNewCard({ title: 'T', frame: 'gone' }), { cards, frames })).toEqual({ x: 224 + 96, y: 0 })
+  })
+  it('marks the text "unknown" when the AI named no model', () => {
+    const r = acceptOps(one(forNewCard({ title: 'T', text: 'x' })), ctxOf())
+    expect((r.ops[1] as { Create: { fields: object } }).Create.fields).toMatchObject(ACCEPT_MARKS('unknown'))
+  })
+  it('a Card suggestion needs a live related_to', () => {
+    expect(() => acceptOps(one(forNewCard({ title: 'T', related_to: 'zzz' })), ctxOf())).toThrow(expect.objectContaining({ code: 'stale' }))
+  })
+  it('adds a Block at the end of the Page with no target, or when the target has gone', () => {
+    const w = { blocks: pageOf(blockVM('b1', 'a', 'U', 'one'), blockVM('b2', 'a', 'V', 'two')) }
+    for (const target of [undefined, 'gone']) {
+      const r = acceptOps(one(forBlock('a', { action: 'add', text: 'More', target }, { model: 'm' }), world(w)), ctxOf(w))
+      expect(r).toEqual({
+        cardId: 'a',
+        ops: [{ Create: { entity: expect.stringMatching(NEW), kind: 'Block', fields: { card: { Ref: 'a' }, type: { Text: 'text' }, order: { Text: expect.any(String) }, text: { Text: 'More' }, ...ACCEPT_MARKS('m') } } }],
+      })
+      const order = ((r.ops[0] as unknown as { Create: { fields: { order: { Text: string } } } }).Create.fields.order).Text
+      expect(order > 'V').toBe(true)
+    }
+  })
+  it('adds a Block right after its target, between it and the next', () => {
+    const w = { blocks: pageOf(blockVM('b1', 'a', 'U', 'one'), blockVM('b2', 'a', 'V', 'two')) }
+    const r = acceptOps(one(forBlock('a', { action: 'add', text: 'More', target: 'b1' }), world(w)), ctxOf(w))
+    const order = ((r.ops[0] as unknown as { Create: { fields: { order: { Text: string } } } }).Create.fields.order).Text
+    expect(order > 'U' && order < 'V').toBe(true)
+  })
+  it('adds the first Block of an empty Page', () => {
+    const r = acceptOps(one(forBlock('a', { action: 'add', text: 'First' })), ctxOf())
+    expect(r.ops).toHaveLength(1)
+  })
+  it('replaces the text of its target and marks it, taking an earlier review back', () => {
+    const w = { blocks: pageOf(blockVM('b1', 'a', 'U', 'Old')) }
+    const r = acceptOps(one(forBlock('a', { action: 'replace', text: 'New', target: 'b1', base: 'Old' }, { model: ' m ' }), world(w)), ctxOf(w))
+    expect(r).toEqual({
+      cardId: 'a',
+      ops: [
+        { Set: { entity: 'b1', field: 'text', value: { Text: 'New' } } },
+        { Set: { entity: 'b1', field: 'ai_model', value: { Text: 'm' } } },
+        { Set: { entity: 'b1', field: 'ai_pinned_by', value: { Text: 'me-1' } } },
+        { Set: { entity: 'b1', field: 'ai_pinned_at', value: { Float: 1235 } } },
+        { Set: { entity: 'b1', field: 'ai_reviewed_by', value: 'Null' } },
+      ],
+    })
+  })
+  it('refuses a replace whose target has gone or changed, and a Block of a Card that has gone', () => {
+    const base = { action: 'replace' as const, text: 'New', target: 'b1', base: 'Old' }
+    const changed = { blocks: pageOf(blockVM('b1', 'a', 'U', 'Edited')) }
+    expect(() => acceptOps(one(forBlock('a', base)), ctxOf())).toThrow(expect.objectContaining({ code: 'stale' }))
+    expect(() => acceptOps(one(forBlock('a', base), world(changed)), ctxOf(changed))).toThrow(expect.objectContaining({ code: 'stale' }))
+    expect(() => acceptOps(one(forBlock('zzz', { action: 'add', text: 'x' })), ctxOf())).toThrow(expect.objectContaining({ code: 'stale' }))
+  })
+})
+
+describe('M20: accepting on the Board', () => {
+  const sent = (n = 0) => (calls('POST')[n]!.body as { ops: Op[] }).ops
+  it('a new Card with text and a Connection reaches the Board, marked as AI text, and opens that Card', async () => {
+    server.suggest({ new_card: { title: 'Decoder limits', summary: 'Why', status: 'open_question', text: 'Some **text**', related_to: 'a' }, model: 'claude-x' })
+    await openLive()
+    const result = await suggestions.accept('s3')
+    expect(sent()).toHaveLength(3)
+    expect(snap().cards.find((c) => c.id === result.cardId)).toMatchObject({ title: 'Decoder limits', summary: 'Why', status: 'open_question', blocks: 1 })
+    expect(snap().connections).toMatchObject([{ from: 'a', to: result.cardId, kind: 'related' }])
+    expect(sync.page(result.cardId!).blocks[0]).toMatchObject({ text: 'Some **text**', ai: { model: 'claude-x', pinnedBy: ME.id } })
+    expect(sync.page(result.cardId!).blocks[0]!.ai).not.toHaveProperty('reviewedBy')
+    expect(item('s3').suggestion.state).toBe('accepted')
+  })
+  it('new Page text goes after its target; a replace sets the text and marks', async () => {
+    server.commit([ops.addBlock({ id: 'b1', card: 'a', text: 'one', order: 'U' }), ops.addBlock({ id: 'b2', card: 'a', text: 'two', order: 'V' })], OTHER.id)
+    const add = server.suggest({ card: 'a', block: { action: 'add', text: 'between', target: 'b1' } })
+    const replace = server.suggest({ card: 'a', block: { action: 'replace', text: 'one, better', target: 'b2', base: 'two' } })
+    await openLive()
+    expect(await suggestions.accept(add.id)).toEqual({ cardId: 'a' })
+    expect(sync.page('a').blocks.map((b) => b.text)).toEqual(['one', 'between', 'two'])
+    await suggestions.accept(replace.id)
+    const b2 = sync.page('a').blocks.find((b) => b.id === 'b2')!
+    expect(b2.text).toBe('one, better')
+    expect(b2.ai).toMatchObject({ model: 'unknown', pinnedBy: ME.id })
+  })
+  it('a replace turns stale when the Block is edited, and cannot be accepted', async () => {
+    server.commit([ops.addBlock({ id: 'b1', card: 'a', text: 'one', order: 'U' })], OTHER.id)
+    const s = server.suggest({ card: 'a', block: { action: 'replace', text: 'better', target: 'b1', base: 'one' } })
+    const ws = await openLive()
+    expect(items()[0]).toMatchObject({ stale: false })
+    ws.receive(server.external([ops.setBlockText('b1', 'edited')]))
+    expect(items()[0]).toMatchObject({ stale: true, staleReason: 'The block was changed after this was suggested.' })
+    await expect(suggestions.accept(s.id)).rejects.toMatchObject({ code: 'stale', message: 'The block was changed after this was suggested.' })
+    expect(calls('POST')).toEqual([])
   })
 })
 

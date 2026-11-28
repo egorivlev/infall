@@ -2,6 +2,7 @@ import { useEffect, useId, useRef } from 'react'
 import type { KeyboardEvent } from 'react'
 import { ai } from '../../lib'
 import { CrossIcon } from './icons'
+import { Files } from './Files'
 import { sidebarState, useSidebarState } from './state'
 import type { Scope } from './useScope'
 import { scopeLabel, sendError, titleOf } from './words'
@@ -11,10 +12,12 @@ type Props = {
   busy: boolean
   /** False when no AI is set up: the composer is shown, but nothing can be asked. */
   ready: boolean
+  /** M21: the desktop app's Claude Code is the AI, so files and a folder can be given to it. */
+  files?: boolean
 }
 
 /** Asks about what the Member is looking at. The draft lives outside the component, so it survives closing the sidebar. */
-export function Composer({ scope, busy, ready }: Props) {
+export function Composer({ scope, busy, ready, files = false }: Props) {
   const id = useId()
   const draft = useSidebarState((s) => s.draft)
   const area = useRef<HTMLTextAreaElement>(null)
@@ -127,6 +130,7 @@ export function Composer({ scope, busy, ready }: Props) {
           </div>
         )}
       </div>
+      {files && ready && <Files busy={busy} />}
       <p className="qa-composer__error" role="alert">
         {error}
       </p>

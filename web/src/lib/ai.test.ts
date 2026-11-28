@@ -400,6 +400,7 @@ describe('a turn', () => {
       id: turn.id,
       prompt: 'Second question',
       scope: { branch: 'b-id', branchName: 'try-QEC' },
+      conversation: a.store.getState().current!.id,
       messages: [
         { role: 'user', content: 'First question' },
         { role: 'assistant', content: 'First answer' },
@@ -1329,5 +1330,167 @@ describe('pin', () => {
     sessionStore.setState({ status: 'signed_in', member: GUEST }, true)
     const a = make({ board: sync })
     await expect(a.api.pin('any', { id: 'a', title: 'Threshold' })).rejects.toMatchObject({ status: 403, code: 'forbidden' })
+  })
+})
+
+describe('files and a folder (M21)', () => {
+  const withDesk = async () => {
+    const desk = fakeDesktop({ claudeVersion: '2.1.0' })
+    const a = make({ desktop: () => desk })
+    await a.api.refresh()
+    return { a, desk }
+  }
+  const file = (name: string, size = 4) => ({ name, size, bytes: async () => new Uint8Array(size) })
+
+  it('sends the Conversation id with every turn, the same for the whole Conversation, and a new one after New Conversation', async () => {
+    const { a, desk } = await withDesk()
+    await exchange(a, 'One', 'A')
+    const first = snap(a).current!.id
+    await exchange(a, 'Two', 'B')
+    expect(fake.runs.map((r) => r.turn.conversation)).toEqual([first, first])
+    a.api.newConversation()
+    await settle()
+    expect(desk.fileCalls).toEqual([]) // it never had a file: nothing to forget
+    await exchange(a, 'Three', 'C')
+    const second = snap(a).current!.id
+    expect(second).not.toBe(first)
+    expect(fake.last().turn.conversation).toBe(second)
+  })
+
+  it('adds files and a folder to the current Conversation, making one when there is none, and offers them to the system text', async () => {
+    const { a, desk } = await withDesk()
+    expect(a.api.files.available()).toBe(true)
+    await a.api.files.add([file('a.pdf')])
+    await a.api.files.openFolder()
+    const id = snap(a).current!.id
+    expect(desk.fileCalls).toEqual([`add ${id} a.pdf 4`, `open ${id}`])
+    expect(a.files.describe(id)).toEqual({ names: ['a.pdf'], folder: 'Notes', earlier: false })
+    await exchange(a, 'Look', 'Seen')
+    expect(snap(a).current!.id).toBe(id)
+    expect(fake.last().turn.conversation).toBe(id)
+  })
+
+  it('New Conversation forgets a Conversation that ever had files, even from an empty one, and drops its Claude session', async () => {
+    const { a, desk } = await withDesk()
+    await exchange(a, 'One', 'A', { session: 'sess-1' })
+    const id = snap(a).current!.id
+    await a.api.files.add([file('a.pdf')])
+    a.api.newConversation()
+    await settle()
+    expect(snap(a).current!.id).not.toBe(id)
+    expect(desk.fileCalls.at(-1)).toBe(`forget ${id}`)
+    expect(a.files.ever(id)).toBe(false)
+    a.flush()
+    expect(stored().conversations.find((c: { id: string }) => c.id === id)).not.toHaveProperty('session')
+    // Reopened, it resumes nothing.
+    a.api.open(id)
+    const sending = a.api.send('Again', SCOPE)
+    expect(fake.last().turn).not.toHaveProperty('resume')
+    fake.last().end()
+    await sending
+  })
+
+  it('never writes the Claude session of a Conversation that ever had files to storage, even after a flush on sign-out', async () => {
+    const { a } = await withDesk()
+    await a.api.files.add([file('a.pdf')])
+    await exchange(a, 'Look', 'Seen', { session: 'secret-session' })
+    const id = snap(a).current!.id
+    a.flush()
+    expect(JSON.stringify(stored())).not.toContain('secret-session')
+    await a.api.files.remove(a.files.get(id).items[0]!.id)
+    a.flush()
+    expect(JSON.stringify(stored())).not.toContain('secret-session')
+    // Another turn still resumes it in memory.
+    const sending = a.api.send('More', SCOPE)
+    expect(fake.last().turn.resume).toBe('secret-session')
+    fake.last().end()
+    await sending
+    sessionStore.setState({ status: 'signed_in', member: OTHER }, true)
+    await settle()
+    expect(JSON.stringify(stored())).not.toContain('secret-session')
+  })
+
+  it('a Conversation without files keeps storing its session', async () => {
+    const { a } = await withDesk()
+    await exchange(a, 'Plain', 'ok', { session: 'plain-session' })
+    a.flush()
+    expect(JSON.stringify(stored())).toContain('plain-session')
+  })
+
+  it('shows the app\'s refusal to resume as the turn\'s error, as it is, and forgets the session', async () => {
+    const { a } = await withDesk()
+    await a.api.files.add([file('a.pdf')])
+    await exchange(a, 'Look', 'Seen', { session: 'sess-x' })
+    const sentence = 'This Conversation used your files, which are gone now. Start a new conversation.'
+    const sending = a.api.send('Again', SCOPE)
+    expect(fake.last().turn.resume).toBe('sess-x')
+    fake.last().emit({ type: 'error', message: sentence })
+    fake.last().end()
+    await sending
+    expect(answer(a)).toMatchObject({ status: 'error', error: sentence })
+    const retrying = a.api.send('Third', SCOPE)
+    expect(fake.last().turn).not.toHaveProperty('resume')
+    fake.last().end()
+    await retrying
+  })
+
+  it('an empty Conversation whose files were all taken away still counts as one with files', async () => {
+    const { a, desk } = await withDesk()
+    await a.api.files.add([file('a.pdf')])
+    const id = snap(a).current!.id
+    await a.api.files.remove(a.files.get(id).items[0]!.id)
+    a.api.newConversation()
+    await settle()
+    expect(desk.fileCalls.at(-1)).toBe(`forget ${id}`)
+  })
+
+  it('opening another Conversation, and deleting one, forget one that had files and drop its session', async () => {
+    const { a, desk } = await withDesk()
+    await exchange(a, 'One', 'A', { session: 's1' })
+    const one = snap(a).current!.id
+    a.api.newConversation()
+    await exchange(a, 'Two', 'B', { session: 's2' })
+    const two = snap(a).current!.id
+    await a.api.files.add([file('x.txt')])
+    a.api.open(one)
+    await settle()
+    expect(desk.fileCalls.at(-1)).toBe(`forget ${two}`)
+    a.api.open(two)
+    await a.api.files.add([file('y.txt')])
+    a.api.remove(two)
+    await settle()
+    expect(desk.fileCalls.at(-1)).toBe(`forget ${two}`)
+    expect(a.files.ever(two)).toBe(false)
+  })
+
+  it('the list limit forgets a Conversation it drops that had files', async () => {
+    const { a, desk } = await withDesk()
+    await exchange(a, 'First', 'A')
+    const first = snap(a).current!.id
+    await a.api.files.add([file('x.txt')])
+    for (let i = 0; i < 60; i++) {
+      clock += 1
+      a.api.newConversation()
+      await exchange(a, `Q${i}`, 'A')
+    }
+    expect(snap(a).conversations.some((c) => c.id === first)).toBe(false)
+    expect(desk.fileCalls).toContain(`forget ${first}`)
+  })
+
+  it('a new session for the Member forgets the old one\'s Conversations that had files', async () => {
+    const { a, desk } = await withDesk()
+    await a.api.files.add([file('x.txt')])
+    const id = snap(a).current!.id
+    sessionStore.setState({ status: 'signed_in', member: OTHER }, true)
+    await settle()
+    expect(desk.fileCalls).toContain(`forget ${id}`)
+  })
+
+  it('has no files on OpenRouter or in a browser: nothing is available and nothing is forgotten', async () => {
+    const a = await ready()
+    expect(a.files.available()).toBe(false)
+    await exchange(a, 'One', 'A')
+    a.api.newConversation()
+    await expect(a.api.files.add([file('x')])).rejects.toMatchObject({ code: 'no_bridge' })
   })
 })

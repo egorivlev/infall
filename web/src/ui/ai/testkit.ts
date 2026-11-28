@@ -52,6 +52,23 @@ export function createFakeAiLib() {
   const aiStore = create<AiSnapshot>(() => EMPTY)
   const boardStore = create<BoardSnapshot>(() => BOARD)
 
+  const filesStore = create<{ items: { id: string; name: string; size: number }[]; folder: string | null; earlier: boolean }>(() => ({ items: [], folder: null, earlier: false }))
+  // The commands change what is shown, as the data layer does; a test makes one reject with `mockRejectedValueOnce`.
+  const files = {
+    available: vi.fn((): boolean => true),
+    add: vi.fn(async (picked: readonly { name: string; size: number }[]): Promise<void> => {
+      filesStore.setState((s) => ({ earlier: true, items: [...s.items, ...picked.map((f, i) => ({ id: `f${s.items.length + i}`, name: f.name, size: f.size }))] }))
+    }),
+    remove: vi.fn(async (id: string): Promise<void> => {
+      filesStore.setState((s) => ({ items: s.items.filter((f) => f.id !== id) }))
+    }),
+    openFolder: vi.fn(async (): Promise<void> => {
+      filesStore.setState({ folder: 'Notes', earlier: true })
+    }),
+    closeFolder: vi.fn(async (): Promise<void> => {
+      filesStore.setState({ folder: null })
+    }),
+  }
   const ai = {
     refresh: vi.fn(async (): Promise<void> => {}),
     newConversation: vi.fn((): void => {}),
@@ -61,6 +78,7 @@ export function createFakeAiLib() {
     retry: vi.fn(async (_messageId: string): Promise<void> => {}),
     stop: vi.fn((): void => {}),
     pin: vi.fn(async (_messageId: string, _card: { id: string; title: string }): Promise<{ block: string }> => ({ block: 'blk-1' })),
+    files,
   }
 
   const conversation = (messages: AiMessage[], id = 'c1'): AiConversation => ({ id, title: messages[0]?.text ?? '', createdAt: 1, updatedAt: 2, messages })
@@ -82,7 +100,17 @@ export function createFakeAiLib() {
     reset() {
       aiStore.setState(EMPTY, true)
       boardStore.setState(BOARD, true)
-      for (const fn of Object.values(ai)) fn.mockReset()
+      for (const fn of Object.values(ai)) if (typeof fn === 'function') fn.mockReset()
+      filesStore.setState({ items: [], folder: null, earlier: false })
+      files.available.mockReset().mockImplementation(() => true)
+      files.add.mockReset().mockImplementation(async (picked) => {
+        filesStore.setState((s) => ({ earlier: true, items: [...s.items, ...picked.map((f, i) => ({ id: `f${s.items.length + i}`, name: f.name, size: f.size }))] }))
+      })
+      files.remove.mockReset().mockImplementation(async (id) => {
+        filesStore.setState((s) => ({ items: s.items.filter((f) => f.id !== id) }))
+      })
+      files.openFolder.mockReset().mockImplementation(async () => filesStore.setState({ folder: 'Notes', earlier: true }))
+      files.closeFolder.mockReset().mockImplementation(async () => filesStore.setState({ folder: null }))
       ai.refresh.mockImplementation(async () => {})
       ai.send.mockImplementation(async () => {})
       ai.retry.mockImplementation(async () => {})
@@ -90,7 +118,7 @@ export function createFakeAiLib() {
     },
     /** `vi.mock('../../lib', () => fake.module())`. */
     module() {
-      return { ai, useAi: () => aiStore(), useBoard: () => boardStore() }
+      return { ai, useAi: () => aiStore(), useAiFiles: () => filesStore(), useBoard: () => boardStore() }
     },
   }
 }

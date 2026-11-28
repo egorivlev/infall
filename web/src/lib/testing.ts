@@ -388,7 +388,33 @@ export function fakeDesktop(options: { installed?: boolean; claudeVersion?: stri
     script: null as AiEvent[] | null,
     runs,
     cancelled,
+    /** M21: what the page asked of the file commands, in order: `add <conversation> <name> <bytes>`, `remove …`, `open …`, `close …`, `forget …`. */
+    fileCalls: [] as string[],
+    /** The folder the dialog picks next; null: cancelled. */
+    folderPick: 'Notes' as string | null,
+    /** When set, the next file command rejects with this sentence. */
+    fileFail: null as string | null,
     claude: {
+      async addFile(conversation: string, file: { name: string; bytes: Uint8Array }) {
+        desk.fileCalls.push(`add ${conversation} ${file.name} ${file.bytes.length}`)
+        if (desk.fileFail !== null) throw new Error(desk.fileFail)
+        return { id: `f${desk.fileCalls.length}`, name: file.name, size: file.bytes.length }
+      },
+      async removeFile(conversation: string, id: string): Promise<void> {
+        desk.fileCalls.push(`remove ${conversation} ${id}`)
+        if (desk.fileFail !== null) throw new Error(desk.fileFail)
+      },
+      async openFolder(conversation: string): Promise<{ name: string } | null> {
+        desk.fileCalls.push(`open ${conversation}`)
+        if (desk.fileFail !== null) throw new Error(desk.fileFail)
+        return desk.folderPick === null ? null : { name: desk.folderPick }
+      },
+      async closeFolder(conversation: string): Promise<void> {
+        desk.fileCalls.push(`close ${conversation}`)
+      },
+      async forget(conversation: string): Promise<void> {
+        desk.fileCalls.push(`forget ${conversation}`)
+      },
       async status(): Promise<{ installed: boolean; version?: string }> {
         desk.statusCalls++
         if (desk.statusFails) throw new Error('bridge down')
@@ -933,25 +959,34 @@ export class FakeServer {
   suggest(
     input:
       | { card: string; source: NonNullable<Suggestion['source']>; reason?: string; model?: string }
-      | { connection: NonNullable<Suggestion['connection']>; reason?: string; model?: string },
+      | { connection: NonNullable<Suggestion['connection']>; reason?: string; model?: string }
+      | { new_card: NonNullable<Suggestion['new_card']>; reason?: string; model?: string }
+      | { card: string; block: NonNullable<Suggestion['block']>; reason?: string; model?: string },
+    /** M21: made while the AI could read the Member's files. */
     author = this.actor.id,
     key?: string,
+    held = false,
   ): Suggestion {
     const s: Suggestion = {
       id: `s${this.n++}`,
       branch: this.find(key).info.id,
-      kind: 'connection' in input ? 'connection' : 'source',
+      kind: 'connection' in input ? 'connection' : 'new_card' in input ? 'card' : 'block' in input ? 'block' : 'source',
       reason: input.reason ?? 'Because.',
       created_by: author,
       created_at: this.now,
       state: 'pending',
     }
     if ('connection' in input) s.connection = { ...input.connection }
-    else {
+    else if ('new_card' in input) s.new_card = { ...input.new_card }
+    else if ('block' in input) {
+      s.card = input.card
+      s.block = { ...input.block }
+    } else {
       s.card = input.card
       s.source = { ...input.source }
     }
     if (input.model !== undefined) s.model = input.model
+    if (held) s.held = true
     this.suggestions.push(s)
     return s
   }
@@ -961,6 +996,8 @@ export class FakeServer {
     const branch = this.find(key).info.id
     return this.suggestions
       .filter((s) => s.branch === branch && (s.state === 'pending' || (s.decided_at ?? 0) > this.now - WEEK))
+      // M21: a held one exists only for the Member who made it.
+      .filter((s) => !s.held || s.created_by === this.actor.id)
       .map((s, i) => ({ s, i }))
       .sort((a, b) => b.s.created_at - a.s.created_at || b.i - a.i)
       .map(({ s }) => ({ ...s }))
@@ -977,7 +1014,7 @@ export class FakeServer {
       if (!path.startsWith('/api/suggestions?') || !this.all.some((b) => b.info.id === id)) return fail(404, 'not_found')
       return { status: 200, body: { suggestions: this.suggestionsOf(id!) } }
     }
-    const m = /^\/api\/suggestions\/([^/?]+)\/(accept|reject|reopen)$/.exec(path)
+    const m = /^\/api\/suggestions\/([^/?]+)\/(accept|reject|reopen|share)$/.exec(path)
     if (method !== 'POST' || !m) return fail(404, 'not_found', 'no route')
     if (this.suggestionGate) await this.suggestionGate
     if (this.suggestionFail) {
@@ -989,6 +1026,16 @@ export class FakeServer {
     const was = this.suggestions[at]
     if (!was) return fail(404, 'not_found')
     const what = m[2]
+    // M21: a held one is not there for anyone else, and only a held one can be shared.
+    if (was.held && was.created_by !== this.actor.id) return fail(404, 'not_found')
+    if (what === 'share') {
+      if (!was.held || was.created_by !== this.actor.id) return fail(404, 'not_found')
+      if (was.state !== 'pending') return fail(409, 'already_decided')
+      const { held: _held, ...rest } = was
+      const suggestion: Suggestion = rest
+      this.suggestions[at] = suggestion
+      return { status: 200, body: { suggestion } }
+    }
     if (was.state !== (what === 'reopen' ? 'rejected' : 'pending')) return fail(409, 'already_decided')
     if (what === 'reopen') {
       const { decided_by: _by, decided_at: _at, ...rest } = was

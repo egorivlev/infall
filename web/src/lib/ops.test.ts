@@ -203,6 +203,24 @@ describe('op builders: Pin (M7)', () => {
     expect(() => ops.pinBlock({ ...input, order: '' })).toThrow(RangeError)
     expect(() => ops.pinBlock({ ...input, pinnedAt: NaN })).toThrow(RangeError)
   })
+  it('pinBlock with unreviewed also writes ai_reviewed_by as Null; createCard takes a summary', () => {
+    const op = ops.pinBlock({ id: 'k', card: 'a', text: 't', order: 'V', model: 'm', pinnedBy: 'me', pinnedAt: 5, unreviewed: true })
+    if (!('Create' in op)) throw new Error('not create')
+    expect(op.Create.fields.ai_reviewed_by).toBe('Null')
+    const c = ops.createCard({ id: 'c', x: 1, y: 2, title: 'T', summary: 'S', status: 'idea' })
+    if (!('Create' in c)) throw new Error('not create')
+    expect(c.Create.fields.summary).toEqual({ Text: 'S' })
+  })
+  it('setAiText sets the text and the marks of a Pin, and takes an earlier review back', () => {
+    expect(ops.setAiText('k', { text: 'new', model: 'm', pinnedBy: 'me', pinnedAt: 7.4 })).toEqual([
+      { Set: { entity: 'k', field: 'text', value: { Text: 'new' } } },
+      { Set: { entity: 'k', field: 'ai_model', value: { Text: 'm' } } },
+      { Set: { entity: 'k', field: 'ai_pinned_by', value: { Text: 'me' } } },
+      { Set: { entity: 'k', field: 'ai_pinned_at', value: { Float: 7 } } },
+      { Set: { entity: 'k', field: 'ai_reviewed_by', value: 'Null' } },
+    ])
+    expect(() => ops.setAiText('k', { text: 'x', model: 'm', pinnedBy: '', pinnedAt: 1 })).toThrow(RangeError)
+  })
   it('markReviewed sets ai_reviewed_by; an empty id takes the mark back', () => {
     expect(ops.markReviewed('k', 'other')).toEqual({ Set: { entity: 'k', field: 'ai_reviewed_by', value: { Text: 'other' } } })
     expect(ops.markReviewed('k', '')).toEqual({ Set: { entity: 'k', field: 'ai_reviewed_by', value: 'Null' } })

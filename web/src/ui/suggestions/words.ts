@@ -26,10 +26,17 @@ export function decidedLine(s: Suggestion, people: People, me: string | undefine
 }
 
 /** A plain sentence for a decision that did not go through. */
-export function failureSentence(e: unknown, action: 'accept' | 'reject' | 'reopen'): string {
+export function failureSentence(e: unknown, action: 'accept' | 'reject' | 'reopen' | 'share'): string {
   const code = codeOf(e)
+  if (action === 'share') {
+    if (code === 'already_decided') return 'This one was already decided, so it cannot be shared.'
+    if (code === 'not_found') return 'This Suggestion is no longer yours to share.'
+    if (code === 'network') return 'Cannot reach the server. Try again in a moment.'
+    return 'This Suggestion could not be shared. Try again in a moment.'
+  }
   if (code === 'already_decided') return 'Someone else already decided this one.'
-  if (action === 'accept' && (code === 'rejected' || code === 'stale')) return 'The Card this was for is no longer on this Branch.'
+  if (action === 'accept' && code === 'stale') return 'This Suggestion is out of date: what it was for has changed or is gone.'
+  if (action === 'accept' && code === 'rejected') return 'The Card this was for is no longer on this Branch.'
   if (code === 'network') return 'Cannot reach the server. Try again in a moment.'
   if (action === 'accept') return 'This Suggestion could not be accepted. Try again in a moment.'
   if (action === 'reject') return 'This Suggestion could not be rejected. Try again in a moment.'
@@ -40,3 +47,7 @@ export function codeOf(e: unknown): string | undefined {
   const code = typeof e === 'object' && e !== null && 'code' in e ? (e as { code: unknown }).code : undefined
   return typeof code === 'string' ? code : undefined
 }
+
+/** M21: on a held Suggestion, and on its Accept button (api.md §22). */
+export const HELD_LINE = 'Only you see this'
+export const ACCEPT_HELD = 'Accept — adds it to the Board for everyone'
