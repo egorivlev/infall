@@ -53,7 +53,7 @@ pub fn allowed_tools() -> String {
 
 /// The arguments after the program name. The token is NOT here: it is only in the file at
 /// `mcp_config`. The prompt is not here either: it goes to standard input.
-pub fn build_args(request: &RunRequest, mcp_config: &Path) -> Vec<OsString> {
+pub(crate) fn build_args(request: &RunRequest, mcp_config: &Path) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         // Print mode: answer and exit. The prompt is read from standard input.
         "--print",
@@ -173,7 +173,7 @@ fn access_note(access: &Access) -> String {
 
 /// The MCP config file: one HTTP server, the Infall tool endpoint, with the access token;
 /// for a run with files also the header that holds its Suggestions (api.md §22).
-pub fn mcp_config_json(request: &RunRequest) -> String {
+pub(crate) fn mcp_config_json(request: &RunRequest) -> String {
     let mut headers = serde_json::Map::new();
     headers.insert(
         "Authorization".into(),
