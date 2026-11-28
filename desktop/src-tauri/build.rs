@@ -59,6 +59,14 @@ fn main() {
             "pick_folder",
             "folder_file_chunk",
             "open_external_finish",
+            // Files and a folder for an AI Conversation (desktop.md, M21).
+            "ai_file_begin",
+            "ai_file_chunk",
+            "ai_file_finish",
+            "ai_file_remove",
+            "ai_folder_open",
+            "ai_folder_close",
+            "ai_forget",
             // The Runner, for the server's pages: status, open the settings, ask for a Run
             // (`runner_start`: one that names its language and environment, M19 and M19b),
             // cancel it. Nothing that chooses an interpreter or approves.

@@ -6,6 +6,8 @@ What changed in Infall, newest first. The format follows [Keep a Changelog](http
 
 ### Added
 
+- **An AI can suggest new Cards and Page text.** Besides Sources and Connections, the AI (sidebar, Claude app connector or OpenRouter) can now propose a new Card, with a summary, a status, a Frame, a first text on its Page and a Card it relates to, and can propose a new text Block on a Card's Page or new text for an existing one. Nothing changes until a Member accepts it in Suggestions. Accepted text is marked AI-generated and not reviewed, as Pinned text is, and a proposed rewrite of a Block that someone has changed since cannot be accepted. The tools are `suggest_card` and `suggest_block`, and `get_card` now also lists the Page's Blocks with their ids. The server's schema is version 9.
+- **Files and a folder for the AI sidebar** (desktop app). **Add files…**, dropping files, and **Open folder…** let Claude Code read them during one Conversation, with its Read, Glob and Grep tools only: still no shell, no writing, no web. Suggestions it makes meanwhile are **held**: only you see them until you **Share with the team**, so text on a Board cannot get a private file copied to everyone. Files go when the Conversation is cleared or the window closes.
 - **The desktop app updates itself.** A build from this repository's releases looks for a newer one (at start and while it runs, at most once a day, and from **Infall → Check for updates…**), downloads it, checks it against the update key built into the app, and asks **Restart to update** or **Later**; the start screen keeps the line. Restarting backs up every Local Workspace first. **Infall → Get beta builds** follows the build of every change to `main` (the Latest build release, looked for every five minutes) instead of published versions. An app installed before this has no updater and is downloaded once more by hand. *Seen: the check, the download and the signature check against a feed on the same Mac. Seen since, on a Mac with Apple silicon: a beta build found, downloaded and installed by **Restart to update**, the app opening again by itself with no second question from macOS. Not seen: an update on Windows, Ubuntu or an Intel Mac, an update to a published version, the question arriving by itself over an open Workspace.* ([release.md §11](docs/specs/release.md#11-updates-m20-groundwork))
 - **An outdated Team server is said.** A Team server's health check names its version, and the desktop app, when it opens a Team Workspace whose server is older than the app, says so once ("This workspace's server is outdated": everything that server has still works; what is newer appears once an Admin updates the server). A server too old for the app to work with is not opened, with a sentence asking for an Admin to update it; no server is that old today. *Seen as tests only.* ([desktop.md](docs/specs/desktop.md#an-outdated-team-server-built-2026-11-28))
 
@@ -13,6 +15,10 @@ What changed in Infall, newest first. The format follows [Keep a Changelog](http
 
 - A 0.x release on GitHub is no longer marked as a pre-release (a version like `1.2.0-rc.1` still is): installed apps update to the newest release that is not one.
 - `GET /api/health` also answers the server's `version`. It is public, as the health check always was: anyone who can reach a Team server can read which version it runs.
+
+### Fixed
+
+- **Windows: the AI sidebar finds a Claude Code installed with npm.** Such an install leaves only `claude.cmd` and `claude.ps1` on `PATH`, and the app looked for `claude.exe` there alone; it now also uses the `claude.exe` inside npm's package beside them. *Tested with folders on macOS; not run on Windows.*
 
 ## [0.9.0] — not yet released
 

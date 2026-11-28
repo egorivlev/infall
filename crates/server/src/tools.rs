@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::runs;
-use crate::store::{SuggestionKind, SuggestionRecord};
+use crate::store::{BlockAction, SuggestionKind, SuggestionRecord};
 
 /// The most Cards `list_cards` returns.
 pub const MAX_CARDS: usize = 200;
@@ -20,6 +20,8 @@ pub const MAX_CONNECTIONS: usize = 500;
 pub const MAX_SOURCES: usize = 500;
 /// The most characters of a Page `get_card` returns before cutting it with "…".
 pub const MAX_PAGE_CHARS: usize = 20_000;
+/// The most characters of Block text, all Blocks together, `get_card` lists in `blocks`.
+pub const MAX_BLOCKS_TEXT_CHARS: usize = 20_000;
 /// The most characters of a Run's captured output `get_card` returns: its end.
 pub const MAX_RUN_OUTPUT_CHARS: usize = 4_000;
 
@@ -31,7 +33,8 @@ const FRAME_SIZE: (f64, f64) = (520.0, 360.0);
 /// What a tool gives back: JSON for the model, or a sentence saying what to correct.
 pub type ToolResult = Result<Value, String>;
 
-fn text<'a>(e: &'a Entity, field: &str) -> &'a str {
+/// A Text field's value; empty when it is unset or not text.
+pub(crate) fn text<'a>(e: &'a Entity, field: &str) -> &'a str {
     match e.get(field) {
         FieldValue::Text(s) => s,
         _ => "",
@@ -45,7 +48,7 @@ fn number(e: &Entity, field: &str, default: f64) -> f64 {
     }
 }
 
-fn reference(e: &Entity, field: &str) -> Option<EntityId> {
+pub(crate) fn reference(e: &Entity, field: &str) -> Option<EntityId> {
     match e.get(field) {
         FieldValue::Ref(id) => Some(*id),
         _ => None,
@@ -72,6 +75,28 @@ pub fn live_card(board: &Board, raw: &str) -> Result<EntityId, String> {
             "There is no Card with id \"{}\" on this Branch. Use list_cards to find Card ids.",
             shown(raw)
         )),
+    }
+}
+
+/// The live Frame with that title (trimmed, ignoring case), as `list_cards` takes it: the
+/// first in id order when several share it.
+pub fn live_frame(board: &Board, title: &str) -> Result<EntityId, String> {
+    live(board, EntityKind::Frame)
+        .find(|(_, f)| same_title(text(f, "title"), title))
+        .map(|(id, _)| id)
+        .ok_or_else(|| {
+            format!(
+                "There is no Frame titled \"{}\" on this Branch.",
+                shown(title.trim())
+            )
+        })
+}
+
+/// A Block's `type`, unset meaning `text`.
+pub(crate) fn block_type(block: &Entity) -> &str {
+    match text(block, "type") {
+        "" => "text",
+        t => t,
     }
 }
 
@@ -155,7 +180,7 @@ fn frame_of<'a>(frames: &'a [FrameBox<'a>], card: &Entity) -> Option<&'a str> {
     frames.iter().find(|f| f.contains(c)).map(|f| f.title)
 }
 
-fn same_title(a: &str, b: &str) -> bool {
+pub(crate) fn same_title(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
@@ -402,17 +427,22 @@ fn block_markdown(block: &Entity, names: &BTreeMap<MemberId, String>) -> Option<
     }
 }
 
-/// The Markdown of a Card's Page: its visible Blocks in `order` (then id), joined by blank
-/// lines, cut at `MAX_PAGE_CHARS` characters with "…".
-fn page_of(board: &Board, card: EntityId, names: &BTreeMap<MemberId, String>) -> String {
+/// The visible Blocks of a Card's Page in `order` (then id).
+fn page_blocks(board: &Board, card: EntityId) -> Vec<(EntityId, &Entity)> {
     let mut blocks: Vec<(&str, EntityId, &Entity)> = visible(board, EntityKind::Block)
         .filter(|(_, b)| reference(b, "card") == Some(card))
         .map(|(id, b)| (text(b, "order"), id, b))
         .collect();
     blocks.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-    let page = blocks
+    blocks.into_iter().map(|(_, id, b)| (id, b)).collect()
+}
+
+/// The Markdown of a Card's Page: its visible Blocks in `order` (then id), joined by blank
+/// lines, cut at `MAX_PAGE_CHARS` characters with "…".
+fn page_of(board: &Board, card: EntityId, names: &BTreeMap<MemberId, String>) -> String {
+    let page = page_blocks(board, card)
         .iter()
-        .filter_map(|(_, _, block)| block_markdown(block, names))
+        .filter_map(|(_, block)| block_markdown(block, names))
         .collect::<Vec<_>>()
         .join("\n\n");
     match page.char_indices().nth(MAX_PAGE_CHARS) {
@@ -445,6 +475,37 @@ pub fn get_card(board: &Board, card: &str, names: &BTreeMap<MemberId, String>) -
         m.insert("frame".into(), json!(f));
     }
     m.insert("page".into(), json!(page_of(board, id, names)));
+
+    // The Blocks themselves, so that a Block can be named: the text of text Blocks only,
+    // as stored, up to `MAX_BLOCKS_TEXT_CHARS` in all.
+    let mut used = 0;
+    let mut truncated = false;
+    let blocks: Vec<Value> = page_blocks(board, id)
+        .into_iter()
+        .map(|(block_id, block)| {
+            let kind = block_type(block);
+            let mut b = Map::new();
+            b.insert("id".into(), json!(block_id));
+            b.insert("type".into(), json!(kind));
+            if kind == "text" {
+                let body = text(block, "text");
+                let chars = body.chars().count();
+                if !truncated && used + chars <= MAX_BLOCKS_TEXT_CHARS {
+                    used += chars;
+                    b.insert("text".into(), json!(body));
+                } else {
+                    truncated = true;
+                }
+            }
+            // AI-generated for as long as `ai_pinned_by` is set (core.md §1).
+            b.insert("ai".into(), json!(!text(block, "ai_pinned_by").is_empty()));
+            Value::Object(b)
+        })
+        .collect();
+    m.insert("blocks".into(), Value::Array(blocks));
+    if truncated {
+        m.insert("blocks_truncated".into(), json!(true));
+    }
 
     // A Source attached twice is listed once.
     let attached: BTreeSet<EntityId> = visible(board, EntityKind::Attachment)
@@ -533,9 +594,63 @@ fn named(board: &Board, id: Uuid) -> String {
     }
 }
 
+/// The start of a proposed text in a sentence: its first line, at most 80 characters, in
+/// quotes.
+fn opening(body: &str) -> String {
+    let line = body
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let mut shown: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(80)
+        .collect();
+    if line.chars().count() > 80 || body.trim().lines().count() > 1 {
+        shown.push('…');
+    }
+    format!("\"{shown}\"")
+}
+
 /// One sentence saying what a Suggestion proposes.
 pub fn suggestion_summary(board: &Board, s: &SuggestionRecord) -> String {
     match s.kind {
+        SuggestionKind::Card => match &s.new_card {
+            Some(c) => {
+                let mut sentence = format!("Add the Card \"{}\"", c.title);
+                if let Some(frame) = c.frame {
+                    match title_of(board, EntityId(frame)).trim() {
+                        "" => sentence.push_str(" in a Frame"),
+                        t => sentence.push_str(&format!(" in the Frame \"{t}\"")),
+                    }
+                }
+                if let Some(other) = c.related_to {
+                    sentence.push_str(&format!(", connected to {}", named(board, other)));
+                }
+                sentence
+            }
+            None => "Add a Card".to_string(),
+        },
+        SuggestionKind::Block => {
+            let card = s
+                .card
+                .map_or_else(|| "a Card".to_string(), |c| named(board, c));
+            match &s.block {
+                Some(b) if b.action == BlockAction::Replace => format!(
+                    "Rewrite a Block on the Page of {card}: {}",
+                    opening(&b.text)
+                ),
+                Some(b) if b.target.is_some() => {
+                    format!("Add a Block to the Page of {card}: {}", opening(&b.text))
+                }
+                Some(b) => format!(
+                    "Add a Block at the end of the Page of {card}: {}",
+                    opening(&b.text)
+                ),
+                None => format!("Change the Page of {card}"),
+            }
+        }
         SuggestionKind::Source => {
             let source = s.source.clone().unwrap_or_default();
             let mut parts = Vec::new();
@@ -1002,6 +1117,96 @@ mod tests {
                 { "name": "main", "changes": 1 },
                 { "name": "alt", "parent": "main", "changes": 2 }
             ])
+        );
+    }
+
+    #[test]
+    fn get_card_leaves_out_block_text_from_the_block_that_would_pass_the_limit() {
+        let mut b = Board::new();
+        let a = card(&mut b, "A", 0.0, 0.0);
+        let first = block(&mut b, a, "a", &"é".repeat(MAX_BLOCKS_TEXT_CHARS - 10));
+        let exact = block(&mut b, a, "b", &"x".repeat(10));
+        let got = get_card(&b, &a.0.to_string(), &BTreeMap::new()).unwrap();
+        assert_eq!(got["blocks"][0]["id"], json!(first));
+        assert_eq!(
+            got["blocks"][1]["text"],
+            "x".repeat(10),
+            "exactly the limit"
+        );
+        assert!(got.get("blocks_truncated").is_none());
+
+        let over = block(&mut b, a, "c", "y");
+        // A short one after it is left out too: the list is cut there.
+        let short = block(&mut b, a, "d", "");
+        let got = get_card(&b, &a.0.to_string(), &BTreeMap::new()).unwrap();
+        let blocks = got["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[1]["id"], json!(exact));
+        assert_eq!(
+            blocks[2],
+            json!({ "id": over, "type": "text", "ai": false })
+        );
+        assert_eq!(
+            blocks[3],
+            json!({ "id": short, "type": "text", "ai": false })
+        );
+        assert_eq!(got["blocks_truncated"], true);
+    }
+
+    #[test]
+    fn card_and_block_suggestions_are_summed_up_in_one_sentence() {
+        use crate::store::{SuggestedBlock, SuggestedCard, SuggestionState};
+        let mut b = Board::new();
+        let a = card(&mut b, "Spin glasses", 0.0, 0.0);
+        let frame = create(&mut b, EntityKind::Frame, &[("title", t("Mean field"))]);
+        let suggestion = |kind, card, new_card, block| SuggestionRecord {
+            id: Uuid::new_v4(),
+            branch: infall_core::BranchId(Uuid::new_v4()),
+            kind,
+            card,
+            source: None,
+            connection: None,
+            new_card,
+            block,
+            reason: "r".into(),
+            created_by: MemberId(Uuid::new_v4()),
+            model: None,
+            created_at: 0,
+            state: SuggestionState::Pending,
+            decided_by: None,
+            decided_at: None,
+            held: false,
+        };
+        let new_card = SuggestedCard {
+            title: "Parisi".into(),
+            summary: None,
+            status: None,
+            frame: Some(frame.0),
+            text: None,
+            related_to: Some(a.0),
+        };
+        assert_eq!(
+            suggestion_summary(
+                &b,
+                &suggestion(SuggestionKind::Card, None, Some(new_card), None)
+            ),
+            "Add the Card \"Parisi\" in the Frame \"Mean field\", connected to Card \"Spin glasses\""
+        );
+        let rewrite = SuggestedBlock {
+            action: BlockAction::Replace,
+            text: format!("\n{}\nsecond line", "w".repeat(90)),
+            target: Some(Uuid::new_v4()),
+            base: Some("old".into()),
+        };
+        assert_eq!(
+            suggestion_summary(
+                &b,
+                &suggestion(SuggestionKind::Block, Some(a.0), None, Some(rewrite))
+            ),
+            format!(
+                "Rewrite a Block on the Page of Card \"Spin glasses\": \"{}…\"",
+                "w".repeat(80)
+            )
         );
     }
 }

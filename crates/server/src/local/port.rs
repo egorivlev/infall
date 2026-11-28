@@ -318,6 +318,15 @@ fn strip_local(path: &Path, stamp: bool, files: bool) -> rusqlite::Result<()> {
             params![KEPT_SETTINGS[0], KEPT_SETTINGS[1]],
         )?;
     }
+    // Held Suggestions (api.md §22): only the Local Workspace's own Member's go with it.
+    // (A file from before schema version 9, imported as it is, has none.)
+    if has_column(&tx, "suggestions", "held")? && has_table(&tx, "members")? {
+        tx.execute(
+            "DELETE FROM suggestions WHERE held = 1
+             AND created_by NOT IN (SELECT id FROM members WHERE email IS NOT NULL)",
+            [],
+        )?;
+    }
     if has_table(&tx, "members")? {
         let ids: Vec<String> = {
             let mut stmt = tx.prepare("SELECT id FROM members WHERE email IS NOT NULL")?;
@@ -349,8 +358,9 @@ fn strip_local(path: &Path, stamp: bool, files: bool) -> rusqlite::Result<()> {
 /// docs/specs/team-move.md lists — sessions, invites, access tokens, AI settings and keys,
 /// every setting, and of each Member everything but their name: email, password hash,
 /// access time (Guests, who are not Members, go entirely) — marks it as a Team Workspace's
-/// file, records who exported it (`by`, else the oldest Admin), and rebuilds it. Without
-/// `files`, the stored PDFs and their text are taken out too.
+/// file, records who exported it (`by`, else the oldest Admin), and rebuilds it. Held
+/// Suggestions go, but for those of `by` (api.md §22); with no `by` (the command line) all
+/// of them. Without `files`, the stored PDFs and their text are taken out too.
 fn strip_team(path: &Path, by: Option<MemberId>, files: bool) -> rusqlite::Result<()> {
     let mut conn = Connection::open(path)?;
     let _mode: String = conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
@@ -361,6 +371,13 @@ fn strip_team(path: &Path, by: Option<MemberId>, files: bool) -> rusqlite::Resul
         delete_files(&tx)?;
     }
     tx.execute("DELETE FROM settings", [])?;
+    // An Admin's export does not hand them other Members' held Suggestions.
+    if has_column(&tx, "suggestions", "held")? {
+        tx.execute(
+            "DELETE FROM suggestions WHERE held = 1 AND (?1 IS NULL OR created_by <> ?1)",
+            params![by.map(|m| m.0.to_string())],
+        )?;
+    }
     let exporter: Option<String> = match by {
         Some(m) => Some(m.0.to_string()),
         None => tx
@@ -788,6 +805,16 @@ fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
         params![name],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// Whether `table` exists and has `column`.
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        params![table, column],
         |r| r.get(0),
     )?;
     Ok(n > 0)

@@ -31,9 +31,10 @@ function orderKey(order: string): string {
 }
 
 export const ops = {
-  createCard(input: { id?: string; x: number; y: number; title?: string; status?: Status }): Op {
+  createCard(input: { id?: string; x: number; y: number; title?: string; summary?: string; status?: Status }): Op {
     const fields: Fields = { x: num(input.x), y: num(input.y) }
     if (input.title) fields.title = txt(input.title)
+    if (input.summary) fields.summary = txt(input.summary)
     if (input.status) fields.status = txt(input.status)
     return { Create: { entity: input.id ?? newId(), kind: 'Card', fields } }
   },
@@ -106,14 +107,39 @@ export const ops = {
     return set(block, 'env', env === null || env === '' ? 'Null' : txt(env))
   },
   /** A text Block pinned from an AI Conversation: it carries what produced it, who pinned it, and when (unix ms). */
-  pinBlock(input: { id?: string; card: string; text: string; order: string; model: string; pinnedBy: string; pinnedAt: number }): Op {
+  pinBlock(input: {
+    id?: string
+    card: string
+    text: string
+    order: string
+    model: string
+    pinnedBy: string
+    pinnedAt: number
+    /** Also write `ai_reviewed_by` as Null, as an accepted Suggestion does (api.md §21). */
+    unreviewed?: boolean
+  }): Op {
     if (input.pinnedBy === '') throw new RangeError('A pinned block needs the Member who pinned it.')
     const fields: Fields = { card: { Ref: input.card }, type: txt('text'), order: txt(orderKey(input.order)) }
     if (input.text !== '') fields.text = txt(input.text)
     if (input.model !== '') fields.ai_model = txt(input.model)
     fields.ai_pinned_by = txt(input.pinnedBy)
     fields.ai_pinned_at = num(input.pinnedAt)
+    if (input.unreviewed) fields.ai_reviewed_by = 'Null'
     return { Create: { entity: input.id ?? newId(), kind: 'Block', fields } }
+  },
+  /**
+   * New text for a text Block that comes from an AI (an accepted Suggestion, api.md §21): the text, and the marks of a
+   * Pin — model, who accepted, when — with any earlier review taken back.
+   */
+  setAiText(block: string, input: { text: string; model: string; pinnedBy: string; pinnedAt: number }): Op[] {
+    if (input.pinnedBy === '') throw new RangeError('AI text needs the Member who accepted it.')
+    return [
+      set(block, 'text', input.text === '' ? 'Null' : txt(input.text)),
+      set(block, 'ai_model', input.model === '' ? 'Null' : txt(input.model)),
+      set(block, 'ai_pinned_by', txt(input.pinnedBy)),
+      set(block, 'ai_pinned_at', num(input.pinnedAt)),
+      set(block, 'ai_reviewed_by', 'Null'),
+    ]
   },
   /** Marks a pinned Block as reviewed by a Member; '' takes the mark back. */
   markReviewed(block: string, memberId: string): Op {

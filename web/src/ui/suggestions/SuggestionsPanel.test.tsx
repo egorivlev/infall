@@ -7,8 +7,8 @@ vi.mock('../../lib', async (orig) => fake.module(await orig<typeof import('../..
 
 const { ApiError } = await import('../../lib')
 const { SuggestionsPanel } = await import('./SuggestionsPanel')
-const { suggestionsPanel, useBoardRequest, useSuggestionsPanel } = await import('../bridge')
-const { ANA, MEI, at, card, connectionSuggestion, sourceSuggestion } = await import('./testkit')
+const { suggestionsPanel, useBoardRequest, usePagePanel, useSuggestionsPanel } = await import('../bridge')
+const { ANA, MEI, at, blockSuggestion, card, cardSuggestion, connectionSuggestion, sourceSuggestion } = await import('./testkit')
 const { MAIN } = await import('../history/testkit')
 
 const { boardStore, membersStore, suggestions, todos } = fake
@@ -444,5 +444,151 @@ describe('getting around', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Close Suggestions' }))
     expect(useSuggestionsPanel.getState().open).toBe(false)
     expect(onClose).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('M20: a new Card', () => {
+  it('shows kind, title, status and Frame, why, the first lines of its text, and who proposed it', async () => {
+    fake.show(cardSuggestion('n1'))
+    renderPanel()
+    await settle()
+    const b = within(block('n1'))
+    expect(b.getByText('Card')).toHaveClass('qs-kind')
+    expect(b.getByText('Decoder limits')).toHaveClass('qs-item__title')
+    expect(b.getByText('Open question · in Frame Noise')).toBeInTheDocument()
+    expect(block('n1').querySelector('.qs-item__why')).toHaveTextContent('Why: The Page mentions decoders but no Card covers them.')
+    const excerpt = block('n1').querySelector('.qs-item__excerpt')!
+    expect(excerpt).toHaveTextContent('First line Second line Third line Fourth line…')
+    expect(excerpt).not.toHaveTextContent('Fifth line')
+    expect(b.getByText("via Mei's AI · claude-opus-4 · 14 Nov")).toBeInTheDocument()
+    expect(b.getByRole('button', { name: 'Accept' })).toBeEnabled()
+  })
+
+  it('accepting calls suggestions.accept, shows the new Card on the Board and opens its Page', async () => {
+    fake.show(cardSuggestion('n1'))
+    renderPanel()
+    await settle()
+    fireEvent.click(within(block('n1')).getByRole('button', { name: 'Accept' }))
+    await settle()
+    expect(suggestions.accept).toHaveBeenCalledExactlyOnceWith('n1')
+    expect(within(block('n1')).getByText('Accepted by you · just now')).toBeInTheDocument()
+    expect(useBoardRequest.getState().request).toMatchObject({ type: 'focus', target: 'card', id: 'new-card' })
+    expect(usePagePanel.getState().cardId).toBe('new-card')
+    expect(screen.queryByTestId('suggestion-offer-n1')).toBeNull()
+  })
+
+  it('stale: says why, offers only Reject', async () => {
+    fake.show(cardSuggestion('n1', {}, { stale: true, staleReason: 'The Card it relates to was removed.', cards: [] }))
+    renderPanel()
+    await settle()
+    const b = within(block('n1'))
+    expect(b.getByText('The Card it relates to was removed.')).toBeInTheDocument()
+    expect(b.queryByRole('button', { name: 'Accept' })).toBeNull()
+    expect(b.getByRole('button', { name: 'Reject' })).toBeEnabled()
+  })
+})
+
+describe('M20: Page text', () => {
+  it('a replace shows the Card, the new text as Markdown, and the text it replaces', async () => {
+    fake.show(blockSuggestion('p1'))
+    renderPanel()
+    await settle()
+    const b = within(block('p1'))
+    expect(b.getByText('Page text')).toHaveClass('qs-kind')
+    expect(block('p1').querySelector('.qs-item__target')).toHaveTextContent('for Card: Noise-induced plateaus')
+    expect(b.getByText('Replaces text on the Page')).toBeInTheDocument()
+    const fresh = within(screen.getByTestId('suggestion-text-p1'))
+    expect(fresh.getByText('new', { selector: 'strong' })).toBeInTheDocument()
+    expect(within(screen.getByTestId('suggestion-old-p1')).getByText('The old text')).toBeInTheDocument()
+  })
+
+  it('an add shows only the text to add', async () => {
+    fake.show(blockSuggestion('p2', { block: { action: 'add', text: 'A *new* paragraph' } }, { meta: 'Adds text to the Page' }))
+    renderPanel()
+    await settle()
+    expect(within(screen.getByTestId('suggestion-text-p2')).getByText('new', { selector: 'em' })).toBeInTheDocument()
+    expect(screen.queryByTestId('suggestion-old-p2')).toBeNull()
+  })
+
+  it('accepting opens the Page of that Card', async () => {
+    fake.show(blockSuggestion('p1'))
+    renderPanel()
+    await settle()
+    fireEvent.click(within(block('p1')).getByRole('button', { name: 'Accept' }))
+    await settle()
+    expect(suggestions.accept).toHaveBeenCalledExactlyOnceWith('p1')
+    expect(usePagePanel.getState().cardId).toBe('c1')
+  })
+
+  it.each([
+    ['The block was changed after this was suggested.', ['c1']],
+    ['The Card was removed.', []],
+  ])('stale: "%s", and cannot be accepted', async (reason, cards) => {
+    fake.show(blockSuggestion('p1', {}, { stale: true, staleReason: reason, cards }))
+    renderPanel()
+    await settle()
+    const b = within(block('p1'))
+    expect(b.getByText(reason)).toBeInTheDocument()
+    expect(b.queryByRole('button', { name: 'Accept' })).toBeNull()
+    expect(b.getByRole('button', { name: 'Reject' })).toBeEnabled()
+  })
+
+  it('a decided one reads as the others do, and can be reopened after a reject', async () => {
+    fake.show(blockSuggestion('p1'))
+    renderPanel()
+    await settle()
+    fireEvent.click(within(block('p1')).getByRole('button', { name: 'Reject' }))
+    await settle()
+    expect(within(block('p1')).getByText(/Rejected by you · just now/)).toBeInTheDocument()
+    fireEvent.click(within(block('p1')).getByRole('button', { name: 'Undo' }))
+    await settle()
+    expect(suggestions.reopen).toHaveBeenCalledExactlyOnceWith('p1')
+  })
+})
+
+describe('M21: held Suggestions', () => {
+  it('says only you see it, and words Accept as publishing to everyone', async () => {
+    fake.show(sourceSuggestion('h1', { held: true }))
+    renderPanel()
+    await settle()
+    const b = within(block('h1'))
+    expect(b.getByText('Only you see this')).toBeInTheDocument()
+    expect(b.getByRole('button', { name: 'Accept — adds it to the Board for everyone' })).toBeEnabled()
+    expect(b.queryByRole('button', { name: 'Accept' })).toBeNull()
+    expect(b.getByRole('button', { name: 'Share with the team' })).toBeEnabled()
+  })
+
+  it('a shared one has none of that', async () => {
+    fake.show(sourceSuggestion('s1'))
+    renderPanel()
+    await settle()
+    expect(screen.queryByText('Only you see this')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Share with the team' })).toBeNull()
+    expect(within(block('s1')).getByRole('button', { name: 'Accept' })).toBeEnabled()
+  })
+
+  it('Share with the team calls suggestions.share and the line goes', async () => {
+    fake.show(sourceSuggestion('h1', { held: true }))
+    renderPanel()
+    await settle()
+    fireEvent.click(within(block('h1')).getByRole('button', { name: 'Share with the team' }))
+    await settle()
+    expect(suggestions.share).toHaveBeenCalledExactlyOnceWith('h1')
+    expect(screen.queryByText('Only you see this')).toBeNull()
+  })
+
+  it.each([
+    ['already_decided', 409, 'This one was already decided, so it cannot be shared.'],
+    ['not_found', 404, 'This Suggestion is no longer yours to share.'],
+    ['internal', 500, 'This Suggestion could not be shared. Try again in a moment.'],
+  ])('a share that fails (%s) says so in words', async (code, status, sentence) => {
+    suggestions.share.mockRejectedValueOnce(new ApiError(status, code, 'x'))
+    fake.show(sourceSuggestion('h1', { held: true }))
+    renderPanel()
+    await settle()
+    fireEvent.click(within(block('h1')).getByRole('button', { name: 'Share with the team' }))
+    await settle()
+    expect(within(block('h1')).getByText(sentence)).toBeInTheDocument()
+    expect(screen.getByText('Only you see this')).toBeInTheDocument()
   })
 })

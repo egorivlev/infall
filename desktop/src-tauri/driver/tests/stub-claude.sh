@@ -6,6 +6,17 @@
 dir="${INFALL_STUB_DIR:?INFALL_STUB_DIR is not set}"
 mode="${INFALL_STUB_MODE:-answer}"
 
+if [ "$1" = "--help" ]; then
+  echo "Usage: claude [options] [command] [prompt]"
+  echo "  --add-dir <directories...>  Additional directories"
+  if [ "$mode" != "no-restricted" ]; then
+    echo "  --restricted                Restricted mode"
+  else
+    echo "  --restricted-ish            Not the flag"
+  fi
+  exit 0
+fi
+
 if [ "$1" = "--version" ]; then
   case "$mode" in
     version-fail) exit 3 ;;
@@ -53,7 +64,7 @@ hang() {
 }
 
 case "$mode" in
-  answer)
+  answer|no-restricted)
     for l in "$init" "$d1" "$d2" "$tool" "$full" "$tres" "$b2" "$d3" "$ok"; do echo "$l"; done
     ;;
   garbage)

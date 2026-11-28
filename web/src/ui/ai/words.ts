@@ -43,3 +43,9 @@ export function sendError(e: unknown): string {
   if (o.status === 400) return 'That could not be sent: a question needs some text, and at most 20 000 characters.'
   return 'That could not be sent. Try again.'
 }
+
+/** M21: under the chips while any file or a folder is open (desktop.md). */
+export const FILES_LINE = 'Claude can read these files, and everything in the folder. Suggestions it makes now are shown only to you until you share them.'
+export const FOLDER_HELP = 'Claude can read everything in the folder, and what links in it point to.'
+/** M21: once every chip is gone, for a Conversation that ever had a file or a folder (it stays held until forgotten). */
+export const EARLIER_LINE = 'Claude read your files earlier in this Conversation. Suggestions it makes are shown only to you until you share them.'

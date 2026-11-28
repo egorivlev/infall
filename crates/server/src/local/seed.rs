@@ -554,6 +554,8 @@ fn tutorial(s: &mut Seeder<'_>, main: BranchId) -> Result<Seeded, String> {
             kind: "related".to_string(),
             label: Some("the same walk".to_string()),
         }),
+        new_card: None,
+        block: None,
         reason: "Pearson asked where a random walker ends up; Pólya showed whether it comes back. Both are about the same walk.".to_string(),
         created_by: s.member,
         model: None,
@@ -561,6 +563,7 @@ fn tutorial(s: &mut Seeder<'_>, main: BranchId) -> Result<Seeded, String> {
         state: SuggestionState::Pending,
         decided_by: None,
         decided_at: None,
+        held: false,
     };
     let todo = TodoRecord {
         id: Uuid::new_v4(),

@@ -591,6 +591,9 @@ impl Store for FailingStore {
     ) -> infall_server::store::StoreResult<bool> {
         self.0.decide_suggestion(id, from, to, decided)
     }
+    fn share_suggestion(&self, id: uuid::Uuid) -> infall_server::store::StoreResult<bool> {
+        self.0.share_suggestion(id)
+    }
     fn save_workspace_accepting(
         &self,
         ws: &Workspace,

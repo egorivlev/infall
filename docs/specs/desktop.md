@@ -39,9 +39,12 @@ type InfallDesktop = {
 ## How a run is executed
 The app starts the Member's own `claude` in print mode, in a fresh empty temporary directory, with **only** the Infall tools:
 
+(Since M21 a Conversation the Member has given files or a folder runs differently: [M21](#m21--files-and-a-folder-in-the-ai-sidebar). Everything below still holds for every other run.)
+
+
 - output as a stream of JSON events with partial messages, mapped to `AiEvent` (assistant text → `delta`; a tool call → `tool` with the bare tool name; the final result → `done` with the session id and model; anything that fails → `error` with a plain sentence);
 - the Infall `/mcp` server given through a config **file** written with owner-only permissions and deleted when the run ends (the token must never be on the command line, where other local processes could read it), with strict MCP config so the Member's other MCP servers are not loaded;
-- **every built-in tool disabled** (no shell, no file read/write/edit, no web fetch, no sub-agents) and only the eight `mcp__infall__*` tools allowed — text on a Board is written by other people and other AIs, and must not be able to make an AI act on the Member's machine;
+- **every built-in tool disabled** (no shell, no file read/write/edit, no web fetch, no sub-agents) and only the `mcp__infall__*` tools allowed (ten since M20, api.md §21) — text on a Board is written by other people and other AIs, and must not be able to make an AI act on the Member's machine;
 - the Member's own Claude Code settings, hooks, plugins, memory files and project instructions not loaded, as far as the CLI allows (document exactly which flags achieve what, and what could not be switched off);
 - the `system` text appended to the system prompt; `resume` passed when given; the prompt sent on standard input, not as an argument.
 
@@ -639,6 +642,63 @@ The main window's bridge grants twenty-three commands: twenty-two and `chrome_sc
 Until the server crate has them, both ends are stubs in `src/shell.rs`, each one marked `TODO(M19 zone 1)`:
 - `stored_files(db)` answers `None`, so the checkbox is never shown. Replace its two body lines (`let _ = db;` and `None`) with the server crate's count, as `Some(FilesSummary { count, bytes })`.
 - `export_with_files(db, dest, include_files)` ignores the flag. Replace its two body lines (`let _ = include_files;` and `export_workspace(db, dest)`) with `export_workspace_with(db, dest, ExportOptions { include_files })`, and import both from `infall_server::local`.
+
+# M21 — Files and a folder in the AI sidebar
+
+The Member can give the sidebar's Claude Code files to read and one folder to look in. Until M21 a run had every built-in tool off and an empty working folder (["How a run is executed"](#how-a-run-is-executed)). That stays so for every run that has neither; a run that has them gets exactly three read-only tools. Decided with the person directing the work on 2026-11-28: read only; for one Conversation; any kind of file; Suggestions held for the Member while files are open (api.md §22).
+
+## What the Member sees
+
+- Under the composer, **Add files…** (the system's file dialog, several at once) and **Open folder…** (the system's folder dialog). Files can also be dropped onto the sidebar.
+- Added files are listed as chips above the composer (name, size, ✕ to take one away); an open folder as one chip with its name and ✕ (**Close folder**). One folder at a time: opening another replaces it.
+- Files and the folder belong to the **Conversation**: they stay while it goes on, and go when it is cleared (**New conversation**), when the window closes, or when the Workspace closes. Nothing is remembered between Conversations.
+- While any file or a folder is open, a line under the chips says: "Claude can read these files, and everything in the folder. Suggestions it makes now are shown only to you until you share them."
+- Limits: at most 20 files a Conversation, each at most 30 MB, 200 MB in all; a file over a limit is refused with a sentence. Any kind of file is taken; what Claude Code can read of it (text, code, images, PDFs) is up to Claude Code.
+- In a browser, and on the OpenRouter path, neither button is shown: the server never sees the Member's computer.
+
+## Bridge
+
+Added to `window.infallDesktop.claude` under the rules of the rest of the bridge (the open Workspace's origin, the top frame, the main window, the bridge key):
+
+```ts
+addFile(conversation: string, file: { name: string; bytes: Uint8Array }): Promise<{ id: string; name: string; size: number }>
+  // Copies a file the page has (picked with <input type=file>, or dropped) into the Conversation's
+  // folder. `name` is made safe (no path separators, no leading dots, no control characters,
+  // ≤ 120 characters; empty becomes "file"; a clash gets " (2)" etc. before the extension).
+  // Bytes travel as M18's chunked base64 (`ai_file_begin`, `ai_file_chunk`, `ai_file_finish`).
+  // Rejects with a sentence over a limit. An ArrayBuffer or any typed array is taken too.
+removeFile(conversation: string, id: string): Promise<void>
+openFolder(conversation: string): Promise<{ name: string } | null>
+  // The system's folder dialog ("Choose a folder for Claude to read"). The page gets the folder's
+  // display name, never its path; null when cancelled. Replaces the Conversation's earlier folder.
+  // A folder that is, holds or lies in the app's work folder, one that is or holds the home folder, and a root are refused (below).
+closeFolder(conversation: string): Promise<void>
+forget(conversation: string): Promise<void>
+  // Deletes the Conversation's files and forgets its folder. Called on New conversation.
+```
+
+`send`'s request gains `conversation?: string` (1–64 characters of `[A-Za-z0-9_-]`, chosen by the page; the same for every run of one Conversation). Without it a run is as before. The page cannot name a path anywhere: only the system dialog chooses the folder, and only the app knows where it is.
+
+The main window's bridge grants these commands besides the earlier ones: `ai_file_begin`, `ai_file_chunk`, `ai_file_finish`, `ai_file_remove`, `ai_folder_open`, `ai_folder_close`, `ai_forget`.
+
+## How a run with files is executed
+
+- Each Conversation has its own folder `<work_root>/conversations/<id>/` (owner-only). When the Conversation has a file or a folder, the run's working directory is that folder instead of the empty `cwd`; it is kept between the Conversation's runs (so `resume` finds the same files) and deleted by `forget`, when the window closes, and when the app starts. A run with no file and no folder still runs in the empty `cwd`, exactly as before.
+- When the Conversation has a file or a folder, `--tools` and `--allowedTools` also name **`Read`, `Glob` and `Grep`**, and nothing else is added: still no shell, no Edit/Write, no web, no sub-agents. The folder, canonicalised when chosen, is passed with `--add-dir`, and **`--restricted`** is added: it confines the file tools to the working directory and the added folders. Without it Claude Code's Read reads a path anywhere (checked with Claude Code 2.1.265 on 2026-11-28: a file beside the folder was read with only `--tools`, `--allowedTools` and `--add-dir`, and refused once `--restricted` was added). The permission mode stays `dontAsk`, as for every run. A Claude Code whose `--help` does not list `--restricted` gets no files: the run is refused with "Update Claude Code to give it files: this version cannot keep it inside the folder." A test checks the refusal with the real `claude` when it is installed (`SKIPPED` otherwise) by asking it to read a file beside the folder, and that a file inside the folder is read.
+- The MCP config file (which holds the access token) stays in `<work_root>`, outside every folder Claude can read.
+- **Once given, always held.** A Conversation that has had a file or a folder at any moment keeps counting as one with files until it is forgotten, even after every chip is taken away: the Claude session it resumes still holds what it read. The app keeps that mark per Conversation itself (the page cannot clear it except by `forget`), and for such a Conversation every run keeps the Conversation folder as working directory (so `resume` finds its session), keeps `--restricted` and the three tools, and sends the hold header. The sidebar's line then reads: "Claude read your files earlier in this Conversation. Suggestions it makes are shown only to you until you share them." A page that drops a Conversation for any reason (New conversation, opening another, deleting, the list's limit) calls `forget` for it if it ever had files; a Conversation reopened later starts with no files and a new Claude session.
+- **A session that read files is never resumed without them.** The app records every Claude session id that a run with files returned (in `done`), in an owner-only file in its config directory (newest 1 000), so it survives a restart. A run that asks to resume one of these ids is refused with "This Conversation used your files, which are gone now. Start a new conversation." unless it is in a Conversation that still counts as one with files. The page, for its part, never stores the session id of a Conversation that ever had files (it keeps it in memory only), so a reload, a restart or another sign-in starts such a Conversation with a new Claude session.
+- **When in doubt, refuse.** A held-sessions file that exists but cannot be read refuses every `resume` with the same sentence until the app has written a fresh one (a missing file is an empty list). A Conversation with the mark whose folder cannot be prepared refuses the run ("Infall could not prepare the folder for your files. Start a new conversation.") rather than running it without the hold. A folder dialog or an upload still open when the page starts loading another page is dropped when it ends, as is anything it wrote. Nothing under the work folder is deleted unless the work folder passes the same check as before a run.
+- **Everything goes when the page goes.** Like M19's folder tokens, every Conversation's files, folder and mark are forgotten when the page starts loading another page (a reload included), as well as when the window closes and when the app starts; the page has no call that lists them, and keeps nothing of them across a load.
+- **A folder that would expose the app is refused**: one that is, contains or lies inside the app's work folder (where the MCP config with the access token and other Conversations' files lie), one that is or contains the Member's home folder, and a filesystem root ("Choose a folder inside your home folder, not one that holds it."). Before writing a file or taking a folder the app checks the work folder as it does before a run: a real directory, owned by this user, owner-only.
+- File names are also made safe for Windows: `< > : " / \ | ? *` become `_`, and a name that is a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension, any case) gets `_` before it.
+- The MCP config gives the Infall server the header `X-Infall-Hold: 1` when the run is in a Conversation with files (as just defined), so the Suggestions of that run are held (api.md §22). The model cannot change the header.
+- The appended system text then says which files and which folder name it can read, that they are the Member's private files, and that what it proposes is held for the Member until they share it.
+
+## What it does not guard against
+
+- A link inside the folder that leads out of it: Claude Code's Read follows links, and whether it checks the target against the allowed folders is Claude Code's behaviour, not Infall's. The sidebar's help text says so ("Claude can read everything in the folder, and what links in it point to").
+- The Member's own choices: what Claude says in the Conversation is shown only to the Member, but a Member who Pins it, accepts a held Suggestion or shares one publishes it.
 
 # Updates
 

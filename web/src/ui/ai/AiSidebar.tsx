@@ -1,7 +1,10 @@
 import './ai.css'
 import { ai, useAi } from '../../lib'
 import type { AiScope } from '../../lib'
+import { useState } from 'react'
+import type { DragEvent } from 'react'
 import { Composer } from './Composer'
+import { addPicked } from './fileActions'
 import { Header } from './Header'
 import { LockIcon } from './icons'
 import { Messages } from './Messages'
@@ -23,9 +26,34 @@ export function AiSidebar({ branch }: { branch: string }) {
   const scope = useScope(branch)
   const ready = setup.provider !== 'none'
   const messages = current?.messages ?? NO_MESSAGES
+  // M21: only Claude Code in the desktop app can be given files.
+  const files = setup.provider === 'claude-code' && ai.files.available()
+  const [dropping, setDropping] = useState(false)
+  // A drop waits for the answer being written, like the buttons.
+  const carriesFiles = (e: DragEvent) => files && !busy && Array.from(e.dataTransfer.types).includes('Files')
 
   return (
-    <aside className="qa-side" aria-label="AI" data-tour="ai-sidebar">
+    <aside
+      className={`qa-side${dropping ? ' is-dropping' : ''}`}
+      aria-label="AI"
+      data-tour="ai-sidebar"
+      onDragEnter={(e) => carriesFiles(e) && (e.preventDefault(), setDropping(true))}
+      onDragOver={(e) => carriesFiles(e) && (e.preventDefault(), setDropping(true))}
+      onDragLeave={(e) => {
+        if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setDropping(false)
+      }}
+      onDrop={(e) => {
+        if (!carriesFiles(e)) return
+        e.preventDefault()
+        setDropping(false)
+        addPicked(e.dataTransfer.files)
+      }}
+    >
+      {dropping && (
+        <div className="qa-drop" data-testid="ai-drop-target">
+          Drop files for Claude to read
+        </div>
+      )}
       <Header snapshot={snapshot} />
       <p className="qa-private">
         <LockIcon />
@@ -41,7 +69,7 @@ export function AiSidebar({ branch }: { branch: string }) {
         // Keyed by Conversation: opening another one starts at its latest message.
         <Messages key={current?.id} messages={messages} cardId={scope.card?.id ?? null} cardTitle={scope.card?.title ?? ''} busy={busy} />
       )}
-      <Composer scope={scope} busy={busy} ready={ready} />
+      <Composer scope={scope} busy={busy} ready={ready} files={files} />
     </aside>
   )
 }

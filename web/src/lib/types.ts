@@ -286,10 +286,14 @@ export type AccessToken = { id: string; name: string; created_at: number; last_u
 export type Suggestion = {
   id: string
   branch: string
-  kind: 'source' | 'connection'
-  card?: string
+  kind: 'source' | 'connection' | 'card' | 'block'
+  card?: string // kind source: the Card to attach to; kind block: the Card whose Page it changes
   source?: { url?: string; doi?: string; title?: string; authors?: string; year?: string }
   connection?: { from: string; to: string; kind: ConnectionKind; label?: string }
+  /** M20, kind card */
+  new_card?: { title: string; summary?: string; status?: Status; frame?: string; text?: string; related_to?: string }
+  /** M20, kind block: `target` is the Block it goes after (add) or whose text it replaces; `base` that text when suggested */
+  block?: { action: 'add' | 'replace'; text: string; target?: string; base?: string }
   reason: string
   created_by: string
   model?: string
@@ -297,6 +301,8 @@ export type Suggestion = {
   state: 'pending' | 'accepted' | 'rejected'
   decided_by?: string
   decided_at?: number
+  /** M21 (api.md §22): only its creator sees it, until they share it with the team */
+  held?: true
 }
 
 /** A Suggestion ready to show, resolved against the open Board. */
@@ -308,6 +314,10 @@ export type SuggestionVM = {
   cards: string[] // ids of the Cards involved that are live on the open Board
   stale: boolean // a Card it needs is not live on this Branch any more: cannot be accepted
   existingSource?: string // Source id already on this Branch with the same DOI/URL: accepting attaches it
+  /** M20: why it is stale, in words to show; set whenever `stale` is */
+  staleReason?: string
+  /** M20, kind card: the title of the Frame it asked for, while that Frame is live */
+  frame?: string
 }
 
 // ---- M7: the AI sidebar ----
@@ -324,10 +334,20 @@ export type InfallDesktop = {
   claude: {
     status(): Promise<{ installed: boolean; version?: string }>
     send(
-      request: { id: string; prompt: string; system: string; resume?: string; tools: { url: string; token: string } },
+      request: { id: string; prompt: string; system: string; resume?: string; conversation?: string; tools: { url: string; token: string } },
       onEvent: (event: AiEvent) => void,
     ): Promise<void>
     cancel(id: string): Promise<void>
+    // M21 (desktop.md): files and a folder for the Conversation `conversation` (1–64 characters of [A-Za-z0-9_-]).
+    // Absent in an older app: check before calling.
+    /** Copies a file the page has into the Conversation's folder; rejects with a sentence over a limit. */
+    addFile?(conversation: string, file: { name: string; bytes: Uint8Array }): Promise<{ id: string; name: string; size: number }>
+    removeFile?(conversation: string, id: string): Promise<void>
+    /** The system's folder dialog; the folder's display name, never its path; null when cancelled. Replaces the earlier folder. */
+    openFolder?(conversation: string): Promise<{ name: string } | null>
+    closeFolder?(conversation: string): Promise<void>
+    /** Deletes the Conversation's files and forgets its folder. */
+    forget?(conversation: string): Promise<void>
   }
   runner?: InfallRunner // M8; absent in an older app
   /** M12: stops what is running, closes this window and shows the start screen. Absent in an older app: check before calling. */

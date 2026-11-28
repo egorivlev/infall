@@ -7,13 +7,36 @@ import type { BoardSync } from './board-sync'
 import { sync } from './board-sync'
 import { ApiError, request } from './http'
 import { newId, ops } from './ops'
+import { orderBetween } from './order'
+import { placeNewCard } from './place-card'
 import { sessionStore } from './session-store'
 import { findSourceIn, normalizeDoi, normalizeUrl } from './sources'
 import { undoFor } from './undo-store'
-import type { CardVM, Change, Member, Op, SourceVM, Suggestion, SuggestionVM } from './types'
+import type { BlockVM, CardVM, Change, FrameVM, Member, Op, SourceVM, Status, Suggestion, SuggestionVM } from './types'
 
 /** What a Suggestion is read against: the live Cards and Sources of the open Branch, and its name. */
-export type SuggestionWorld = { cards: readonly CardVM[]; sources: readonly SourceVM[]; branchName: string }
+export type SuggestionWorld = {
+  cards: readonly CardVM[]
+  sources: readonly SourceVM[]
+  branchName: string
+  /** M20: live Frames, to place a new Card in one. Absent: none. */
+  frames?: readonly FrameVM[]
+  /** M20: card id → its visible Blocks by `order` (the Board's `pages.blocks`). Absent: none. */
+  blocks?: ReadonlyMap<string, readonly BlockVM[]>
+}
+
+/** What accepting needs besides the Suggestion: the Board, the accepting Member and the time. */
+export type AcceptContext = { world: SuggestionWorld; me: string; now: number }
+
+const NO_BLOCKS: ReadonlyMap<string, readonly BlockVM[]> = new Map()
+const STATUS_WORD: Record<Status, string> = {
+  idea: 'Idea',
+  reading: 'Reading',
+  understood: 'Understood',
+  open_question: 'Open question',
+  dead_end: 'Dead end',
+}
+const CHANGED = 'The block was changed after this was suggested.'
 
 const NO_SUGGESTIONS: Suggestion[] = []
 const NO_ITEMS: SuggestionVM[] = []
@@ -61,11 +84,54 @@ function sameItems<T>(a: readonly T[], b: readonly T[]): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i])
 }
 
+// Why a block Suggestion cannot be accepted, mirroring the server's rules (api.md §21, "Accepting"); null when it can.
+function blockStale(s: Suggestion, live: Map<string, CardVM>, world: SuggestionWorld): string | null {
+  if (!s.card || !live.has(s.card)) return 'The Card was removed.'
+  const b = s.block
+  if (!b || b.action !== 'replace') return null
+  const all = world.blocks ?? NO_BLOCKS
+  const target = b.target === undefined ? undefined : (all.get(s.card) ?? []).find((x) => x.id === b.target)
+  // Not on that Card's Page any more: removed (or moved to another Card's).
+  if (!target) return 'The block was removed.'
+  return target.type !== 'text' || target.text !== (b.base ?? '') ? CHANGED : null
+}
+
 function resolve(s: Suggestion, world: SuggestionWorld, live: Map<string, CardVM>): SuggestionVM {
   const titleOf = (id: string) => {
     const card = live.get(id)
     if (!card) return 'Removed Card'
     return card.title.trim() === '' ? 'Untitled' : card.title
+  }
+  if (s.kind === 'card') {
+    const n = s.new_card ?? { title: '' }
+    const related = n.related_to
+    const frame = n.frame === undefined ? undefined : world.frames?.find((f) => f.id === n.frame)
+    const stale = related !== undefined && !live.has(related)
+    const where = frame ? (frame.title.trim() === '' ? 'in a Frame' : `in Frame ${frame.title}`) : ''
+    const vm: SuggestionVM = {
+      suggestion: s,
+      title: n.title.trim() || 'Untitled',
+      meta: [STATUS_WORD[n.status ?? 'idea'], where].filter((p) => p !== '').join(' · '),
+      target: `Board: ${world.branchName}`,
+      cards: related !== undefined && live.has(related) ? [related] : [],
+      stale,
+    }
+    if (stale) vm.staleReason = 'The Card it relates to was removed.'
+    if (frame) vm.frame = frame.title
+    return vm
+  }
+  if (s.kind === 'block') {
+    const b = s.block ?? { action: 'add' as const, text: '' }
+    const card = s.card ?? ''
+    const base = {
+      suggestion: s,
+      title: titleOf(card),
+      meta: b.action === 'replace' ? 'Replaces text on the Page' : 'Adds text to the Page',
+      target: `for Card: ${titleOf(card)}`,
+      cards: live.has(card) ? [card] : [],
+    }
+    const why = blockStale(s, live, world)
+    return why ? { ...base, stale: true, staleReason: why } : { ...base, stale: false }
   }
   if (s.kind === 'connection') {
     const c = s.connection ?? { from: '', to: '', kind: 'related' as const }
@@ -101,6 +167,8 @@ function sameVM(a: SuggestionVM, b: SuggestionVM): boolean {
     a.meta === b.meta &&
     a.target === b.target &&
     a.stale === b.stale &&
+    a.staleReason === b.staleReason &&
+    a.frame === b.frame &&
     a.existingSource === b.existingSource &&
     sameItems(a.cards, b.cards) &&
     (a.suggestion === b.suggestion || JSON.stringify(a.suggestion) === JSON.stringify(b.suggestion))
@@ -124,10 +192,15 @@ export function toSuggestionVMs(list: readonly Suggestion[], world: SuggestionWo
 
 /**
  * The ops that make a Suggestion Research Content: a new Source and its Attachment, or only the Attachment when the
- * Branch already has that Source, or the Connection. `sourceId` / `cardId` say what the UI can show afterwards.
+ * Branch already has that Source, or the Connection; for a new Card, the Card with its first text and its Connection;
+ * for Page text, a new text Block or the new text of one. `sourceId` / `cardId` say what the UI can show afterwards
+ * (`cardId`: the new Card, or the Card whose Page changed). Card and block Suggestions need `ctx`: where the Cards are,
+ * which Blocks the Page has, who accepts and when.
  */
-export function acceptOps(vm: SuggestionVM): { ops: Op[]; sourceId?: string; cardId?: string } {
+export function acceptOps(vm: SuggestionVM, ctx?: AcceptContext): { ops: Op[]; sourceId?: string; cardId?: string } {
   const s = vm.suggestion
+  if (s.kind === 'card') return acceptCard(s, needed(ctx))
+  if (s.kind === 'block') return acceptBlock(s, needed(ctx))
   if (s.kind === 'connection') {
     const c = s.connection
     if (!c) throw new ApiError(400, 'bad_request', 'The Suggestion has no Connection.')
@@ -141,6 +214,50 @@ export function acceptOps(vm: SuggestionVM): { ops: Op[]; sourceId?: string; car
   const { url, doi, title, authors, year } = s.source
   const sourceId = newId()
   return { ops: [ops.createSource({ id: sourceId, url, doi, title, authors, year }), ops.attach({ card, source: sourceId })], sourceId, cardId: card }
+}
+
+function needed(ctx: AcceptContext | undefined): AcceptContext {
+  if (!ctx) throw new ApiError(400, 'bad_request', 'The Board is needed to accept this Suggestion.')
+  return ctx
+}
+
+// What a Pin writes, for text a Member accepted from an AI.
+const marks = (s: Suggestion, ctx: AcceptContext) => ({ model: s.model?.trim() || 'unknown', pinnedBy: ctx.me, pinnedAt: ctx.now })
+
+function acceptCard(s: Suggestion, ctx: AcceptContext): { ops: Op[]; cardId: string } {
+  const n = s.new_card
+  if (!n) throw new ApiError(400, 'bad_request', 'The Suggestion has no Card.')
+  const { world } = ctx
+  const live = world.cards
+  if (n.related_to !== undefined && !live.some((c) => c.id === n.related_to)) {
+    throw new ApiError(400, 'stale', 'A Card this Suggestion needs is no longer on this Branch.')
+  }
+  const at = placeNewCard({ cards: live, frames: world.frames ?? [], relatedTo: n.related_to, frame: n.frame })
+  const id = newId()
+  const made: Op[] = [ops.createCard({ id, x: at.x, y: at.y, title: n.title, summary: n.summary, status: n.status ?? 'idea' })]
+  if (n.text !== undefined && n.text !== '') {
+    made.push(ops.pinBlock({ card: id, text: n.text, order: orderBetween(), unreviewed: true, ...marks(s, ctx) }))
+  }
+  if (n.related_to !== undefined) made.push(ops.createConnection({ from: n.related_to, to: id, kind: 'related' }))
+  return { ops: made, cardId: id }
+}
+
+function acceptBlock(s: Suggestion, ctx: AcceptContext): { ops: Op[]; cardId: string } {
+  const b = s.block
+  const card = s.card
+  if (!b || !card) throw new ApiError(400, 'bad_request', 'The Suggestion has no Page text.')
+  if (!ctx.world.cards.some((c) => c.id === card)) throw new ApiError(400, 'stale', 'The Card was removed.')
+  const page = ctx.world.blocks?.get(card) ?? []
+  if (b.action === 'replace') {
+    const target = page.find((x) => x.id === b.target)
+    if (!b.target || !target) throw new ApiError(400, 'stale', 'The block was removed.')
+    if (target.type !== 'text' || target.text !== (b.base ?? '')) throw new ApiError(400, 'stale', CHANGED)
+    return { ops: ops.setAiText(b.target, { text: b.text, ...marks(s, ctx) }), cardId: card }
+  }
+  // Right after the Block it asked for; at the end of the Page when there is none or it has gone.
+  const i = b.target === undefined ? -1 : page.findIndex((x) => x.id === b.target)
+  const order = i >= 0 ? orderBetween(page[i]!.order, page[i + 1]?.order) : orderBetween(page.at(-1)?.order)
+  return { ops: [ops.pinBlock({ card, text: b.text, order, unreviewed: true, ...marks(s, ctx) })], cardId: card }
 }
 
 type Edit = (list: Suggestion[]) => Suggestion[]
@@ -166,14 +283,30 @@ export function createSuggestions(boardSync: BoardSync) {
   let confirmed: Suggestion[] = NO_SUGGESTIONS
   let pending: Edit[] = []
   // What the items on show were built from: nothing is rebuilt while all of it is the same.
-  let shown: { list: Suggestion[]; cards: unknown; sources: unknown; branchName: string } | null = null
+  let shown: { list: Suggestion[]; world: SuggestionWorld } | null = null
+
+  function worldNow(): SuggestionWorld {
+    const { snapshot, pages } = boardSync.store.getState()
+    return { cards: snapshot.cards, sources: pages.sources, branchName: snapshot.branch?.name ?? '', frames: snapshot.frames, blocks: pages.blocks }
+  }
 
   function publish() {
-    const { snapshot, pages } = boardSync.store.getState()
-    const world: SuggestionWorld = { cards: snapshot.cards, sources: pages.sources, branchName: snapshot.branch?.name ?? '' }
+    const world = worldNow()
     const list = pending.reduce((l, edit) => edit(l), confirmed)
-    if (shown && shown.list === list && shown.cards === world.cards && shown.sources === world.sources && shown.branchName === world.branchName) return
-    shown = { list, ...world }
+    const was = shown?.world
+    if (
+      shown &&
+      shown.list === list &&
+      was &&
+      was.cards === world.cards &&
+      was.sources === world.sources &&
+      was.branchName === world.branchName &&
+      was.frames === world.frames &&
+      was.blocks === world.blocks
+    ) {
+      return
+    }
+    shown = { list, world }
     const prev = store.getState().items
     const next = list.length === 0 ? NO_ITEMS : toSuggestionVMs(list, world, prev)
     if (next !== prev) store.setState({ items: next })
@@ -230,7 +363,7 @@ export function createSuggestions(boardSync: BoardSync) {
       }
     } catch (e) {
       // Someone else decided it first: the list here is behind, fetch what is true now.
-      if (e instanceof ApiError && e.code === 'already_decided' && pending.includes(edit)) void reload().catch(() => {})
+      if (e instanceof ApiError && (e.code === 'already_decided' || e.code === 'not_found') && pending.includes(edit)) void reload().catch(() => {})
       throw e
     } finally {
       pending = pending.filter((x) => x !== edit)
@@ -245,9 +378,9 @@ export function createSuggestions(boardSync: BoardSync) {
       const at = open()
       const vm = visible(id)
       if (vm.suggestion.state !== 'pending') throw decided()
-      if (vm.stale) throw new ApiError(400, 'stale', 'A Card this Suggestion needs is no longer on this Branch.')
-      const { ops: toSend, ...made } = acceptOps(vm)
+      if (vm.stale) throw new ApiError(400, 'stale', vm.staleReason ?? 'A Card this Suggestion needs is no longer on this Branch.')
       const now = Date.now()
+      const { ops: toSend, ...made } = acceptOps(vm, { world: worldNow(), me: me.id, now })
       await decide(
         change(id, (s) => ({ ...s, state: 'accepted', decided_by: me.id, decided_at: now })),
         () => request<Answer & { seq: number; changes: Change[] }>('POST', path(id, 'accept'), { ops: toSend }),
@@ -259,6 +392,18 @@ export function createSuggestions(boardSync: BoardSync) {
         },
       )
       return made
+    },
+    /** M21: a held Suggestion goes to the team (api.md §22). */
+    async share(id: string): Promise<void> {
+      member('share')
+      open()
+      const vm = visible(id)
+      if (!vm.suggestion.held) throw new ApiError(404, 'not_found', 'There is no such held Suggestion.')
+      if (vm.suggestion.state !== 'pending') throw decided()
+      await decide(
+        change(id, ({ held: _held, ...rest }) => rest),
+        () => request<Answer>('POST', path(id, 'share')),
+      )
     },
     async reject(id: string): Promise<void> {
       const me = member('reject')
@@ -317,7 +462,7 @@ export function createSuggestions(boardSync: BoardSync) {
 
 const own = createSuggestions(sync)
 
-export const suggestions = { reload: own.reload, accept: own.accept, reject: own.reject, reopen: own.reopen }
+export const suggestions = { reload: own.reload, accept: own.accept, reject: own.reject, reopen: own.reopen, share: own.share }
 
 export function useSuggestions(): SuggestionVM[] {
   return useStore(own.internal.store, (s) => s.items)

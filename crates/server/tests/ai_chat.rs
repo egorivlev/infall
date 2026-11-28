@@ -137,12 +137,13 @@ async fn a_plain_answer_is_streamed_as_deltas_then_done() {
     assert_eq!(messages[0]["role"], "system");
     assert_eq!(messages[1], user("What is a spin glass?"));
 
-    // The eight tools of /mcp, as functions, with the same descriptions and schemas.
+    // The ten tools of /mcp, as functions, with the same descriptions and schemas.
     let token = s.app.access_token(&s.admin, "t").await;
     let listed = s.app.rpc(&token, "tools/list", json!({})).await;
     let listed = listed.body["result"]["tools"].as_array().unwrap();
     let functions = req.body["tools"].as_array().unwrap();
-    assert_eq!(functions.len(), 8);
+    assert_eq!(functions.len(), 10);
+    assert_eq!(functions.len(), listed.len());
     for (f, t) in functions.iter().zip(listed) {
         assert_eq!(f["type"], "function");
         assert_eq!(f["function"]["name"], t["name"]);
@@ -455,7 +456,7 @@ async fn one_round_of_a_tool_then_the_answer() {
     assert_eq!(relayed["page"], "Frustration and disorder.");
     // Both requests carried the tools and the key.
     for req in &chats {
-        assert_eq!(req.body["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(req.body["tools"].as_array().unwrap().len(), 10);
         assert_eq!(req.header("authorization"), format!("Bearer {KEY}"));
     }
 }

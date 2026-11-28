@@ -2,9 +2,10 @@ import { memo, useEffect, useId, useState } from 'react'
 import type { FocusEvent, ReactNode } from 'react'
 import { suggestions, todos } from '../../lib'
 import type { CardVM, Member, SuggestionVM } from '../../lib'
-import { boardBridge, suggestionsPanel, useSuggestionsPanel } from '../bridge'
+import { boardBridge, pagePanel, suggestionsPanel, useSuggestionsPanel } from '../bridge'
+import { MarkdownView } from '../page/MarkdownView'
 import { firstName } from '../page/people'
-import { codeOf, decidedLine, failureSentence, viaLine } from './words'
+import { ACCEPT_HELD, HELD_LINE, codeOf, decidedLine, failureSentence, viaLine } from './words'
 import type { People } from './words'
 
 type Props = {
@@ -21,6 +22,14 @@ type Props = {
 type Mine = 'accepted' | 'rejected' | null
 /** After accepting a Source: the To-do offer, then how it ended. */
 type Offer = 'none' | 'open' | 'created' | 'declined'
+
+const KIND_WORD = { source: 'Source', connection: 'Connection', card: 'Card', block: 'Page text' } as const
+
+/** The first lines of a text, for a glance: at most four, with "…" when there is more. */
+function firstLines(text: string): string {
+  const lines = text.split('\n').filter((l) => l.trim() !== '')
+  return lines.length > 4 ? `${lines.slice(0, 4).join('\n')}…` : lines.join('\n')
+}
 
 function CardName({ card }: { card: CardVM }) {
   return (
@@ -39,7 +48,7 @@ function SuggestionBlockImpl({ vm, me, people, owners, cards, branchId, previewi
   const s = vm.suggestion
   const pending = s.state === 'pending'
   const conn = s.kind === 'connection' ? s.connection : undefined
-  const forCard = s.kind === 'source' && s.card ? cards.get(s.card) : undefined
+  const forCard = (s.kind === 'source' || s.kind === 'block') && s.card ? cards.get(s.card) : undefined
   const fromCard = conn ? cards.get(conn.from) : undefined
   const toCard = conn ? cards.get(conn.to) : undefined
 
@@ -47,7 +56,7 @@ function SuggestionBlockImpl({ vm, me, people, owners, cards, branchId, previewi
   // Only while the decision still stands as ours.
   const mine: Mine = decidedHere === s.state && (s.decided_by === undefined || s.decided_by === me?.id) ? decidedHere : null
   const [offer, setOffer] = useState<Offer>('none')
-  const [busy, setBusy] = useState<null | 'accept' | 'reject' | 'reopen' | 'todo'>(null)
+  const [busy, setBusy] = useState<null | 'accept' | 'reject' | 'reopen' | 'todo' | 'share'>(null)
   const [error, setError] = useState<string | null>(null)
   const [todoOn, setTodoOn] = useState(true)
   const [owner, setOwner] = useState<string | null>(null) // null: you
@@ -78,7 +87,7 @@ function SuggestionBlockImpl({ vm, me, people, owners, cards, branchId, previewi
   }
 
   // ---- decisions ----
-  const fail = (e: unknown, action: 'accept' | 'reject' | 'reopen') => {
+  const fail = (e: unknown, action: 'accept' | 'reject' | 'reopen' | 'share') => {
     setError(failureSentence(e, action))
     // Someone else got there first: show what they decided.
     if (codeOf(e) === 'already_decided') void suggestions.reload().catch(() => {})
@@ -95,6 +104,10 @@ function SuggestionBlockImpl({ vm, me, people, owners, cards, branchId, previewi
         const id = result.cardId ?? s.card
         if (id) setAddedTo({ id, title: cards.get(id)?.title ?? '' })
         setOffer('open')
+      } else if ((s.kind === 'card' || s.kind === 'block') && result.cardId) {
+        // The new Card, or the Card whose Page changed: show it, Page open.
+        if (s.kind === 'card') boardBridge.focus('card', result.cardId)
+        pagePanel.open(result.cardId)
       }
     } catch (e) {
       fail(e, 'accept')
@@ -112,6 +125,19 @@ function SuggestionBlockImpl({ vm, me, people, owners, cards, branchId, previewi
       setMine('rejected')
     } catch (e) {
       fail(e, 'reject')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const share = async () => {
+    if (busy) return
+    setBusy('share')
+    setError(null)
+    try {
+      await suggestions.share(s.id)
+    } catch (e) {
+      fail(e, 'share')
     } finally {
       setBusy(null)
     }
@@ -204,21 +230,39 @@ function SuggestionBlockImpl({ vm, me, people, owners, cards, branchId, previewi
       onBlur={onBlur}
     >
       <div className="qs-item__top">
-        <span className={`qs-kind${s.kind === 'connection' ? ' qs-kind--connection' : ''}`}>
-          {s.kind === 'connection' ? 'Connection' : 'Source'}
-        </span>
+        <span className={`qs-kind${s.kind === 'connection' ? ' qs-kind--connection' : ''}`}>{KIND_WORD[s.kind]}</span>
         <span className="qs-item__target">{target}</span>
         <span className="qs-spacer" />
         {previewing && <span className="qs-item__previewing">previewing on Board ↗</span>}
       </div>
       <div className="qs-item__title">{title}</div>
       {vm.meta && <div className="qs-item__meta">{vm.meta}</div>}
+      {s.kind === 'card' && s.new_card?.text && <p className="qs-item__excerpt">{firstLines(s.new_card.text)}</p>}
+      {s.kind === 'block' && s.block && (
+        <>
+          {s.block.action === 'replace' && s.block.base !== undefined && (
+            <div className="qs-text qs-text--old" data-testid={`suggestion-old-${s.id}`}>
+              <div className="qs-text__label">Replaces</div>
+              <MarkdownView text={s.block.base} />
+            </div>
+          )}
+          <div className="qs-text" data-testid={`suggestion-text-${s.id}`}>
+            <div className="qs-text__label">{s.block.action === 'replace' ? 'New text' : 'Text to add'}</div>
+            <MarkdownView text={s.block.text} />
+          </div>
+        </>
+      )}
       <p className="qs-item__why">
         <b>Why:</b> {s.reason}
       </p>
       <div className="qs-item__via">{viaLine(s, people)}</div>
+      {s.held && (
+        <p className="qs-item__held" data-testid={`suggestion-held-${s.id}`}>
+          {HELD_LINE}
+        </p>
+      )}
 
-      {pending && vm.stale && <p className="qs-item__note">The Card this was for is no longer on this Branch.</p>}
+      {pending && vm.stale && <p className="qs-item__note">{vm.staleReason ?? 'The Card this was for is no longer on this Branch.'}</p>}
       {pending && !vm.stale && vm.existingSource && (
         <p className="qs-item__note">Already in Infall — accepting attaches the existing Source.</p>
       )}
@@ -227,7 +271,12 @@ function SuggestionBlockImpl({ vm, me, people, owners, cards, branchId, previewi
         <div className="qs-item__actions">
           {!vm.stale && (
             <button type="button" className="q-btn q-btn--sm q-btn--primary qs-btn" disabled={busy !== null} onClick={() => void accept()}>
-              Accept
+              {s.held ? ACCEPT_HELD : 'Accept'}
+            </button>
+          )}
+          {s.held && (
+            <button type="button" className="q-btn q-btn--sm qs-btn" disabled={busy !== null} onClick={() => void share()}>
+              Share with the team
             </button>
           )}
           <button type="button" className="q-btn q-btn--sm qs-btn" disabled={busy !== null} onClick={() => void reject()}>

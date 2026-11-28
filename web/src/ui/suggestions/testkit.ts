@@ -54,6 +54,51 @@ export const connectionSuggestion = (id: string, extra: Partial<Suggestion> = {}
   ...vm,
 })
 
+/** A new-Card Suggestion by Mei's AI on 14 Nov, related to `c1`. */
+export const cardSuggestion = (id: string, extra: Partial<Suggestion> = {}, vm: Partial<SuggestionVM> = {}): SuggestionVM => ({
+  suggestion: {
+    id,
+    branch: 'main-id',
+    kind: 'card',
+    new_card: { title: 'Decoder limits', status: 'open_question', frame: 'f1', text: 'First line\nSecond line\nThird line\nFourth line\nFifth line', related_to: 'c1' },
+    reason: 'The Page mentions decoders but no Card covers them.',
+    created_by: MEI.id,
+    model: 'claude-opus-4',
+    created_at: at(14, 9),
+    state: 'pending',
+    ...extra,
+  },
+  title: 'Decoder limits',
+  meta: 'Open question · in Frame Noise',
+  target: 'Board: main',
+  cards: ['c1'],
+  stale: false,
+  frame: 'Noise',
+  ...vm,
+})
+
+/** A Page-text Suggestion for Card `c1` by Mei's AI on 14 Nov: replaces Block `b1` unless `extra.block` says otherwise. */
+export const blockSuggestion = (id: string, extra: Partial<Suggestion> = {}, vm: Partial<SuggestionVM> = {}): SuggestionVM => ({
+  suggestion: {
+    id,
+    branch: 'main-id',
+    kind: 'block',
+    card: 'c1',
+    block: { action: 'replace', text: 'The **new** text', target: 'b1', base: 'The old text' },
+    reason: 'The old text has a wrong exponent.',
+    created_by: MEI.id,
+    created_at: at(14, 9),
+    state: 'pending',
+    ...extra,
+  },
+  title: 'Noise-induced plateaus',
+  meta: 'Replaces text on the Page',
+  target: 'for Card: Noise-induced plateaus',
+  cards: ['c1'],
+  stale: false,
+  ...vm,
+})
+
 export function createFakeSuggestionsLib() {
   const base = createFakePageLib()
   const store = create<{ list: SuggestionVM[] }>(() => ({ list: [] }))
@@ -68,7 +113,10 @@ export function createFakeSuggestionsLib() {
   const accept = async (id: string): Promise<{ sourceId?: string; cardId?: string }> => {
     const found = store.getState().list.find((vm) => vm.suggestion.id === id)
     patch(id, (s) => ({ ...s, state: 'accepted', decided_by: meId(), decided_at: Date.now() }))
-    return found?.suggestion.kind === 'source' ? { sourceId: 'src-new', cardId: found.suggestion.card } : {}
+    const kind = found?.suggestion.kind
+    if (kind === 'card') return { cardId: 'new-card' }
+    if (kind === 'block') return { cardId: found?.suggestion.card }
+    return kind === 'source' ? { sourceId: 'src-new', cardId: found?.suggestion.card } : {}
   }
   const reject = async (id: string): Promise<void> => {
     patch(id, (s) => ({ ...s, state: 'rejected', decided_by: meId(), decided_at: Date.now() }))
@@ -76,11 +124,15 @@ export function createFakeSuggestionsLib() {
   const reopen = async (id: string): Promise<void> => {
     patch(id, ({ decided_by: _by, decided_at: _at, ...s }) => ({ ...s, state: 'pending' }))
   }
+  const share = async (id: string): Promise<void> => {
+    patch(id, ({ held: _held, ...s }) => s)
+  }
   const suggestions = {
     reload: vi.fn(async (): Promise<void> => {}),
     accept: vi.fn(accept),
     reject: vi.fn(reject),
     reopen: vi.fn(reopen),
+    share: vi.fn(share),
   }
 
   return {
@@ -98,6 +150,7 @@ export function createFakeSuggestionsLib() {
       suggestions.accept.mockReset().mockImplementation(accept)
       suggestions.reject.mockReset().mockImplementation(reject)
       suggestions.reopen.mockReset().mockImplementation(reopen)
+      suggestions.share.mockReset().mockImplementation(share)
     },
     /** `vi.mock('../../lib', async (orig) => fake.module(await orig()))`. */
     module<T extends { ops: object }>(real: T) {

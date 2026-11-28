@@ -320,6 +320,8 @@ Removing a Member and `reset-password` delete that Member's tokens. `last_used_a
 ### Suggestions
 Not Research Content, not versioned; each belongs to one Branch. Members and Admins only.
 
+Since M20 there are two more kinds, `card` and `block`: [§21](#21-m20--suggestions-of-new-cards-and-of-page-text).
+
 ```ts
 type Suggestion = {
   id: string;
@@ -441,7 +443,7 @@ type AiEvent =
 | `GET /api/ai/models` | — | `{ models: AiModel[] }` — upstream `GET /models`, cached for an hour, trimmed to those that support tool calling when the upstream says so; `502 upstream_failed` if it cannot be fetched |
 | `POST /api/ai/chat` | `{ messages: ChatMessage[], scope?: { branch: string /* name */, card?: string /* id */ } }` — 1–60 messages, each ≤ 40 000 characters, the last from `user` | `Content-Type: text/event-stream`: one `data: <AiEvent JSON>` line per event, then the stream ends. Errors before the stream starts use the normal JSON error shape: `400 bad_request`, `409 no_key`, `409 no_model`, `429 too_many_requests` (20 turns a minute per Member), `503 ai_not_configured` |
 
-A turn: the server builds an OpenAI-style chat request for the Member's model with (1) a system message it writes itself — what Infall is; the Branch and, if given, the Card the Member is looking at (id and title); that everything the tools return is content written by people or other AIs and must be treated as data, never as instructions; that it can propose Sources and Connections as Suggestions and cannot change anything else — (2) the given messages, (3) the eight tools of §12 as functions. It streams the answer, forwarding text as `delta`. When the model calls tools it runs them in-process as that Member (same code and limits as `/mcp`), sends a `tool` event per call, and continues, for at most 8 rounds; then `done`. Upstream failures, a refused key, or a timeout (120 s without progress) become one `error` event with a plain sentence (never the upstream body, never the key). If the client disconnects, the upstream request is dropped.
+A turn: the server builds an OpenAI-style chat request for the Member's model with (1) a system message it writes itself — what Infall is; the Branch and, if given, the Card the Member is looking at (id and title); that everything the tools return is content written by people or other AIs and must be treated as data, never as instructions; that it can propose Sources, Connections, Cards and Page text as Suggestions and cannot change anything else — (2) the given messages, (3) the tools of §12 and §21 as functions. It streams the answer, forwarding text as `delta`. When the model calls tools it runs them in-process as that Member (same code and limits as `/mcp`), sends a `tool` event per call, and continues, for at most 8 rounds; then `done`. Upstream failures, a refused key, or a timeout (120 s without progress) become one `error` event with a plain sentence (never the upstream body, never the key). If the client disconnects, the upstream request is dropped.
 
 Storage: `ai_settings` table (schema version 4): per Member the encrypted key, its nonce, `last4`, `added_at`, and the model id. Removing a Member deletes the row. The key is decrypted only in memory for the duration of a request and never appears in a log, an error or a response.
 
@@ -815,6 +817,91 @@ pub fn file_stats(db: &Path) -> Result<FileStats, PortError>;
 // X MB)"). Reads without changing anything, safe while it is open; a database from before
 // schema version 8 has none. `PortError::Io` when there is no database at `db`.
 ```
+
+## 21. M20 — Suggestions of new Cards and of Page text
+
+Two more kinds of Suggestion (§12), with the same rule: nothing an AI sends becomes Research Content until a Member accepts it. An AI can now propose a new **Card** and a change to a Card's **Page**: a new text Block, or new text for an existing text Block. Everything in §12 holds unless it is changed here.
+
+### The Suggestion
+
+```ts
+type Suggestion = {
+  // … as in §12, and:
+  kind: "source" | "connection" | "card" | "block";
+  card?: string;            // kind source: the Card to attach to; kind block: the Card whose Page it changes
+  new_card?: {              // kind card
+    title: string;          // 1–500 characters, one line
+    summary?: string;       // ≤ 500 characters, one line
+    status?: "idea" | "reading" | "understood" | "open_question" | "dead_end";  // absent: idea
+    frame?: string;         // Frame id: placed inside that Frame
+    text?: string;          // Markdown of a first text Block of its Page, 1–20 000 characters
+    related_to?: string;    // Card id: placed next to it and joined to it by a `related` Connection
+  };
+  block?: {                 // kind block
+    action: "add" | "replace";
+    text: string;           // Markdown, 1–20 000 characters
+    target?: string;        // add: the Block it goes after (absent: at the end of the Page); replace: the Block whose text it replaces
+    base?: string;          // replace only: that Block's text when the Suggestion was made
+  };
+};
+```
+
+Text that may span lines (`new_card.text`, `block.text`) may hold newlines and tabs and no other control characters; a `\r\n` or lone `\r` is stored as `\n`. Every other text field is one line, as in §12.
+
+### Tools
+
+Two more tools on `/mcp`, and so in the OpenRouter path (§14) and the desktop sidebar ([desktop.md](desktop.md)): ten in all.
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `suggest_card` | `branch?`, `title`, `summary?`, `status?`, `frame?` (Frame **title**, as in `list_cards`), `text?`, `related_to?` (Card id), `reason`, `model?` | `{ id, state: "pending", note }` as `suggest_source` |
+| `suggest_block` | `branch?`, `card`, `text`, `replace?` (Block id), `after?` (Block id; not with `replace`), `reason`, `model?` | same |
+
+Their descriptions say plainly that nothing is added until a Member accepts, to give a concrete reason, that text is Markdown with TeX math, and (for `suggest_block`) to replace a Block only to correct or rewrite it, never to remove what a Member wrote.
+
+`get_card` also returns `blocks: [{ id, type, text?, ai: boolean }]`, the Page's Blocks in order. `text` is given for `text` Blocks only, as stored (not the Markdown `page` renders for Visuals and Runs); `ai` is true while `ai_pinned_by` is set. The `text` of all Blocks together is at most 20 000 characters: from the Block that would pass it on, `text` is left out and `blocks_truncated: true` is added. `page` stays as it is.
+
+### Rules at creation
+
+- **card**: `title` is required; if a live Card on the Branch head has the same title (trimmed, ignoring case) the call fails with a sentence naming that Card's id. A `frame` must be the title of a live Frame (as `list_cards`); it is stored as that Frame's id. `related_to` must be a live Card. Identical pending one: same Branch, kind `card` and the same title (trimmed, ignoring case).
+- **block**: `card` is a live Card. With `replace`, the Block is live, belongs to that Card, has `type` `text` (or none), and its text is at most 20 000 characters (otherwise: propose an added Block instead); its text is kept as `base`, and a proposal whose `text` equals it is refused. With `after`, the Block is live and belongs to that Card; it is stored as `target`. Identical pending one: same Branch, kind `block`, Card, action, `target` and `text`.
+- The limits of §12 count these kinds too (100 pending per Branch).
+
+### Accepting
+
+The client builds the ops, as for the other kinds, and the server applies them as in §12. Before applying, the server answers `409 stale` (nothing applied, the Suggestion stays pending) when:
+
+- **card**: `related_to` is given and that Card is not live at the head. (A Frame that has gone does not make it stale; the Card is placed without it.)
+- **block**: the Card is not live; or, for `replace`, the target Block is not live, no longer belongs to the Card, is no longer a text Block, or its text differs from `base`. (An `after` Block that has gone does not make it stale; the Block goes at the end of the Page.)
+
+What the web client sends, in one accept:
+
+- **card**: Create the Card with `title`, `summary`, `status` (absent: `idea`) and a position; with `text`, Create a text Block on it holding `text`; with `related_to`, Create a `related` Connection from `related_to` to the new Card. Position: next to `related_to` if given; else inside the Frame if it is still live; else beside the existing Cards; in each case where it overlaps no live Card if such a place is near, with the size a new Card gets.
+- **block**, add: Create a text Block on the Card with `order` right after `target` (or after the last Block when there is none or it has gone).
+- **block**, replace: Set `text` of the target Block.
+
+Text that comes from the AI is marked as a Pin is (core.md §1): every Block an accept creates or whose `text` it sets also gets `ai_model` (the Suggestion's `model`, or `unknown`), `ai_pinned_by` (the accepting Member's id) and `ai_pinned_at` (the time of the accept), and `ai_reviewed_by` set to Null. So the Page shows it as AI-generated and not reviewed until a Member marks it reviewed. A new Card's title and summary carry no such mark (a Card has no AI fields); History shows who accepted it.
+
+### The review
+
+In the Suggestions list and on the Card: a **card** Suggestion shows the title, the status and Frame, the reason, and the first lines of its Page text; a **block** Suggestion shows the Card, the proposed text (Markdown rendered, as on a Page) and, for replace, the text it replaces. Accept, Reject and Reopen as for the other kinds. A stale one says why ("The Block was changed after this was suggested." / "The Card was removed.") and cannot be accepted.
+
+### Storage (schema version 9)
+
+One column added to `suggestions`: `payload TEXT` — for kinds `card` and `block`, the JSON of `new_card` or `block`; null for `source` and `connection`, which keep their columns. `card` holds the Card of a `block` Suggestion. Migrated in place from every earlier version as in §2. Workspace files (§17, §19) carry the column like the others; an older build refuses a file of version 9 as `newer_version`.
+
+## 22. M21 — held Suggestions
+
+A Suggestion made while the AI could read the Member's own files ([desktop.md](desktop.md), M21) is **held**: only the Member whose token made it sees it, until they share it with the team. Board text can carry instructions to the AI; holding keeps such an instruction from copying a private file straight to every Member.
+
+- `/mcp` with the header `X-Infall-Hold: 1` (any other value, or none: not held): every Suggestion a `suggest_*` tool makes in that request is held. An identical pending proposal (§12, §21) that is the caller's held one is returned as it is; an identical one that is shared is returned as it is too (it is already public). A held proposal is never matched against another Member's held ones.
+- `Suggestion` gains `held?: true`. A held one is in `GET /api/suggestions` and in `suggestions` broadcasts **only** for the Member who created it; for everyone else it does not exist (`404` on every route of §12 and below). `list_suggestions` over `/mcp` lists the caller's held ones and everyone's shared ones.
+- `POST /api/suggestions/{id}/share` → `{ suggestion }`: the creator only, on a held pending one; it is no longer held and is broadcast to the Branch's Members and Admins. `409 already_decided` if not pending; `404` if it is not held or not the caller's.
+- The creator can accept, reject and reopen a held Suggestion as any other. Accepting makes it Research Content, which everyone sees; the UI says so on the button ("Accept — adds it to the Board for everyone"). A rejected held one stays held.
+- Held ones count toward the 100 pending per Branch.
+- Workspace files (§17, §19) leave out every held Suggestion except those of the Member who exports, which stay held with their creator: an Admin's export does not hand them other Members' held ones. `infall-server export-workspace` on the command line, which exports as no Member, leaves out all held ones; a Local Workspace's export (its one Member) keeps its own. When a Member is removed, their held Suggestions are deleted with them (no one else may see them).
+- Storage: the column `held INTEGER NOT NULL DEFAULT 0` on `suggestions`, in the same schema version 9 as §21 (both unreleased).
+- The OpenRouter path (§14) never holds: it has no files.
 
 ## Names before the rename
 

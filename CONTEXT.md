@@ -89,7 +89,7 @@ A relation between two Cards, drawn as a line on the Board. It is one of three k
 _Avoid_: Link, edge, arrow
 
 **Suggestion**:
-A Source or Connection proposed by an AI that is not part of Research Content until a team member accepts it.
+A Source, Connection, new Card or Page text proposed by an AI that is not part of Research Content until a team member accepts it. Accepted Page text is marked AI-generated, as Pinned text is. A **held** Suggestion is one only the Member whose AI made it can see, because the AI could read that Member's own files at the time; it reaches the team when that Member shares it.
 _Avoid_: Recommendation, proposal
 
 ### Versioning
@@ -150,6 +150,7 @@ _Avoid_: Chat, thread, session
 **Pin**:
 To copy part of a Conversation into a Page, where it becomes Research Content marked as AI-generated with who pinned it, which model, and when. Pinned text is shown as not reviewed until a Member marks it reviewed.
 _Avoid_: Share, save, export
+(**Share** is used only for a held Suggestion: making it visible to the team. See Suggestion.)
 
 ### People
 

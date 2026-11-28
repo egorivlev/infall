@@ -136,3 +136,13 @@ a.qa-none__link, a.qa-none__link:hover { color: var(--q-accent-ink); text-decora
 /* In a room under "wide" (shell.css: the window in interface pixels) the sidebar lies over the work area instead of
    taking a column from it (shell.css keeps the two-column grid); in a narrow window it never covers more than it leaves. */
 :root:not([data-room="wide"]) .qa-side { position: fixed; top: var(--q-topbar-h, 72px); right: 0; bottom: 0; z-index: 4; width: min(376px, calc(var(--q-vw, 100vw) - 48px)); box-shadow: var(--q-shadow); }
+
+/* ---- M21: files and a folder for Claude Code ---- */
+.qa-files { display: flex; flex-direction: column; gap: 6px; }
+.qa-files__chips { margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 6px; }
+.qa-chip--file { padding-right: 2px; max-width: 100%; }
+.qa-files__line, .qa-files__help { margin: 0; font-size: calc(12px * var(--q-text, 1)); line-height: 1.45; color: var(--q-ink-2); }
+.qa-files__help { color: var(--q-ink-3); }
+.qa-files__actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.qa-side.is-dropping { outline: 2px dashed var(--q-accent); outline-offset: -4px; }
+.qa-drop { position: absolute; inset: 0; z-index: 2; display: flex; align-items: center; justify-content: center; background: var(--q-accent-soft); color: var(--q-ink); font: 600 calc(14px * var(--q-text, 1))/1.3 var(--q-serif); pointer-events: none; }
