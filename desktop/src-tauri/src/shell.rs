@@ -2125,8 +2125,10 @@ mod updating {
         beta_item: Mutex<Option<CheckMenuItem<Wry>>>,
     }
 
-    /// One check at a time.
-    static CHECKING: AtomicBool = AtomicBool::new(false);
+    /// One check at a time. A second one waits for the first (which may be downloading a
+    /// new version) and then asks the feed itself: so "Check for updates…", chosen while the
+    /// app is already checking, answers what was found and not that the check failed.
+    static CHECKING: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
 
     /// How often the app looks whether a check is due, while it runs (it reads one small
     /// file; the feed is asked only when a check is due).
@@ -2226,16 +2228,7 @@ mod updating {
     /// screen offers it.
     pub async fn check(app: &AppHandle) -> update::Checked {
         use update::Checked;
-        if CHECKING.swap(true, Ordering::AcqRel) {
-            return Checked::Failed;
-        }
-        struct Done;
-        impl Drop for Done {
-            fn drop(&mut self) {
-                CHECKING.store(false, Ordering::Release);
-            }
-        }
-        let _done = Done;
+        let _one_at_a_time = CHECKING.lock().await;
         let wants_beta = update::beta(&app.state::<Settings>().config);
         let feed = update::feed(wants_beta, update::URL.unwrap_or_default(), beta_url());
         let build = update::build_number(update::BUILD);
