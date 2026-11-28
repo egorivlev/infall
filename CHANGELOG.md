@@ -4,7 +4,9 @@ What changed in Infall, newest first. The format follows [Keep a Changelog](http
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+
+- **Windows: the AI sidebar finds a Claude Code installed with npm.** Such an install leaves only `claude.cmd` and `claude.ps1` on `PATH`, and the app looked for `claude.exe` there alone; it now also uses the `claude.exe` inside npm's package beside them. *Tested with folders on macOS; not run on Windows.*
 
 ## [0.9.0] — not yet released
 

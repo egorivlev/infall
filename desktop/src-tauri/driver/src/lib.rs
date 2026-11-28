@@ -337,7 +337,8 @@ impl Driver {
 
 /// Where `claude` is: the `INFALL_CLAUDE_BIN` override if set, else the first `claude` found
 /// on `PATH` or in the usual install places (an app started from the Finder gets a short
-/// `PATH`, so those are checked too).
+/// `PATH`, so those are checked too). On Windows that is `claude.exe`, also the one an npm
+/// install keeps inside its package; never a `.cmd` or `.ps1` shim.
 pub fn locate() -> Option<PathBuf> {
     locate_in(
         infall_proc::env_var_os(BIN_ENV).as_deref(),
@@ -355,15 +356,32 @@ pub fn locate_in(
     path: Option<&OsStr>,
     home: Option<&Path>,
 ) -> Option<PathBuf> {
+    locate_for(override_bin, path, home, cfg!(windows))
+}
+
+/// [`locate_in`] for Windows (`windows`) or for the other systems, whichever this one is.
+fn locate_for(
+    override_bin: Option<&OsStr>,
+    path: Option<&OsStr>,
+    home: Option<&Path>,
+    windows: bool,
+) -> Option<PathBuf> {
     if let Some(bin) = override_bin
         && !bin.is_empty()
     {
         return Some(PathBuf::from(bin));
     }
-    let name = if cfg!(windows) {
-        "claude.exe"
+    // In a folder, the program itself. On Windows also the one inside npm's package: an npm
+    // install leaves only shims in its folder (`claude.cmd`, `claude.ps1`), which the command
+    // interpreter would run, reading the arguments its own way; the program they start is in
+    // the package beside them.
+    let names: &[&str] = if windows {
+        &[
+            "claude.exe",
+            "node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+        ]
     } else {
-        "claude"
+        &["claude"]
     };
     let mut dirs: Vec<PathBuf> = path
         .map(|p| std::env::split_paths(p).collect())
@@ -371,12 +389,16 @@ pub fn locate_in(
     if let Some(home) = home {
         dirs.push(home.join(".local/bin"));
         dirs.push(home.join(".claude/local"));
+        if windows {
+            // npm's folder for programs installed with `-g` (`%APPDATA%\npm`).
+            dirs.push(home.join("AppData/Roaming/npm"));
+        }
     }
     dirs.push(PathBuf::from("/opt/homebrew/bin"));
     dirs.push(PathBuf::from("/usr/local/bin"));
     dirs.into_iter()
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(name))
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|candidate| is_executable_file(candidate))
 }
 
@@ -650,5 +672,53 @@ mod tests {
             let path = std::env::join_paths([empty.path()]).unwrap();
             assert_eq!(locate_in(None, Some(&path), Some(home.path())), Some(bin));
         }
+    }
+
+    /// Windows' names and places, looked for on whatever system the tests run on.
+    #[test]
+    fn locating_claude_on_windows() {
+        let program = |path: &Path| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        let package = Path::new("node_modules/@anthropic-ai/claude-code/bin/claude.exe");
+
+        // An npm install: the folder on PATH holds only shims, which are never the answer;
+        // the program is in the package beside them.
+        let npm = tempfile::tempdir().unwrap();
+        program(&npm.path().join("claude.cmd"));
+        program(&npm.path().join("claude.ps1"));
+        program(&npm.path().join("claude"));
+        let path = std::env::join_paths([npm.path()]).unwrap();
+        assert_eq!(locate_for(None, Some(&path), None, true), None);
+        let bin = npm.path().join(package);
+        program(&bin);
+        assert_eq!(locate_for(None, Some(&path), None, true), Some(bin));
+
+        // `claude.exe` itself in a folder on PATH (the installer's, winget's) comes first.
+        let exe = npm.path().join("claude.exe");
+        program(&exe);
+        assert_eq!(locate_for(None, Some(&path), None, true), Some(exe));
+
+        // npm's folder is found when PATH does not name it.
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("AppData/Roaming/npm").join(package);
+        program(&bin);
+        let empty = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths([empty.path()]).unwrap();
+        assert_eq!(
+            locate_for(None, Some(&path), Some(home.path()), true),
+            Some(bin)
+        );
+        // Elsewhere none of this is looked at.
+        assert_eq!(
+            locate_for(None, Some(&path), Some(home.path()), false),
+            None
+        );
     }
 }
