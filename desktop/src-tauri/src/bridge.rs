@@ -52,6 +52,10 @@ fn script_with(origin: &str, version: &str, key: &str, own_print: bool) -> Strin
             "__INFALL_MAX_PDF_BYTES__;",
             &format!("{};", crate::files::MAX_PDF_BYTES),
         )
+        .replace(
+            "__INFALL_MAX_AI_FILE_BYTES__;",
+            &format!("{};", infall_claude_driver::conversation::MAX_FILE_BYTES),
+        )
 }
 
 /// Defence in depth behind Tauri's own access control: a bridge command runs only when it
@@ -314,6 +318,9 @@ pub struct SendRequest {
     pub system: String,
     #[serde(default)]
     pub resume: Option<String>,
+    /// The Conversation whose files and folder the run may read (desktop.md, M21).
+    #[serde(default)]
+    pub conversation: Option<String>,
     pub tools: Tools,
 }
 
@@ -326,17 +333,28 @@ pub struct Tools {
 const MAX_PROMPT_BYTES: usize = 400_000;
 const MAX_SYSTEM_BYTES: usize = 60_000;
 
-/// Checks a request before anything is started. The error is a plain sentence for the
-/// sidebar; it never quotes the request.
-pub fn validate(request: SendRequest, origin: &str) -> Result<(String, RunRequest), String> {
+/// Checks a request before anything is started: its id, the Conversation it names (if any)
+/// and the run, which has no `access` yet. The error is a plain sentence for the sidebar; it
+/// never quotes the request.
+pub fn validate(
+    request: SendRequest,
+    origin: &str,
+) -> Result<(String, Option<String>, RunRequest), String> {
     const MALFORMED: &str = "The desktop app received a request it cannot run.";
     let SendRequest {
         id,
         prompt,
         system,
         resume,
+        conversation,
         tools,
     } = request;
+    if conversation
+        .as_deref()
+        .is_some_and(|c| !infall_claude_driver::conversation::is_conversation_id(c))
+    {
+        return Err(MALFORMED.into());
+    }
     if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
         return Err(MALFORMED.into());
     }
@@ -372,12 +390,14 @@ pub fn validate(request: SendRequest, origin: &str) -> Result<(String, RunReques
     }
     Ok((
         id,
+        conversation,
         RunRequest {
             prompt,
             system,
             resume,
             tools_url: tools.url,
             tools_token: Secret::new(tools.token),
+            access: None,
         },
     ))
 }
@@ -888,6 +908,47 @@ mod tests {
     }
 
     #[test]
+    fn the_script_offers_files_and_a_folder_for_a_conversation_and_never_a_path() {
+        let js = script("http://localhost:8787", "0.9.0", KEY);
+        for command in [
+            "ai_file_begin",
+            "ai_file_chunk",
+            "ai_file_finish",
+            "ai_file_remove",
+            "ai_folder_open",
+            "ai_folder_close",
+            "ai_forget",
+        ] {
+            assert!(js.contains(&format!("'{command}'")), "{command}");
+        }
+        for method in [
+            "addFile: addFile",
+            "removeFile:",
+            "openFolder:",
+            "closeFolder:",
+            "forget:",
+        ] {
+            assert!(js.contains(method), "{method}");
+        }
+        assert!(js.contains(&format!(
+            "var MAX_AI_FILE_BYTES = {};",
+            infall_claude_driver::conversation::MAX_FILE_BYTES
+        )));
+        assert!(!js.contains("__INFALL_MAX_AI_FILE_BYTES__;"));
+        // An opened folder reaches the page as its name, nothing else.
+        assert!(js.contains("return { name: opened.name };"));
+        // What the page sends names a Conversation, a file's name and its bytes; no path.
+        let add = js
+            .split("function addFile(")
+            .nth(1)
+            .unwrap()
+            .split("\n  }\n")
+            .next()
+            .unwrap();
+        assert!(!add.contains("path"));
+    }
+
+    #[test]
     fn the_script_offers_pdfs_from_a_picked_folder_and_the_system_viewer() {
         let js = script("http://localhost:8787", "0.9.0", KEY);
         for command in ["pick_folder", "folder_file_chunk", "open_external_finish"] {
@@ -1161,6 +1222,7 @@ mod tests {
             prompt: "What is here?".into(),
             system: "You are in Infall.".into(),
             resume: None,
+            conversation: None,
             tools: Tools {
                 url: format!("{ORIGIN}/mcp"),
                 token: "infall_pat_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".into(),
@@ -1188,8 +1250,11 @@ mod tests {
     fn a_good_request_passes_through_unchanged() {
         let mut r = request();
         r.resume = Some("0b9f6c1e-1111-4222-8333-444455556666".into());
-        let (id, run) = validate(r, ORIGIN).ok().unwrap();
+        r.conversation = Some("conv_1-A".into());
+        let (id, conversation, run) = validate(r, ORIGIN).ok().unwrap();
         assert_eq!(id, "turn-1");
+        assert_eq!(conversation.as_deref(), Some("conv_1-A"));
+        assert!(run.access.is_none(), "only the app adds what it may read");
         assert_eq!(run.prompt, "What is here?");
         assert_eq!(run.system, "You are in Infall.");
         assert_eq!(
@@ -1210,6 +1275,7 @@ mod tests {
         )
         .unwrap();
         assert!(r.resume.is_none());
+        assert!(r.conversation.is_none());
         assert!(validate(r, ORIGIN).is_ok());
     }
 
@@ -1261,5 +1327,9 @@ mod tests {
             rejects(|r| r.tools.token = bad.into());
         }
         rejects(|r| r.tools.token = "x".repeat(513));
+        // A Conversation id never names a path.
+        for bad in ["", "../x", "a/b", "a b", "é", &"x".repeat(65)] {
+            rejects(|r| r.conversation = Some(bad.to_string()));
+        }
     }
 }

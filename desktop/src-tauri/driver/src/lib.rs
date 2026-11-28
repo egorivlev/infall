@@ -8,7 +8,9 @@
 //! the `claude` process talks to Anthropic, under the Member's own login.
 
 mod args;
+pub mod conversation;
 mod events;
+pub mod sessions;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -23,7 +25,8 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 pub use args::{
-    CHILD_ENV, INFALL_TOOLS, MCP_SERVER_NAME, allowed_tools, build_args, mcp_config_json,
+    CHILD_ENV, HOLD_HEADER, INFALL_TOOLS, MCP_SERVER_NAME, READ_TOOLS, allowed_tools, build_args,
+    mcp_config_json,
 };
 pub use events::{AiEvent, StreamParser, TOOL_PREFIX};
 use infall_proc::{Group, is_executable_file, make_private_dir, own_process_group};
@@ -71,7 +74,25 @@ pub struct RunRequest {
     pub tools_url: String,
     /// The access token for it; written only to the owner-only MCP config file.
     pub tools_token: Secret,
+    /// The Member's files and folder this run may read (desktop.md, M21); `None`: a run as
+    /// before, with no built-in tool at all.
+    pub access: Option<Access>,
 }
+
+/// What a run with files or a folder may read (desktop.md, M21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Access {
+    /// The Conversation's own folder, holding its files: the run's working directory.
+    pub cwd: PathBuf,
+    /// The folder the Member opened, canonical: passed with `--add-dir`.
+    pub folder: Option<PathBuf>,
+    /// The names of the files in `cwd`, for the system text.
+    pub files: Vec<String>,
+}
+
+/// Said when a run with files would need a Claude Code that cannot confine its file tools.
+pub const NO_RESTRICTED: &str =
+    "Update Claude Code to give it files: this version cannot keep it inside the folder.";
 
 /// How a run ended. The matching `done`/`error` event has already been delivered;
 /// a cancelled run delivers no further event.
@@ -210,6 +231,35 @@ impl Driver {
         }
     }
 
+    /// Whether this `claude`'s `--help` lists `--restricted`.
+    pub fn supports_restricted(&self) -> bool {
+        let mut command = Command::new(&self.bin);
+        command
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .envs(self.env.iter().map(|(k, v)| (k, v)));
+        own_process_group(&mut command);
+        let Ok(child) = command.spawn() else {
+            return false;
+        };
+        let mut child = Group::new(child);
+        let Some(mut stdout) = child.child.stdout.take() else {
+            return false;
+        };
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stdout.by_ref().take(1024 * 1024).read_to_string(&mut text);
+            let _ = tx.send(text);
+        });
+        let text = rx.recv_timeout(Duration::from_secs(10)).unwrap_or_default();
+        child.finish(self.exit_grace);
+        text.split(|c: char| c.is_whitespace() || c == ',')
+            .any(|word| word == "--restricted")
+    }
+
     /// Runs one turn to its end, calling `on_event` for every event, in order, on this
     /// thread. Blocks until the process is gone and the temporary files are deleted.
     pub fn run(
@@ -228,16 +278,30 @@ impl Driver {
             Outcome::Failed
         };
 
+        // A run with files gets them only from a Claude Code that keeps its file tools inside
+        // the working directories (`--restricted`).
+        if request.access.is_some() && !self.supports_restricted() {
+            return fail(NO_RESTRICTED);
+        }
+        // With files or a folder the working directory is the Conversation's own folder, kept
+        // between its runs; else the empty `cwd`, as before.
         let prepared = prepare_root(&self.work_root)
-            .and_then(|()| fresh_dir(&self.work_root.join("cwd")))
+            .and_then(|()| match &request.access {
+                Some(access) => Ok(access.cwd.clone()),
+                None => fresh_dir(&self.work_root.join("cwd")),
+            })
             .and_then(|cwd| Ok((McpFile::create(&self.work_root, request)?, cwd)));
         let (mcp_file, cwd) = match prepared {
             Ok(prepared) => prepared,
             Err(_) => return fail("Infall could not prepare a temporary folder for Claude Code."),
         };
         // Dropped in reverse order at every exit: first the process group (`child`, below),
-        // then the working directory is emptied, then the MCP config file is deleted.
-        let _cleanup = Cleanup { cwd: cwd.clone() };
+        // then the working directory is emptied (not a Conversation's), then the MCP config
+        // file is deleted.
+        let _cleanup = request
+            .access
+            .is_none()
+            .then(|| Cleanup { cwd: cwd.clone() });
 
         let mut command = Command::new(&self.bin);
         command
@@ -466,7 +530,9 @@ fn read_lines(stdout: impl Read, tx: &Sender<Msg>) {
 
 // ---- temporary files -------------------------------------------------------------------
 
-fn default_work_root() -> PathBuf {
+/// Where runs keep their working directories and MCP config files unless told otherwise;
+/// a Conversation's folders are under `conversations/` in it (see [`conversation`]).
+pub fn default_work_root() -> PathBuf {
     #[cfg(unix)]
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     let who = unsafe { libc::geteuid() }.to_string();
@@ -476,7 +542,7 @@ fn default_work_root() -> PathBuf {
 }
 
 /// Makes sure `root` is a real directory that belongs to this user and nobody else can enter.
-fn prepare_root(root: &Path) -> io::Result<()> {
+pub(crate) fn prepare_root(root: &Path) -> io::Result<()> {
     make_private_dir(root)?;
     let meta = fs::symlink_metadata(root)?;
     if !meta.is_dir() {
@@ -587,6 +653,7 @@ mod tests {
             resume: None,
             tools_url: "http://localhost:8787/mcp".into(),
             tools_token: Secret::new("infall_pat_TOPSECRET"),
+            access: None,
         };
         let printed = format!("{request:?} {:#?}", request.tools_token);
         assert!(!printed.contains("TOPSECRET"));

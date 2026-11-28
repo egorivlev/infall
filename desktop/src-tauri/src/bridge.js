@@ -5,7 +5,8 @@
 //
 // __INFALL_ORIGIN__, __INFALL_VERSION__ and __INFALL_KEY__ are replaced by JSON string literals,
 // __INFALL_OWN_PRINT__ by `true` or `false`, __INFALL_MAX_BINARY_BYTES__,
-// __INFALL_MAX_MOVE_BYTES__ and __INFALL_MAX_PDF_BYTES__ by the app's limits (numbers).
+// __INFALL_MAX_MOVE_BYTES__, __INFALL_MAX_PDF_BYTES__ and __INFALL_MAX_AI_FILE_BYTES__ by the
+// app's limits (numbers).
 (function () {
   'use strict';
   var ORIGIN = __INFALL_ORIGIN__;
@@ -133,8 +134,57 @@
     send: send,
     cancel: function (id) {
       return call('claude_cancel', { id: String(id) }).then(function () {});
+    },
+    // M21 (desktop.md): files and a folder for one Conversation. The page never names a path:
+    // a file's bytes are copied into the app, and only the system's dialog chooses a folder.
+    addFile: addFile,
+    removeFile: function (conversation, id) {
+      return call('ai_file_remove', { conversation: String(conversation), id: String(id) }).then(function () {});
+    },
+    openFolder: function (conversation) {
+      return call('ai_folder_open', { conversation: String(conversation) }).then(function (opened) {
+        if (!opened || typeof opened.name !== 'string') return null;
+        return { name: opened.name };
+      });
+    },
+    closeFolder: function (conversation) {
+      return call('ai_folder_close', { conversation: String(conversation) }).then(function () {});
+    },
+    forget: function (conversation) {
+      return call('ai_forget', { conversation: String(conversation) }).then(function () {});
     }
   });
+
+  var MAX_AI_FILE_BYTES = __INFALL_MAX_AI_FILE_BYTES__;
+
+  // Copies a file the page has into the Conversation's folder, in pieces as M18's bytes go
+  // (`ai_file_begin`, `ai_file_chunk`, `ai_file_finish`); resolves to `{ id, name, size }`.
+  function addFile(conversation, file) {
+    var bytes = asBytes(file ? file.bytes : null);
+    if (!bytes) return Promise.reject(new Error('There is no file to add.'));
+    if (bytes.length > MAX_AI_FILE_BYTES) {
+      return Promise.reject(
+        new Error('The file is too large to add (at most ' + Math.round(MAX_AI_FILE_BYTES / 1048576) + ' MB).')
+      );
+    }
+    var name = file && file.name != null ? String(file.name) : '';
+    var begun = { conversation: String(conversation), name: name, size: bytes.length };
+    return call('ai_file_begin', begun).then(function (ticket) {
+      var offset = 0;
+      function next() {
+        if (offset >= bytes.length) return call('ai_file_finish', { ticket: ticket });
+        var end = Math.min(offset + SAVE_CHUNK_BYTES, bytes.length);
+        var at = offset;
+        var data = toBase64(bytes.subarray(at, end));
+        offset = end;
+        return call('ai_file_chunk', { ticket: ticket, offset: at, data: data }).then(next);
+      }
+      return next().then(function (added) {
+        if (!added || typeof added.id !== 'string') throw new Error('The file could not be added. Try again.');
+        return { id: added.id, name: String(added.name), size: Number(added.size) };
+      });
+    });
+  }
 
   // The Runner (docs/specs/desktop.md, M8). A page can read the status, ask for the app's
   // own settings window, ask for a Run of some code, and cancel it. Which interpreter runs

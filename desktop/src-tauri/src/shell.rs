@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use infall_claude_driver::conversation::{AddedFile, Conversations};
+use infall_claude_driver::sessions::HeldSessions;
 use infall_claude_driver::{AiEvent, Cancel, Driver, Status};
 use infall_runner::{ApprovalView, DecideError, Runner, SettingsView};
 use infall_server::local::{
@@ -148,6 +150,11 @@ struct AppState {
     upload: Mutex<Option<Upload>>,
     /// The folders the main window's page picked (`pickFolder`); forgotten when it goes away.
     folders: Mutex<files::Folders>,
+    /// The AI sidebar's Conversations' files and folders (desktop.md, M21); forgotten, and
+    /// their files deleted, when the main window closes and when the app starts.
+    conversations: Mutex<Conversations>,
+    /// A file the page is copying into a Conversation (`addFile`), until it is written.
+    ai_upload: Mutex<Option<AiUpload>>,
     /// When a PDF was last handed to the system's viewer (ms since the epoch).
     last_viewer: AtomicU64,
     /// The version of Infall downloaded and ready to install, if any (only a build with the
@@ -161,6 +168,22 @@ struct AppState {
     /// (`chrome_scale`, `chrome::Inset`).
     #[cfg(target_os = "macos")]
     lights: chrome::Pending,
+}
+
+/// The Claude sessions that read the Member's files (desktop.md, M21), kept in the app's
+/// config directory.
+struct HeldState(Mutex<HeldSessions>);
+
+/// The file in the app's config directory that lists them.
+const HELD_SESSIONS_FILE: &str = "claude-held-sessions.json";
+
+/// A file on its way into a Conversation's folder.
+struct AiUpload {
+    /// The page it was begun for (`Conversations::page`).
+    page: u64,
+    conversation: String,
+    name: String,
+    upload: Upload,
 }
 
 /// The bridge script's channel for the main window's fullscreen state.
@@ -266,6 +289,11 @@ pub fn run() {
             dialog: AtomicBool::new(false),
             upload: Mutex::new(None),
             folders: Mutex::default(),
+            // Deletes what an earlier run of the app left there.
+            conversations: Mutex::new(Conversations::new(
+                infall_claude_driver::default_work_root().join("conversations"),
+            )),
+            ai_upload: Mutex::new(None),
             last_viewer: AtomicU64::new(0),
             update_ready: Mutex::new(None),
             fullscreen: Mutex::new(None),
@@ -303,6 +331,13 @@ pub fn run() {
             pick_folder,
             folder_file_chunk,
             open_external_finish,
+            ai_file_begin,
+            ai_file_chunk,
+            ai_file_finish,
+            ai_file_remove,
+            ai_folder_open,
+            ai_folder_close,
+            ai_forget,
             runner_status,
             runner_configure,
             runner_run,
@@ -382,6 +417,9 @@ pub fn run() {
                 .app_cache_dir()
                 .unwrap_or_else(|_| data.join("cache"));
             files::clear_viewer_files(&cache);
+            app.manage(HeldState(Mutex::new(HeldSessions::load(
+                config.join(HELD_SESSIONS_FILE),
+            ))));
             app.manage::<RunnerState>(Arc::new(Runner::new(
                 infall_runner::Options::from_process_env(config.clone()),
             )));
@@ -625,6 +663,16 @@ fn open_main(app: &AppHandle, entry: &Entry, origin: &str, start: &str) -> tauri
                     .permission("allow-pick-folder")
                     .permission("allow-folder-file-chunk")
                     .permission("allow-open-external-finish")
+                    // Files and a folder for an AI Conversation (M21): bytes the page copies in,
+                    // and a folder only the system's dialog chooses; the page never names a path
+                    // and is never told one.
+                    .permission("allow-ai-file-begin")
+                    .permission("allow-ai-file-chunk")
+                    .permission("allow-ai-file-finish")
+                    .permission("allow-ai-file-remove")
+                    .permission("allow-ai-folder-open")
+                    .permission("allow-ai-folder-close")
+                    .permission("allow-ai-forget")
                     // The top bar's first row is the window's title bar (macOS has none of
                     // its own, see below): pressing on an empty part of it moves the window,
                     // a double click zooms it. Nothing else about the window is reachable.
@@ -669,6 +717,15 @@ fn open_main(app: &AppHandle, entry: &Entry, origin: &str, start: &str) -> tauri
                 // not the next page's.
                 *window.state::<AppState>().upload.lock().unwrap() = None;
                 window.state::<AppState>().folders.lock().unwrap().clear();
+                // Nor are its Conversations' files, folders and marks (M21): the next page
+                // starts with none, and the files are deleted.
+                *window.state::<AppState>().ai_upload.lock().unwrap() = None;
+                window
+                    .state::<AppState>()
+                    .conversations
+                    .lock()
+                    .unwrap()
+                    .forget_all();
                 // (The fullscreen channel is not dropped here: the next page's bridge script
                 // asks for its own at once, and its call can arrive before this event does.
                 // Its call replaces the old channel, which only ever says one bool.)
@@ -758,6 +815,14 @@ fn open_main(app: &AppHandle, entry: &Entry, origin: &str, start: &str) -> tauri
                 .lock()
                 .unwrap()
                 .clear();
+            // The Conversations go with the window, and their files are deleted.
+            *closed_app.state::<AppState>().ai_upload.lock().unwrap() = None;
+            closed_app
+                .state::<AppState>()
+                .conversations
+                .lock()
+                .unwrap()
+                .forget_all();
             // The Workspace is left: its server stops.
             let state = closed_app.state::<AppState>();
             let mut open = state.open.lock().unwrap();
@@ -1954,6 +2019,201 @@ async fn open_external_finish(
         .map_err(|_| "No program on this computer opened the PDF.".to_owned())
 }
 
+// ---- files and a folder for the AI sidebar (docs/specs/desktop.md, M21) -----------------
+//
+// `addFile`: the bytes come in pieces as for `saveBinaryFile` (see `transfer`), then are
+// written into the Conversation's own folder (see `infall_claude_driver::conversation`).
+// `openFolder`: the system's folder dialog; the page is told the folder's name only.
+
+const NOT_ADDED: &str = "The file could not be added. Try again.";
+
+/// Starts receiving a file of `size` bytes named `name` for `conversation`, if it fits the
+/// Conversation's limits; the ticket names it in the next calls.
+#[tauri::command]
+fn ai_file_begin(
+    webview: Webview,
+    state: State<'_, AppState>,
+    key: String,
+    conversation: String,
+    name: String,
+    size: u64,
+) -> Result<String, String> {
+    check_bridge_caller(&webview, &state, &key)?;
+    let page = {
+        let conversations = state.conversations.lock().unwrap();
+        conversations.check_room(&conversation, size)?;
+        conversations.page()
+    };
+    let upload = Upload::begin(size)?;
+    let ticket = upload.ticket().to_owned();
+    *state.ai_upload.lock().unwrap() = Some(AiUpload {
+        page,
+        conversation,
+        name,
+        upload,
+    });
+    Ok(ticket)
+}
+
+/// The next piece of the file, as base64, starting at `offset`.
+#[tauri::command]
+fn ai_file_chunk(
+    webview: Webview,
+    state: State<'_, AppState>,
+    key: String,
+    ticket: String,
+    offset: u64,
+    data: String,
+) -> Result<(), String> {
+    check_bridge_caller(&webview, &state, &key)?;
+    let mut slot = state.ai_upload.lock().unwrap();
+    let pushed = match slot.as_mut() {
+        Some(up) => up
+            .upload
+            .push(&ticket, offset, &data)
+            .map_err(|_| NOT_ADDED.to_owned()),
+        None => Err(NOT_ADDED.to_owned()),
+    };
+    if pushed.is_err() {
+        // Half a file is never added: the page starts again.
+        *slot = None;
+    }
+    pushed
+}
+
+/// All of it has come: the file is written into the Conversation's folder.
+#[tauri::command]
+async fn ai_file_finish(
+    webview: Webview,
+    state: State<'_, AppState>,
+    key: String,
+    ticket: String,
+) -> Result<AddedFile, String> {
+    check_bridge_caller(&webview, &state, &key)?;
+    let up = state.ai_upload.lock().unwrap().take();
+    let up = up.ok_or_else(|| NOT_ADDED.to_owned())?;
+    let bytes = up
+        .upload
+        .finish(&ticket)
+        .map_err(|_| NOT_ADDED.to_owned())?;
+    // The name is taken under the lock, the bytes written outside it, and the file added under
+    // it again (deleted instead if the Conversation was forgotten meanwhile).
+    let reservation = state.conversations.lock().unwrap().reserve_for(
+        up.page,
+        &up.conversation,
+        &up.name,
+        bytes.len() as u64,
+    )?;
+    let path = reservation.path.clone();
+    let written = tauri::async_runtime::spawn_blocking(move || {
+        infall_claude_driver::conversation::write_new(&path, &bytes)
+    })
+    .await;
+    let mut conversations = state.conversations.lock().unwrap();
+    match written {
+        Ok(Ok(())) => conversations.commit(reservation),
+        _ => {
+            conversations.cancel(reservation);
+            Err(NOT_ADDED.to_owned())
+        }
+    }
+}
+
+/// Takes a file away from the Conversation, deleting it.
+#[tauri::command]
+fn ai_file_remove(
+    webview: Webview,
+    state: State<'_, AppState>,
+    key: String,
+    conversation: String,
+    id: String,
+) -> Result<(), String> {
+    check_bridge_caller(&webview, &state, &key)?;
+    state
+        .conversations
+        .lock()
+        .unwrap()
+        .remove_file(&conversation, &id);
+    Ok(())
+}
+
+/// What the page is told of an opened folder: its name only.
+#[derive(serde::Serialize)]
+struct OpenedFolder {
+    name: String,
+}
+
+/// The system's folder dialog; the chosen folder becomes the Conversation's, replacing an
+/// earlier one. `None` when the Member cancelled.
+#[tauri::command]
+async fn ai_folder_open(
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    key: String,
+    conversation: String,
+) -> Result<Option<OpenedFolder>, String> {
+    check_bridge_caller(&webview, &state, &key)?;
+    if !infall_claude_driver::conversation::is_conversation_id(&conversation) {
+        return Err("The folder could not be opened.".to_owned());
+    }
+    // The page that asks: if it goes while the dialog is open, its choice is not taken.
+    let page = state.conversations.lock().unwrap().page();
+    let chosen = {
+        let _dialog = DialogSlot::take(&state)?;
+        let parent = webview.window();
+        ask_path(&app, move || {
+            rfd::AsyncFileDialog::new()
+                .set_parent(&parent)
+                .set_title("Choose a folder for Claude to read")
+                .pick_folder()
+        })
+        .await?
+    };
+    let Some(chosen) = chosen else {
+        return Ok(None);
+    };
+    // Still the page that asked: one that came after it must not get its folder.
+    check_bridge_caller(&webview, &state, &key)?;
+    let home = app.path().home_dir().ok();
+    let name = state.conversations.lock().unwrap().open_folder_for(
+        page,
+        &conversation,
+        &chosen,
+        home.as_deref(),
+    )?;
+    Ok(Some(OpenedFolder { name }))
+}
+
+#[tauri::command]
+fn ai_folder_close(
+    webview: Webview,
+    state: State<'_, AppState>,
+    key: String,
+    conversation: String,
+) -> Result<(), String> {
+    check_bridge_caller(&webview, &state, &key)?;
+    state
+        .conversations
+        .lock()
+        .unwrap()
+        .close_folder(&conversation);
+    Ok(())
+}
+
+/// Deletes the Conversation's files and forgets its folder (New conversation).
+#[tauri::command]
+fn ai_forget(
+    webview: Webview,
+    state: State<'_, AppState>,
+    key: String,
+    conversation: String,
+) -> Result<(), String> {
+    check_bridge_caller(&webview, &state, &key)?;
+    state.conversations.lock().unwrap().forget(&conversation);
+    Ok(())
+}
+
 // ---- updates (docs/specs/release.md, section 11) -----------------------------------------
 
 /// What the start screen says about an update: the version downloaded and ready, if any.
@@ -2402,6 +2662,7 @@ async fn claude_status(
 #[tauri::command]
 async fn claude_send(
     webview: Webview,
+    app: AppHandle,
     state: State<'_, AppState>,
     key: String,
     request: SendRequest,
@@ -2414,10 +2675,26 @@ async fn claude_send(
         });
         Ok(())
     };
-    let (id, request) = match bridge::validate(request, &origin) {
+    let (id, conversation, mut request) = match bridge::validate(request, &origin) {
         Ok(valid) => valid,
         Err(message) => return fail(&message),
     };
+    // A Conversation with files or a folder: what the run may read (M21). Without one, or
+    // with nothing in it, the run is as before.
+    request.access = match conversation {
+        None => None,
+        Some(c) => match state.conversations.lock().unwrap().access(&c) {
+            Ok(access) => access,
+            // A Conversation with files is never run as a plain one.
+            Err(sentence) => return fail(&sentence),
+        },
+    };
+    // A session that read files is never resumed without them.
+    let held = app.state::<HeldState>();
+    if let Some(sentence) = held.0.lock().unwrap().refusal(&request) {
+        return fail(sentence);
+    }
+    let with_files = request.access.is_some();
     let Some(bin) = infall_claude_driver::locate() else {
         return fail("Claude Code is not installed on this computer.");
     };
@@ -2431,9 +2708,25 @@ async fn claude_send(
         RunSlot(state.run.clone())
     };
     let events = on_event.clone();
+    let recorder = app.clone();
     let finished = tauri::async_runtime::spawn_blocking(move || {
         let _slot = slot;
         Driver::new(bin).run(&request, &cancel, &mut |event| {
+            // Kept before the page hears of the session, so it can never resume it unseen.
+            if with_files
+                && let AiEvent::Done {
+                    session: Some(id), ..
+                } = &event
+            {
+                let held = recorder.state::<HeldState>();
+                if held.0.lock().unwrap().record(id).is_err() {
+                    let _ = events.send(AiEvent::Error {
+                        message: "Infall could not keep a note of this Conversation's files."
+                            .to_owned(),
+                    });
+                    return;
+                }
+            }
             let _ = events.send(event);
         });
     })

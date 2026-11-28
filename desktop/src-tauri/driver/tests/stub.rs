@@ -10,7 +10,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use infall_claude_driver::{AiEvent, Cancel, Driver, Outcome, RunRequest, Secret, Status};
+use infall_claude_driver::conversation::Conversations;
+use infall_claude_driver::{
+    Access, AiEvent, Cancel, Driver, NO_RESTRICTED, Outcome, RunRequest, Secret, Status,
+};
 
 const TOKEN: &str = "infall_pat_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
 
@@ -55,6 +58,7 @@ fn request() -> RunRequest {
         resume: None,
         tools_url: "http://localhost:8787/mcp".into(),
         tools_token: Secret::new(TOKEN),
+        access: None,
     }
 }
 
@@ -224,7 +228,7 @@ fn started_with_no_built_in_tools_only_the_infall_tools_and_no_user_settings() {
     assert_eq!(value_of("--input-format"), "text");
     // Every built-in tool off.
     assert_eq!(value_of("--tools"), "");
-    // Exactly the eight Infall tools allowed.
+    // Exactly the ten Infall tools allowed.
     let mut allowed: Vec<&str> = value_of("--allowedTools").split(',').collect();
     allowed.sort_unstable();
     assert_eq!(
@@ -236,6 +240,8 @@ fn started_with_no_built_in_tools_only_the_infall_tools_and_no_user_settings() {
             "mcp__infall__list_connections",
             "mcp__infall__list_sources",
             "mcp__infall__list_suggestions",
+            "mcp__infall__suggest_block",
+            "mcp__infall__suggest_card",
             "mcp__infall__suggest_connection",
             "mcp__infall__suggest_source",
         ]
@@ -571,4 +577,89 @@ fn status_reads_the_version() {
     let stub = stub("answer");
     stub.driver.status();
     assert!(!stub.record.join("argv").exists());
+}
+
+// ---- M21: a Conversation's files and folder ------------------------------------------------
+
+fn with_files(stub: &Stub) -> (RunRequest, Access) {
+    let mut conversations = Conversations::new(stub.driver.work_root.join("conversations"));
+    conversations
+        .add_file("c1", "notes.txt", b"private notes")
+        .unwrap();
+    let access = conversations.access("c1").unwrap().unwrap();
+    let mut req = request();
+    req.access = Some(access.clone());
+    (req, access)
+}
+
+#[test]
+fn a_run_with_files_runs_in_the_conversations_folder_and_keeps_it() {
+    let stub = stub("litter");
+    let (req, access) = with_files(&stub);
+    let (outcome, _) = run(&stub, &req);
+    assert_eq!(outcome, Outcome::Done);
+    let cwd = PathBuf::from(recorded(&stub, "cwd").trim());
+    assert_eq!(cwd, access.cwd.canonicalize().unwrap());
+    assert_eq!(recorded(&stub, "cwd-listing"), "notes.txt\n");
+    // Kept between runs (so a resumed session finds the same files), littered or not.
+    assert!(access.cwd.join("notes.txt").exists());
+    assert!(access.cwd.join("note.txt").exists());
+    // The MCP config is outside it, in the work folder, and holds the Suggestions.
+    let config = PathBuf::from(recorded(&stub, "mcp-path"));
+    assert_eq!(config.parent().unwrap(), stub.driver.work_root);
+    assert!(!config.starts_with(&access.cwd));
+    let v: serde_json::Value = serde_json::from_str(&recorded(&stub, "mcp-config")).unwrap();
+    assert_eq!(v["mcpServers"]["infall"]["headers"]["X-Infall-Hold"], "1");
+    let args = argv(&stub);
+    assert!(args.contains(&"--restricted".to_owned()));
+    assert_eq!(
+        args[args.iter().position(|a| a == "--tools").unwrap() + 1],
+        "Read,Glob,Grep"
+    );
+}
+
+#[test]
+fn a_claude_that_cannot_be_restricted_gets_no_files() {
+    let stub = stub("no-restricted");
+    let (req, _) = with_files(&stub);
+    let (outcome, events) = run(&stub, &req);
+    assert_eq!(outcome, Outcome::Failed);
+    assert_eq!(
+        events,
+        vec![AiEvent::Error {
+            message: NO_RESTRICTED.to_owned()
+        }]
+    );
+    assert!(
+        !stub.record.join("argv").exists(),
+        "never started for the turn"
+    );
+    // Without files it runs as always.
+    let (outcome, _) = run(&stub, &request());
+    assert_eq!(outcome, Outcome::Done);
+}
+
+#[test]
+fn once_given_a_conversation_stays_restricted_and_held_with_no_files_left() {
+    let stub = stub("answer");
+    let mut conversations = Conversations::new(stub.driver.work_root.join("conversations"));
+    let added = conversations
+        .add_file("c1", "notes.txt", b"private")
+        .unwrap();
+    conversations.remove_file("c1", &added.id);
+    let mut req = request();
+    req.access = conversations.access("c1").unwrap();
+    let access = req.access.clone().expect("still marked");
+    let (outcome, _) = run(&stub, &req);
+    assert_eq!(outcome, Outcome::Done);
+    assert_eq!(
+        PathBuf::from(recorded(&stub, "cwd").trim()),
+        access.cwd.canonicalize().unwrap()
+    );
+    assert!(argv(&stub).contains(&"--restricted".to_owned()));
+    let v: serde_json::Value = serde_json::from_str(&recorded(&stub, "mcp-config")).unwrap();
+    assert_eq!(v["mcpServers"]["infall"]["headers"]["X-Infall-Hold"], "1");
+    // Forgotten: a run as before.
+    conversations.forget("c1");
+    assert_eq!(conversations.access("c1").unwrap(), None);
 }
