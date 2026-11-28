@@ -13,7 +13,7 @@ The words above are used in one sense only, everywhere in Infall and in these do
 
 ## Status
 
-Version **0.9.0, a pre-release.** Infall works and is used on macOS; it has not yet been used by anyone outside the people who build it. What has been seen working where:
+Version **0.9.2, a pre-release.** Infall works and is used on macOS; it has not yet been used by anyone outside the people who build it. What has been seen working where:
 
 | System | State |
 |---|---|

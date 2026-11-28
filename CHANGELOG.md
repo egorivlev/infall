@@ -4,29 +4,23 @@ What changed in Infall, newest first. The format follows [Keep a Changelog](http
 
 ## [Unreleased]
 
-### Added
+## [0.9.2] — not yet released
+
+The first version of Infall published as open source, under the Apache License 2.0, and the version three researchers are to try on real work before 1.0. Everything built until now is in it: the sections below list what is new since the internal builds of 0.1.0, and [Before 0.9.0](#before-090) lists what came before. There was no release of 0.9.0 or 0.9.1: those numbers were only the Team server's container images of 26 November 2026, so this section covers them too.
+
+**What has been seen working where.** On macOS the app is built, packaged and used, and every part's tests pass. Ubuntu has been run only in containers (installed, started with no network, a Tutorial Workspace opened), not on a desktop. **Windows compiles and its installer is built, but Infall has never been started on Windows.** The screens added in this version were tested in a browser against a fake server and in development builds; they have not all been gone through by hand in the packaged app ([the release checklist](docs/specs/release.md#8-before-handing-out-a-release-m13)). The AI's new Suggestions and its files and folder were checked by tests only, one of them against the real Claude Code on macOS, and not yet by hand in the packaged app. Where an entry was checked less than that, it says so in italics.
+
+**Upgrading.** The server's schema is version 9; a database or Workspace file of any earlier version is brought up to it when it is opened. A Team server is updated with `./update.sh` ([deploy/README.md](deploy/README.md)).
+
+### Added: the AI proposes Cards and Page text, and reads your files
 
 - **An AI can suggest new Cards and Page text.** Besides Sources and Connections, the AI (sidebar, Claude app connector or OpenRouter) can now propose a new Card, with a summary, a status, a Frame, a first text on its Page and a Card it relates to, and can propose a new text Block on a Card's Page or new text for an existing one. Nothing changes until a Member accepts it in Suggestions. Accepted text is marked AI-generated and not reviewed, as Pinned text is, and a proposed rewrite of a Block that someone has changed since cannot be accepted. The tools are `suggest_card` and `suggest_block`, and `get_card` now also lists the Page's Blocks with their ids. The server's schema is version 9.
 - **Files and a folder for the AI sidebar** (desktop app). **Add files…**, dropping files, and **Open folder…** let Claude Code read them during one Conversation, with its Read, Glob and Grep tools only: still no shell, no writing, no web. Suggestions it makes meanwhile are **held**: only you see them until you **Share with the team**, so text on a Board cannot get a private file copied to everyone. Files go when the Conversation is cleared or the window closes.
+
+### Added: updates
+
 - **The desktop app updates itself.** A build from this repository's releases looks for a newer one (at start and while it runs, at most once a day, and from **Infall → Check for updates…**), downloads it, checks it against the update key built into the app, and asks **Restart to update** or **Later**; the start screen keeps the line. Restarting backs up every Local Workspace first. **Infall → Get beta builds** follows the build of every change to `main` (the Latest build release, looked for every five minutes) instead of published versions. An app installed before this has no updater and is downloaded once more by hand. *Seen: the check, the download and the signature check against a feed on the same Mac. Seen since, on a Mac with Apple silicon: a beta build found, downloaded and installed by **Restart to update**, the app opening again by itself with no second question from macOS. Not seen: an update on Windows, Ubuntu or an Intel Mac, an update to a published version, the question arriving by itself over an open Workspace.* ([release.md §11](docs/specs/release.md#11-updates-m20-groundwork))
 - **An outdated Team server is said.** A Team server's health check names its version, and the desktop app, when it opens a Team Workspace whose server is older than the app, says so once ("This workspace's server is outdated": everything that server has still works; what is newer appears once an Admin updates the server). A server too old for the app to work with is not opened, with a sentence asking for an Admin to update it; no server is that old today. *Seen as tests only.* ([desktop.md](docs/specs/desktop.md#an-outdated-team-server-built-2026-11-28))
-
-### Changed
-
-- A 0.x release on GitHub is no longer marked as a pre-release (a version like `1.2.0-rc.1` still is): installed apps update to the newest release that is not one.
-- `GET /api/health` also answers the server's `version`. It is public, as the health check always was: anyone who can reach a Team server can read which version it runs.
-
-### Fixed
-
-- **Windows: the AI sidebar finds a Claude Code installed with npm.** Such an install leaves only `claude.cmd` and `claude.ps1` on `PATH`, and the app looked for `claude.exe` there alone; it now also uses the `claude.exe` inside npm's package beside them. *Tested with folders on macOS; not run on Windows.*
-
-## [0.9.0] — not yet released
-
-The first version of Infall published as open source, under the Apache License 2.0, and the version three researchers are to try on real work before 1.0. Everything built until now is in it: the sections below list what is new since the internal builds of 0.1.0, and [Before 0.9.0](#before-090) lists what came before.
-
-**What has been seen working where.** On macOS the app is built, packaged and used, and every part's tests pass. Ubuntu has been run only in containers (installed, started with no network, a Tutorial Workspace opened), not on a desktop. **Windows compiles and its installer is built, but Infall has never been started on Windows.** The screens added in this version were tested in a browser against a fake server and in development builds; they have not all been gone through by hand in the packaged app ([the release checklist](docs/specs/release.md#8-before-handing-out-a-release-m13)). Where an entry was checked less than that, it says so in italics.
-
-**Upgrading.** The server's schema is version 8; a database or Workspace file of any earlier version is brought up to it when it is opened. A Team server is updated with `./update.sh` ([deploy/README.md](deploy/README.md)).
 
 ### Added: from alone to a team
 
@@ -65,6 +59,8 @@ The first version of Infall published as open source, under the Apache License 2
 
 ### Changed
 
+- A 0.x release on GitHub is no longer marked as a pre-release (a version like `1.2.0-rc.1` still is): installed apps update to the newest release that is not one.
+- `GET /api/health` also answers the server's `version`. It is public, as the health check always was: anyone who can reach a Team server can read which version it runs.
 - **The name in the code is Infall.** The programs, packages, folders, settings and the app's identifier (`app.infall.desktop`) were renamed from the working name `qoop`. What an earlier build left keeps working: the first start moves the app's folders from `app.qoop.desktop` (checked byte for byte, nothing written over); the page carries over its stored settings; Runs still find `QOOP_RUN_DIR` and `import qoop`; `qoop_pat_` access tokens are accepted; `QOOP_*` variables are read when the `INFALL_*` one is not set, with a warning. You sign in to a Team Workspace again once. Details: [desktop.md](docs/specs/desktop.md#names-before-the-rename), [api.md](docs/specs/api.md#names-before-the-rename). *Tested with temporary folders.*
 - **Changes are stored append-only**: an edit appends rows instead of rewriting the whole Workspace, so an edit no longer gets slower as the history grows.
 - **Windows: Local Workspaces live in the local app data folder** (`%LOCALAPPDATA%\app.infall.desktop\`), not the roaming one; those an earlier build kept in `%APPDATA%` are moved on the first start. *Tested with folders on macOS; never run on Windows.*
@@ -72,6 +68,7 @@ The first version of Infall published as open source, under the Apache License 2
 
 ### Fixed
 
+- **Windows: the AI sidebar finds a Claude Code installed with npm.** Such an install leaves only `claude.cmd` and `claude.ps1` on `PATH`, and the app looked for `claude.exe` there alone; it now also uses the `claude.exe` inside npm's package beside them. *Tested with folders on macOS; not run on Windows.*
 - Found by running the web UI against the real server: History and Merge name PDF changes; search shows the matched word in its snippet; the reader shows the page of a find hit; the theme and interface scale no longer flash at their defaults when the page loads (the server's content security policy refused the inline script).
 - A pending move to a server that is not empty, or by someone who is not its Admin, says why, and can be cancelled from the server's page.
 - The invite page of a claimed name says whose work comes with it.
@@ -80,7 +77,7 @@ The first version of Infall published as open source, under the Apache License 2
 ### Not in this version
 
 - **Signed builds.** The macOS app is signed ad hoc and not notarised; the Windows installer and the Ubuntu package are unsigned. [README.md](README.md#install-from-a-release) says how to open them and how to check a download against its SHA-256.
-- **Updates** were not in the builds of 0.9.0 made before 28 November 2026; see [Unreleased](#unreleased).
+- **Updates for apps installed before 28 November 2026.** Builds made before then have no updater: such an app is replaced by hand once, and updates itself from then on.
 
 ## Before 0.9.0
 
