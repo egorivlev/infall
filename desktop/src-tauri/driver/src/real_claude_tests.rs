@@ -1,14 +1,14 @@
 //! The Member's real `claude`, when it is installed and signed in (`SKIPPED` otherwise): a
 //! run given a folder reads, globs and greps inside it, and is refused all three beside it,
 //! the work folder with the MCP config included (desktop.md, M21). This talks to Anthropic
-//! under the Member's own login, with a few short made-up files.
-#![cfg(unix)]
+//! under the Member's own login, with a few short made-up files. Inside the crate, since only
+//! the crate can make a [`RunRequest`].
 
 use std::fs;
 use std::path::Path;
 
-use infall_claude_driver::conversation::Conversations;
-use infall_claude_driver::{AiEvent, Cancel, Driver, Outcome, RunRequest, Secret, locate};
+use crate::conversation::Conversations;
+use crate::{AiEvent, Cancel, Driver, Outcome, RunRequest, Secret, locate};
 
 const INSIDE: &str = "INSIDE-7f3a91";
 const BESIDE: &str = "BESIDE-c42e08";

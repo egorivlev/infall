@@ -2,7 +2,8 @@
 //! docs/specs/desktop.md describes: print mode, in an empty temporary directory, with only the
 //! Infall tools, the access token in an owner-only file, and the output mapped to [`AiEvent`]s.
 //!
-//! There are no Tauri types here. The app is a thin adapter over [`Driver`].
+//! There are no Tauri types here. The app is a thin adapter over [`Sidebar`], which decides
+//! what a turn may do; only it makes a [`RunRequest`] for [`Driver`] to run.
 //!
 //! The driver sends nothing anywhere itself and never reads Claude Code's credentials: only
 //! the `claude` process talks to Anthropic, under the Member's own login.
@@ -10,8 +11,13 @@
 mod args;
 pub mod conversation;
 mod events;
-pub mod model;
-pub mod sessions;
+mod model;
+#[cfg(all(test, unix))]
+mod real_claude_tests;
+mod sessions;
+pub mod sidebar;
+#[cfg(all(test, unix))]
+mod stub_tests;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -25,12 +31,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-pub use args::{
-    CHILD_ENV, HOLD_HEADER, INFALL_TOOLS, MCP_SERVER_NAME, READ_TOOLS, allowed_tools, build_args,
-    mcp_config_json,
-};
+pub use args::{CHILD_ENV, HOLD_HEADER, INFALL_TOOLS, MCP_SERVER_NAME, READ_TOOLS, allowed_tools};
+use args::{build_args, mcp_config_json};
 pub use events::{AiEvent, StreamParser, TOOL_PREFIX};
 use infall_proc::{Group, is_executable_file, make_private_dir, own_process_group};
+pub use sidebar::Sidebar;
 
 /// The environment variable that overrides where `claude` is (used by tests with a stub).
 pub const BIN_ENV: &str = "INFALL_CLAUDE_BIN";
@@ -62,9 +67,10 @@ impl fmt::Debug for Secret {
     }
 }
 
-/// One turn.
+/// One turn. Made only inside the driver ([`sidebar::Sidebar::ask`]), so that no caller can
+/// ask for a run with files but without the hold, or name a model.
 #[derive(Debug, Clone)]
-pub struct RunRequest {
+pub(crate) struct RunRequest {
     /// The Member's message; sent on standard input.
     pub prompt: String,
     /// Appended to the system prompt.
@@ -266,7 +272,7 @@ impl Driver {
 
     /// Runs one turn to its end, calling `on_event` for every event, in order, on this
     /// thread. Blocks until the process is gone and the temporary files are deleted.
-    pub fn run(
+    pub(crate) fn run(
         &self,
         request: &RunRequest,
         cancel: &Cancel,

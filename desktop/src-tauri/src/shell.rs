@@ -9,10 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use infall_claude_driver::conversation::{AddedFile, Conversations};
-use infall_claude_driver::model::ModelSetting;
-use infall_claude_driver::sessions::HeldSessions;
-use infall_claude_driver::{AiEvent, Cancel, Driver, Status};
+use infall_claude_driver::conversation::AddedFile;
+use infall_claude_driver::sidebar::SendRequest;
+use infall_claude_driver::{AiEvent, Driver, Sidebar, Status};
 use infall_runner::{ApprovalView, DecideError, Runner, SettingsView};
 use infall_server::local::{
     LocalOptions, LocalServer, PortError, Preset, export_workspace, import_workspace, start_local,
@@ -29,9 +28,7 @@ use tauri::{
 };
 
 use crate::address::{self, Navigation};
-use crate::bridge::{
-    self, EditItem, MAIN_WINDOW, SETTINGS_WINDOW, SETUP_WINDOW, SendRequest, Step, UndoSteps,
-};
+use crate::bridge::{self, EditItem, MAIN_WINDOW, SETTINGS_WINDOW, SETUP_WINDOW, Step, UndoSteps};
 #[cfg(target_os = "macos")]
 use crate::chrome;
 use crate::datadir;
@@ -84,31 +81,6 @@ impl SettingsWindow {
     }
 }
 
-/// The run in progress, if any: one at a time per window, and there is one window.
-#[derive(Default, Clone)]
-struct ActiveRun(Arc<Mutex<Option<(String, Cancel)>>>);
-
-impl ActiveRun {
-    fn cancel(&self) {
-        if let Some((_, cancel)) = self.0.lock().unwrap().as_ref() {
-            cancel.cancel();
-        }
-    }
-
-    fn is_idle(&self) -> bool {
-        self.0.lock().unwrap().is_none()
-    }
-}
-
-/// Frees the slot when the run's thread is done, however it ends.
-struct RunSlot(ActiveRun);
-
-impl Drop for RunSlot {
-    fn drop(&mut self) {
-        *self.0.0.lock().unwrap() = None;
-    }
-}
-
 /// The Workspace the main window shows.
 struct OpenWorkspace {
     id: String,
@@ -133,7 +105,6 @@ struct AppState {
     granted: Mutex<Option<String>>,
     /// Held only by the bridge script; see `bridge::check_caller`.
     bridge_key: String,
-    run: ActiveRun,
     /// When a blocked navigation last opened the system browser (ms since the epoch).
     last_external: AtomicU64,
     runner_settings: Arc<SettingsWindow>,
@@ -154,9 +125,6 @@ struct AppState {
     upload: Mutex<Option<Upload>>,
     /// The folders the main window's page picked (`pickFolder`); forgotten when it goes away.
     folders: Mutex<files::Folders>,
-    /// The AI sidebar's Conversations' files and folders (desktop.md, M21); forgotten, and
-    /// their files deleted, when the main window closes and when the app starts.
-    conversations: Mutex<Conversations>,
     /// A file the page is copying into a Conversation (`addFile`), until it is written.
     ai_upload: Mutex<Option<AiUpload>>,
     /// When a PDF was last handed to the system's viewer (ms since the epoch).
@@ -173,20 +141,6 @@ struct AppState {
     #[cfg(target_os = "macos")]
     lights: chrome::Pending,
 }
-
-/// The Claude sessions that read the Member's files (desktop.md, M21), kept in the app's
-/// config directory.
-struct HeldState(Mutex<HeldSessions>);
-
-/// The file in the app's config directory that lists them.
-const HELD_SESSIONS_FILE: &str = "claude-held-sessions.json";
-
-/// The model the Member chose for the AI sidebar's Claude Code (desktop.md, "The sidebar's
-/// model"), kept in the app's config directory.
-struct ModelState(Mutex<ModelSetting>);
-
-/// The file in the app's config directory that holds it.
-const MODEL_FILE: &str = "claude-model.json";
 
 /// A file on its way into a Conversation's folder.
 struct AiUpload {
@@ -288,7 +242,6 @@ pub fn run() {
         .manage(AppState {
             granted: Mutex::new(None),
             bridge_key: random_key(),
-            run: ActiveRun::default(),
             last_external: AtomicU64::new(0),
             runner_settings: Arc::default(),
             open: Mutex::new(None),
@@ -300,10 +253,6 @@ pub fn run() {
             dialog: AtomicBool::new(false),
             upload: Mutex::new(None),
             folders: Mutex::default(),
-            // Deletes what an earlier run of the app left there.
-            conversations: Mutex::new(Conversations::new(
-                infall_claude_driver::default_work_root().join("conversations"),
-            )),
             ai_upload: Mutex::new(None),
             last_viewer: AtomicU64::new(0),
             update_ready: Mutex::new(None),
@@ -430,12 +379,14 @@ pub fn run() {
                 .app_cache_dir()
                 .unwrap_or_else(|_| data.join("cache"));
             files::clear_viewer_files(&cache);
-            app.manage(HeldState(Mutex::new(HeldSessions::load(
-                config.join(HELD_SESSIONS_FILE),
-            ))));
-            app.manage(ModelState(Mutex::new(ModelSetting::new(
-                config.join(MODEL_FILE),
-            ))));
+            // The AI sidebar's Claude Code (desktop.md, M7, M21, "The sidebar's model"). What an
+            // earlier run of the app left of its Conversations' files is deleted now; the
+            // sessions that read files and the model chosen are kept in the config directory.
+            app.manage(Sidebar::new(
+                infall_claude_driver::default_work_root(),
+                &config,
+                infall_claude_driver::locate,
+            ));
             app.manage::<RunnerState>(Arc::new(Runner::new(
                 infall_runner::Options::from_process_env(config.clone()),
             )));
@@ -496,8 +447,10 @@ pub fn run() {
             let deadline = Instant::now() + EXIT_BUDGET;
             let state = app.state::<AppState>();
             state.begin_stop();
-            let run = state.run.clone();
-            run.cancel();
+            let sidebar = app.try_state::<Sidebar>();
+            if let Some(sidebar) = &sidebar {
+                sidebar.cancel_all();
+            }
             let runner = app.try_state::<RunnerState>().map(|r| r.inner().clone());
             if let Some(runner) = &runner {
                 runner.cancel_all();
@@ -505,7 +458,10 @@ pub fn run() {
             if let Some(ws) = app.try_state::<Workspaces>() {
                 files::clear_viewer_files(&ws.cache_dir);
             }
-            let busy = || !run.is_idle() || runner.as_ref().is_some_and(|r| !r.is_idle());
+            let busy = || {
+                sidebar.as_ref().is_some_and(|s| !s.is_idle())
+                    || runner.as_ref().is_some_and(|r| !r.is_idle())
+            };
             while busy() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -738,16 +694,11 @@ fn open_main(app: &AppHandle, entry: &Entry, origin: &str, start: &str) -> tauri
                 // Nor are its Conversations' files, folders and marks (M21): the next page
                 // starts with none, and the files are deleted.
                 *window.state::<AppState>().ai_upload.lock().unwrap() = None;
-                window
-                    .state::<AppState>()
-                    .conversations
-                    .lock()
-                    .unwrap()
-                    .forget_all();
+                window.state::<Sidebar>().conversations().forget_all();
                 // (The fullscreen channel is not dropped here: the next page's bridge script
                 // asks for its own at once, and its call can arrive before this event does.
                 // Its call replaces the old channel, which only ever says one bool.)
-                window.state::<AppState>().run.cancel();
+                window.state::<Sidebar>().cancel_all();
                 window.state::<RunnerState>().cancel_all();
                 // Its steps went with it.
                 EditMenu::page_said(window.app_handle(), UndoSteps::default());
@@ -801,7 +752,6 @@ fn open_main(app: &AppHandle, entry: &Entry, origin: &str, start: &str) -> tauri
         },
     });
 
-    let run = state.run.clone();
     let runs = runner(app);
     let closed_app = app.clone();
     window.on_window_event(move |event| {
@@ -820,7 +770,7 @@ fn open_main(app: &AppHandle, entry: &Entry, origin: &str, start: &str) -> tauri
             event,
             WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
         ) {
-            run.cancel();
+            closed_app.state::<Sidebar>().cancel_all();
             runs.cancel_all();
         }
         if matches!(event, WindowEvent::Destroyed) {
@@ -835,12 +785,7 @@ fn open_main(app: &AppHandle, entry: &Entry, origin: &str, start: &str) -> tauri
                 .clear();
             // The Conversations go with the window, and their files are deleted.
             *closed_app.state::<AppState>().ai_upload.lock().unwrap() = None;
-            closed_app
-                .state::<AppState>()
-                .conversations
-                .lock()
-                .unwrap()
-                .forget_all();
+            closed_app.state::<Sidebar>().conversations().forget_all();
             // The Workspace is left: its server stops.
             let state = closed_app.state::<AppState>();
             let mut open = state.open.lock().unwrap();
@@ -965,7 +910,7 @@ fn leave_workspace(app: &AppHandle) {
         return;
     }
     let state = app.state::<AppState>();
-    state.run.cancel();
+    app.state::<Sidebar>().cancel_all();
     runner(app).cancel_all();
     *state.open.lock().unwrap() = None;
     state.begin_stop();
@@ -2077,6 +2022,7 @@ const NOT_ADDED: &str = "The file could not be added. Try again.";
 fn ai_file_begin(
     webview: Webview,
     state: State<'_, AppState>,
+    sidebar: State<'_, Sidebar>,
     key: String,
     conversation: String,
     name: String,
@@ -2084,7 +2030,7 @@ fn ai_file_begin(
 ) -> Result<String, String> {
     check_bridge_caller(&webview, &state, &key)?;
     let page = {
-        let conversations = state.conversations.lock().unwrap();
+        let conversations = sidebar.conversations();
         conversations.check_room(&conversation, size)?;
         conversations.page()
     };
@@ -2130,6 +2076,7 @@ fn ai_file_chunk(
 async fn ai_file_finish(
     webview: Webview,
     state: State<'_, AppState>,
+    sidebar: State<'_, Sidebar>,
     key: String,
     ticket: String,
 ) -> Result<AddedFile, String> {
@@ -2142,7 +2089,7 @@ async fn ai_file_finish(
         .map_err(|_| NOT_ADDED.to_owned())?;
     // The name is taken under the lock, the bytes written outside it, and the file added under
     // it again (deleted instead if the Conversation was forgotten meanwhile).
-    let reservation = state.conversations.lock().unwrap().reserve_for(
+    let reservation = sidebar.conversations().reserve_for(
         up.page,
         &up.conversation,
         &up.name,
@@ -2153,7 +2100,7 @@ async fn ai_file_finish(
         infall_claude_driver::conversation::write_new(&path, &bytes)
     })
     .await;
-    let mut conversations = state.conversations.lock().unwrap();
+    let mut conversations = sidebar.conversations();
     match written {
         Ok(Ok(())) => conversations.commit(reservation),
         _ => {
@@ -2168,16 +2115,13 @@ async fn ai_file_finish(
 fn ai_file_remove(
     webview: Webview,
     state: State<'_, AppState>,
+    sidebar: State<'_, Sidebar>,
     key: String,
     conversation: String,
     id: String,
 ) -> Result<(), String> {
     check_bridge_caller(&webview, &state, &key)?;
-    state
-        .conversations
-        .lock()
-        .unwrap()
-        .remove_file(&conversation, &id);
+    sidebar.conversations().remove_file(&conversation, &id);
     Ok(())
 }
 
@@ -2194,6 +2138,7 @@ async fn ai_folder_open(
     webview: Webview,
     app: AppHandle,
     state: State<'_, AppState>,
+    sidebar: State<'_, Sidebar>,
     key: String,
     conversation: String,
 ) -> Result<Option<OpenedFolder>, String> {
@@ -2202,7 +2147,7 @@ async fn ai_folder_open(
         return Err("The folder could not be opened.".to_owned());
     }
     // The page that asks: if it goes while the dialog is open, its choice is not taken.
-    let page = state.conversations.lock().unwrap().page();
+    let page = sidebar.conversations().page();
     let chosen = {
         let _dialog = DialogSlot::take(&state)?;
         let parent = webview.window();
@@ -2220,12 +2165,10 @@ async fn ai_folder_open(
     // Still the page that asked: one that came after it must not get its folder.
     check_bridge_caller(&webview, &state, &key)?;
     let home = app.path().home_dir().ok();
-    let name = state.conversations.lock().unwrap().open_folder_for(
-        page,
-        &conversation,
-        &chosen,
-        home.as_deref(),
-    )?;
+    let name =
+        sidebar
+            .conversations()
+            .open_folder_for(page, &conversation, &chosen, home.as_deref())?;
     Ok(Some(OpenedFolder { name }))
 }
 
@@ -2233,15 +2176,12 @@ async fn ai_folder_open(
 fn ai_folder_close(
     webview: Webview,
     state: State<'_, AppState>,
+    sidebar: State<'_, Sidebar>,
     key: String,
     conversation: String,
 ) -> Result<(), String> {
     check_bridge_caller(&webview, &state, &key)?;
-    state
-        .conversations
-        .lock()
-        .unwrap()
-        .close_folder(&conversation);
+    sidebar.conversations().close_folder(&conversation);
     Ok(())
 }
 
@@ -2250,11 +2190,12 @@ fn ai_folder_close(
 fn ai_forget(
     webview: Webview,
     state: State<'_, AppState>,
+    sidebar: State<'_, Sidebar>,
     key: String,
     conversation: String,
 ) -> Result<(), String> {
     check_bridge_caller(&webview, &state, &key)?;
-    state.conversations.lock().unwrap().forget(&conversation);
+    sidebar.conversations().forget(&conversation);
     Ok(())
 }
 
@@ -2836,84 +2777,37 @@ async fn claude_status(
     Ok(status.ok().flatten().unwrap_or(missing))
 }
 
-/// One turn. Every outcome is reported as an event; the command itself only fails when the
-/// caller is not allowed.
+/// One turn: `Sidebar::ask` decides at once what it may do and takes the slot (so a cancel
+/// from now on stops it), then Claude Code runs on the blocking pool. Every outcome is
+/// reported as an event; the command itself only fails when the caller is not allowed.
 #[tauri::command]
 async fn claude_send(
     webview: Webview,
-    app: AppHandle,
     state: State<'_, AppState>,
+    sidebar: State<'_, Sidebar>,
     key: String,
     request: SendRequest,
     on_event: Channel<AiEvent>,
 ) -> Result<(), String> {
     let origin = check_bridge_caller(&webview, &state, &key)?;
-    let fail = |message: &str| {
-        let _ = on_event.send(AiEvent::Error {
-            message: message.to_owned(),
-        });
-        Ok(())
-    };
-    let (id, conversation, mut request) = match bridge::validate(request, &origin) {
-        Ok(valid) => valid,
-        Err(message) => return fail(&message),
-    };
-    // A Conversation with files or a folder: what the run may read (M21). Without one, or
-    // with nothing in it, the run is as before.
-    request.access = match conversation {
-        None => None,
-        Some(c) => match state.conversations.lock().unwrap().access(&c) {
-            Ok(access) => access,
-            // A Conversation with files is never run as a plain one.
-            Err(sentence) => return fail(&sentence),
-        },
-    };
-    // A session that read files is never resumed without them.
-    let held = app.state::<HeldState>();
-    if let Some(sentence) = held.0.lock().unwrap().refusal(&request) {
-        return fail(sentence);
-    }
-    let with_files = request.access.is_some();
-    // The device's choice of model, if any; the page's request cannot name one.
-    request.model = app.state::<ModelState>().0.lock().unwrap().get();
-    let Some(bin) = infall_claude_driver::locate() else {
-        return fail("Claude Code is not installed on this computer.");
-    };
-    let cancel = Cancel::new();
-    let slot = {
-        let mut active = state.run.0.lock().unwrap();
-        if active.is_some() {
-            return fail("Another answer is still being written.");
+    let turn = match sidebar.ask(request, &origin) {
+        Ok(turn) => turn,
+        Err(refusal) => {
+            let _ = on_event.send(refusal);
+            return Ok(());
         }
-        *active = Some((id, cancel.clone()));
-        RunSlot(state.run.clone())
     };
     let events = on_event.clone();
-    let recorder = app.clone();
     let finished = tauri::async_runtime::spawn_blocking(move || {
-        let _slot = slot;
-        Driver::new(bin).run(&request, &cancel, &mut |event| {
-            // Kept before the page hears of the session, so it can never resume it unseen.
-            if with_files
-                && let AiEvent::Done {
-                    session: Some(id), ..
-                } = &event
-            {
-                let held = recorder.state::<HeldState>();
-                if held.0.lock().unwrap().record(id).is_err() {
-                    let _ = events.send(AiEvent::Error {
-                        message: "Infall could not keep a note of this Conversation's files."
-                            .to_owned(),
-                    });
-                    return;
-                }
-            }
+        turn.answer(&mut |event| {
             let _ = events.send(event);
         });
     })
     .await;
     if finished.is_err() {
-        return fail("Claude Code could not be run.");
+        let _ = on_event.send(AiEvent::Error {
+            message: "Claude Code could not be run.".to_owned(),
+        });
     }
     Ok(())
 }
@@ -2922,29 +2816,25 @@ async fn claude_send(
 #[tauri::command]
 fn claude_model(
     webview: Webview,
-    app: AppHandle,
     state: State<'_, AppState>,
+    sidebar: State<'_, Sidebar>,
     key: String,
 ) -> Result<Option<String>, String> {
     check_bridge_caller(&webview, &state, &key)?;
-    Ok(app.state::<ModelState>().0.lock().unwrap().get())
+    Ok(sidebar.model())
 }
 
 /// Keeps the choice (`None`: Claude Code's own). A value that is not a model name is refused.
 #[tauri::command]
 fn claude_set_model(
     webview: Webview,
-    app: AppHandle,
     state: State<'_, AppState>,
+    sidebar: State<'_, Sidebar>,
     key: String,
     model: Option<String>,
 ) -> Result<(), String> {
     check_bridge_caller(&webview, &state, &key)?;
-    app.state::<ModelState>()
-        .0
-        .lock()
-        .unwrap()
-        .set(model.as_deref())
+    sidebar.set_model(model.as_deref())
 }
 
 /// Stops the run with this id, if it is the one in progress.
@@ -2952,15 +2842,12 @@ fn claude_set_model(
 fn claude_cancel(
     webview: Webview,
     state: State<'_, AppState>,
+    sidebar: State<'_, Sidebar>,
     key: String,
     id: String,
 ) -> Result<(), String> {
     check_bridge_caller(&webview, &state, &key)?;
-    if let Some((active, cancel)) = state.run.0.lock().unwrap().as_ref()
-        && *active == id
-    {
-        cancel.cancel();
-    }
+    sidebar.cancel(&id);
     Ok(())
 }
 

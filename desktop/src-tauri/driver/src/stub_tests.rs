@@ -1,6 +1,6 @@
 //! The driver against a stub `claude` (tests/stub-claude.sh): what it is started with, how
 //! its output is mapped, and that it is stopped when it should be. No real `claude` runs.
-#![cfg(unix)]
+//! Inside the crate, since only the crate can make a [`RunRequest`].
 
 use std::ffi::OsString;
 use std::fs;
@@ -10,10 +10,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use infall_claude_driver::conversation::Conversations;
-use infall_claude_driver::{
-    Access, AiEvent, Cancel, Driver, NO_RESTRICTED, Outcome, RunRequest, Secret, Status,
-};
+use crate::conversation::Conversations;
+use crate::{Access, AiEvent, Cancel, Driver, NO_RESTRICTED, Outcome, RunRequest, Secret, Status};
 
 const TOKEN: &str = "infall_pat_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
 
@@ -544,10 +542,7 @@ fn the_default_silence_timeout_is_120_seconds() {
         Driver::new("claude").silence_timeout,
         Duration::from_secs(120)
     );
-    assert_eq!(
-        infall_claude_driver::SILENCE_TIMEOUT,
-        Duration::from_secs(120)
-    );
+    assert_eq!(crate::SILENCE_TIMEOUT, Duration::from_secs(120));
 }
 
 #[test]
