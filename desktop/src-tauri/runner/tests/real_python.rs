@@ -1586,8 +1586,11 @@ fn a_run_is_measured_about_once_a_second_while_it_executes() {
     let python = python_or_skip!();
     let bench = bench(python);
     let member = Member::new(&bench.runner, Answer::Run);
-    // Holds 150 MB (written to, so that it is really there) and keeps one core busy.
-    let code = "import time\nblob = b'x' * (150 * 1024 * 1024)\nprint('holding', len(blob), flush=True)\nend = time.time() + 3.3\nwhile time.time() < end:\n    pass\nprint('over')\n";
+    // Holds 150 MB (written to, so that it is really there) and keeps one core busy by
+    // reading a byte of every page of it: memory that is left alone is no longer resident
+    // once a busy computer has compressed it or moved it to disk, and resident memory is
+    // what is measured.
+    let code = "import time\nblob = b'x' * (150 * 1024 * 1024)\nprint('holding', len(blob), flush=True)\nend = time.time() + 3.3\nwhile time.time() < end:\n    blob[::4096]\nprint('over')\n";
     let mut arrivals: Vec<(Instant, RunEvent)> = Vec::new();
     bench.runner.run(
         RunRequest {
