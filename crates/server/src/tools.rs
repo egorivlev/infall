@@ -613,6 +613,31 @@ fn opening(body: &str) -> String {
     format!("\"{shown}\"")
 }
 
+/// `Group: 12 Cards, 18 Connections, in new Frame "Decoherence"` (contract §23).
+fn group_summary(board: &Board, s: &SuggestionRecord) -> String {
+    let Some(g) = &s.group else {
+        return "Group: 0 Cards, 0 Connections".to_string();
+    };
+    let count = |n: usize, one: &str, many: &str| match n {
+        1 => format!("1 {one}"),
+        n => format!("{n} {many}"),
+    };
+    let mut sentence = format!(
+        "Group: {}, {}",
+        count(g.cards.len(), "Card", "Cards"),
+        count(g.connections.len(), "Connection", "Connections")
+    );
+    if let Some(title) = g.new_frame.as_deref() {
+        sentence.push_str(&format!(", in new Frame \"{title}\""));
+    } else if let Some(frame) = g.frame {
+        match title_of(board, EntityId(frame)).trim() {
+            "" => sentence.push_str(", in a Frame"),
+            t => sentence.push_str(&format!(", in Frame \"{t}\"")),
+        }
+    }
+    sentence
+}
+
 /// One sentence saying what a Suggestion proposes.
 pub fn suggestion_summary(board: &Board, s: &SuggestionRecord) -> String {
     match s.kind {
@@ -632,6 +657,7 @@ pub fn suggestion_summary(board: &Board, s: &SuggestionRecord) -> String {
             }
             None => "Add a Card".to_string(),
         },
+        SuggestionKind::Group => group_summary(board, s),
         SuggestionKind::Block => {
             let card = s
                 .card
@@ -1168,6 +1194,7 @@ mod tests {
             connection: None,
             new_card,
             block,
+            group: None,
             reason: "r".into(),
             created_by: MemberId(Uuid::new_v4()),
             model: None,
@@ -1197,6 +1224,8 @@ mod tests {
             text: format!("\n{}\nsecond line", "w".repeat(90)),
             target: Some(Uuid::new_v4()),
             base: Some("old".into()),
+            block_type: None,
+            title: None,
         };
         assert_eq!(
             suggestion_summary(

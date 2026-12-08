@@ -3,10 +3,14 @@
 //!
 //! There is no HTTP route that creates one: `propose` is called only by the tools.
 
+use std::collections::HashSet;
+
 use axum::Json;
 use axum::extract::{Path, State};
-use infall_core::{Board, BranchId, Change, EntityId, EntityKind, MemberId, Op, Workspace};
-use serde::Deserialize;
+use infall_core::{
+    Board, BranchId, Change, EntityId, EntityKind, MemberId, Op, Value as FieldValue, Workspace,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -16,13 +20,17 @@ use crate::boards::{CheckedOps, changes_after, rejected};
 use crate::error::{ApiError, ApiJson, ApiQuery};
 use crate::live::Hub;
 use crate::store::{
-    BlockAction, SuggestedBlock, SuggestedCard, SuggestedConnection, SuggestedSource,
-    SuggestionKind, SuggestionRecord, SuggestionState,
+    BlockAction, GroupCard, GroupConnection, GroupEnd, SuggestedBlock, SuggestedCard,
+    SuggestedConnection, SuggestedGroup, SuggestedSource, SuggestedVisual, SuggestionKind,
+    SuggestionRecord, SuggestionState, WireConnection,
 };
 use crate::tools::{block_type, live_card, live_frame, reference, same_title, shown, text};
 
-/// The most ops accepting one Suggestion may carry.
+/// The most ops accepting one Suggestion may carry; a group takes `MAX_GROUP_ACCEPT_OPS`.
 pub const MAX_ACCEPT_OPS: usize = 20;
+/// The request body limit of `POST /api/suggestions/{id}/accept`: room for the ops of a
+/// whole group (contract §23).
+pub const ACCEPT_BODY_LIMIT: usize = 4 * 1024 * 1024;
 /// The most pending Suggestions one Branch may have.
 pub const MAX_PENDING_PER_BRANCH: usize = 100;
 /// Decided Suggestions stay listed this long.
@@ -34,6 +42,20 @@ const MAX_MODEL_CHARS: usize = 80;
 const MAX_PAGE_TEXT_CHARS: usize = 20_000;
 const CONNECTION_KINDS: [&str; 3] = ["related", "directed", "contradicts"];
 const CARD_STATUSES: [&str; 5] = ["idea", "reading", "understood", "open_question", "dead_end"];
+/// The most ops accepting a group Suggestion may take (contract §23).
+pub const MAX_GROUP_ACCEPT_OPS: usize = 200;
+/// The most new Cards one group may propose.
+pub const MAX_GROUP_CARDS: usize = 30;
+/// The most Connections one group may propose.
+pub const MAX_GROUP_CONNECTIONS: usize = 60;
+/// The most Visuals one Card of a group may carry.
+pub const MAX_VISUALS_PER_CARD: usize = 3;
+/// The most characters of a Visual's source.
+pub const MAX_VISUAL_SOURCE_CHARS: usize = 50_000;
+/// The most characters of all the text of one group together.
+pub const MAX_GROUP_TEXT_CHARS: usize = 400_000;
+/// The most characters of a group Card's `key`.
+const MAX_KEY_CHARS: usize = 40;
 
 // ---------------------------------------------------------------- creation rules
 
@@ -75,12 +97,52 @@ pub struct CardInput {
 }
 
 /// What `suggest_block` was called with, as sent. `replace` and `after` are Block ids.
+/// With `visual` the Block is a Visual: `text` is empty and `replace` absent (contract §23).
 #[derive(Debug, Clone, Default)]
 pub struct BlockInput {
     pub card: String,
     pub text: String,
     pub replace: Option<String>,
     pub after: Option<String>,
+    pub visual: Option<VisualInput>,
+    pub reason: String,
+    pub model: Option<String>,
+}
+
+/// A proposed Visual, as sent: an optional caption and its HTML/JavaScript source.
+#[derive(Debug, Clone, Default)]
+pub struct VisualInput {
+    pub title: Option<String>,
+    pub source: String,
+}
+
+/// One new Card of `suggest_group`, as sent.
+#[derive(Debug, Clone, Default)]
+pub struct GroupCardInput {
+    pub key: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub status: Option<String>,
+    pub text: Option<String>,
+    pub visuals: Vec<VisualInput>,
+}
+
+/// One Connection of `suggest_group`, as sent: each end a key of the group or a Card id.
+#[derive(Debug, Clone, Default)]
+pub struct GroupConnectionInput {
+    pub from: String,
+    pub to: String,
+    pub kind: Option<String>,
+    pub label: Option<String>,
+}
+
+/// What `suggest_group` was called with, as sent. `frame` is a Frame's title.
+#[derive(Debug, Clone, Default)]
+pub struct GroupInput {
+    pub frame: Option<String>,
+    pub new_frame: Option<String>,
+    pub cards: Vec<GroupCardInput>,
+    pub connections: Vec<GroupConnectionInput>,
     pub reason: String,
     pub model: Option<String>,
 }
@@ -94,6 +156,7 @@ pub struct Draft {
     pub connection: Option<SuggestedConnection>,
     pub new_card: Option<SuggestedCard>,
     pub block: Option<SuggestedBlock>,
+    pub group: Option<SuggestedGroup>,
     pub reason: String,
     pub model: Option<String>,
 }
@@ -120,6 +183,12 @@ fn clean(name: &str, value: Option<&str>, max: usize) -> Result<Option<String>, 
 /// refused if it is over `MAX_PAGE_TEXT_CHARS` characters or holds a control character other
 /// than a line break or a tab. Nothing but white space counts as absent.
 fn clean_page_text(name: &str, value: Option<&str>) -> Result<Option<String>, String> {
+    clean_lines(name, value, MAX_PAGE_TEXT_CHARS)
+}
+
+/// Text that may span lines, as `clean_page_text`, with at most `max` characters: also a
+/// Visual's source (contract §23).
+fn clean_lines(name: &str, value: Option<&str>, max: usize) -> Result<Option<String>, String> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -131,10 +200,8 @@ fn clean_page_text(name: &str, value: Option<&str>) -> Result<Option<String>, St
     // From the start of the line the text begins on, so its indentation is kept.
     let start = normal[..first].rfind('\n').map_or(0, |n| n + 1);
     let body = &normal[start..];
-    if body.chars().count() > MAX_PAGE_TEXT_CHARS {
-        return Err(format!(
-            "`{name}` may be at most {MAX_PAGE_TEXT_CHARS} characters."
-        ));
+    if body.chars().count() > max {
+        return Err(format!("`{name}` may be at most {max} characters."));
     }
     if body
         .chars()
@@ -189,6 +256,7 @@ pub fn draft_source(board: &Board, input: &SourceInput) -> Result<Draft, String>
         connection: None,
         new_card: None,
         block: None,
+        group: None,
         reason: clean_reason(&input.reason)?,
         model: clean("model", input.model.as_deref(), MAX_MODEL_CHARS)?,
     })
@@ -201,19 +269,7 @@ pub fn draft_connection(board: &Board, input: &ConnectionInput) -> Result<Draft,
     if from == to {
         return Err("`from` and `to` must be two different Cards.".to_string());
     }
-    let kind = match input.kind.as_deref().map(str::trim) {
-        None | Some("") => "related",
-        Some(k) => CONNECTION_KINDS
-            .iter()
-            .copied()
-            .find(|known| *known == k)
-            .ok_or_else(|| {
-                format!(
-                    "`kind` must be one of related, directed or contradicts, not \"{}\".",
-                    shown(k)
-                )
-            })?,
-    };
+    let kind = connection_kind("kind", input.kind.as_deref())?;
     Ok(Draft {
         kind: SuggestionKind::Connection,
         card: None,
@@ -221,47 +277,74 @@ pub fn draft_connection(board: &Board, input: &ConnectionInput) -> Result<Draft,
         connection: Some(SuggestedConnection {
             from: from.0,
             to: to.0,
-            kind: kind.to_string(),
+            kind,
             label: clean("label", input.label.as_deref(), MAX_TEXT_CHARS)?,
         }),
         new_card: None,
         block: None,
+        group: None,
         reason: clean_reason(&input.reason)?,
         model: clean("model", input.model.as_deref(), MAX_MODEL_CHARS)?,
     })
+}
+
+/// A Card's `status`, one of `CARD_STATUSES`; empty counts as absent.
+fn card_status(name: &str, value: Option<&str>) -> Result<Option<String>, String> {
+    match given(value) {
+        None => Ok(None),
+        Some(st) => CARD_STATUSES
+            .iter()
+            .find(|known| **known == st)
+            .map(|known| Some(known.to_string()))
+            .ok_or_else(|| {
+                format!(
+                    "`{name}` must be one of idea, reading, understood, open_question or dead_end, not \"{}\".",
+                    shown(st)
+                )
+            }),
+    }
+}
+
+/// A Connection's `kind`, one of `CONNECTION_KINDS`; absent or empty: `related`.
+fn connection_kind(name: &str, value: Option<&str>) -> Result<String, String> {
+    match given(value) {
+        None => Ok("related".to_string()),
+        Some(k) => CONNECTION_KINDS
+            .iter()
+            .find(|known| **known == k)
+            .map(|known| known.to_string())
+            .ok_or_else(|| {
+                format!(
+                    "`{name}` must be one of related, directed or contradicts, not \"{}\".",
+                    shown(k)
+                )
+            }),
+    }
+}
+
+/// The live Card on the Board whose title is `title` (trimmed, ignoring case), refused in a
+/// sentence naming its id.
+fn title_free(board: &Board, title: &str) -> Result<(), String> {
+    let clash = board.entities().find(|(_, e)| {
+        e.kind == EntityKind::Card && !e.deleted && same_title(text(e, "title"), title)
+    });
+    match clash {
+        Some((id, e)) => Err(format!(
+            "A Card titled \"{}\" is already on this Branch (id {}). Suggest Page text, a Source or a Connection for it instead.",
+            shown(text(e, "title").trim()),
+            id.0
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Checks a new Card proposal against the Board at the Branch head (contract §21).
 pub fn draft_card(board: &Board, input: &CardInput) -> Result<Draft, String> {
     let title = clean("title", Some(&input.title), MAX_TEXT_CHARS)?
         .ok_or_else(|| "`title` is required: the title of the new Card.".to_string())?;
-    let clash = board.entities().find(|(_, e)| {
-        e.kind == EntityKind::Card && !e.deleted && same_title(text(e, "title"), &title)
-    });
-    if let Some((id, e)) = clash {
-        return Err(format!(
-            "A Card titled \"{}\" is already on this Branch (id {}). Suggest Page text, a Source or a Connection for it instead.",
-            shown(text(e, "title").trim()),
-            id.0
-        ));
-    }
+    title_free(board, &title)?;
     let summary = clean("summary", input.summary.as_deref(), MAX_TEXT_CHARS)?;
-    let status = match input.status.as_deref().map(str::trim) {
-        None | Some("") => None,
-        Some(st) => Some(
-            CARD_STATUSES
-                .iter()
-                .copied()
-                .find(|known| *known == st)
-                .ok_or_else(|| {
-                    format!(
-                        "`status` must be one of idea, reading, understood, open_question or dead_end, not \"{}\".",
-                        shown(st)
-                    )
-                })?
-                .to_string(),
-        ),
-    };
+    let status = card_status("status", input.status.as_deref())?;
     let frame = match input.frame.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(title) => Some(live_frame(board, title)?.0),
@@ -285,6 +368,7 @@ pub fn draft_card(board: &Board, input: &CardInput) -> Result<Draft, String> {
             related_to,
         }),
         block: None,
+        group: None,
         reason: clean_reason(&input.reason)?,
         model: clean("model", input.model.as_deref(), MAX_MODEL_CHARS)?,
     })
@@ -318,6 +402,9 @@ fn given(value: Option<&str>) -> Option<&str> {
 /// Checks a Page text proposal against the Board at the Branch head (contract §21).
 pub fn draft_block(board: &Board, input: &BlockInput) -> Result<Draft, String> {
     let card = live_card(board, &input.card)?;
+    if let Some(visual) = &input.visual {
+        return draft_visual_block(board, card, input, visual);
+    }
     let body = clean_page_text("text", Some(&input.text))?
         .ok_or_else(|| "`text` is required: the Markdown of the Block.".to_string())?;
     let block = match (
@@ -350,6 +437,8 @@ pub fn draft_block(board: &Board, input: &BlockInput) -> Result<Draft, String> {
                 text: body,
                 target: Some(id.0),
                 base: Some(base.to_string()),
+                block_type: None,
+                title: None,
             }
         }
         (None, after) => SuggestedBlock {
@@ -359,6 +448,8 @@ pub fn draft_block(board: &Board, input: &BlockInput) -> Result<Draft, String> {
                 .map(|raw| block_of(board, card, raw).map(|(id, _)| id.0))
                 .transpose()?,
             base: None,
+            block_type: None,
+            title: None,
         },
     };
     Ok(Draft {
@@ -368,6 +459,274 @@ pub fn draft_block(board: &Board, input: &BlockInput) -> Result<Draft, String> {
         connection: None,
         new_card: None,
         block: Some(block),
+        group: None,
+        reason: clean_reason(&input.reason)?,
+        model: clean("model", input.model.as_deref(), MAX_MODEL_CHARS)?,
+    })
+}
+
+/// A proposed Visual: an added Block, never a replacement (contract §23).
+fn draft_visual_block(
+    board: &Board,
+    card: EntityId,
+    input: &BlockInput,
+    visual: &VisualInput,
+) -> Result<Draft, String> {
+    if given(input.replace.as_deref()).is_some() {
+        return Err(
+            "A Visual can only be added, not replace a Block: leave out `replace`.".to_string(),
+        );
+    }
+    if !input.text.trim().is_empty() {
+        return Err(
+            "Give `text` or `visual`, not both: a Visual's HTML goes in `visual.source`."
+                .to_string(),
+        );
+    }
+    let visual = clean_visual("visual", visual)?;
+    let block = SuggestedBlock {
+        action: BlockAction::Add,
+        text: visual.source,
+        target: given(input.after.as_deref())
+            .map(|raw| block_of(board, card, raw).map(|(id, _)| id.0))
+            .transpose()?,
+        base: None,
+        block_type: Some("visual".to_string()),
+        title: visual.title,
+    };
+    Ok(Draft {
+        kind: SuggestionKind::Block,
+        card: Some(card.0),
+        source: None,
+        connection: None,
+        new_card: None,
+        block: Some(block),
+        group: None,
+        reason: clean_reason(&input.reason)?,
+        model: clean("model", input.model.as_deref(), MAX_MODEL_CHARS)?,
+    })
+}
+
+/// A Visual's caption and source, checked; `name` is the argument it came in.
+fn clean_visual(name: &str, visual: &VisualInput) -> Result<SuggestedVisual, String> {
+    let source = clean_lines(
+        &format!("{name}.source"),
+        Some(&visual.source),
+        MAX_VISUAL_SOURCE_CHARS,
+    )?
+    .ok_or_else(|| format!("`{name}.source` is required: the HTML/JavaScript of the Visual."))?;
+    Ok(SuggestedVisual {
+        title: clean(
+            &format!("{name}.title"),
+            visual.title.as_deref(),
+            MAX_TEXT_CHARS,
+        )?,
+        source,
+    })
+}
+
+/// Whether a group Card's key is 1–40 of a–z, 0–9, `-` and `_`.
+fn is_key(key: &str) -> bool {
+    (1..=MAX_KEY_CHARS).contains(&key.chars().count())
+        && key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// How many ops accepting all of a group takes (contract §23): one per new Frame, Card,
+/// text Block, Visual and Connection, and two more with `frame` for growing that Frame.
+pub fn group_accept_ops(g: &SuggestedGroup) -> usize {
+    let frame = if g.frame.is_some() { 2 } else { 0 };
+    let new_frame = usize::from(g.new_frame.is_some());
+    let cards: usize = g
+        .cards
+        .iter()
+        .map(|c| 1 + usize::from(c.text.is_some()) + c.visuals.len())
+        .sum();
+    frame + new_frame + cards + g.connections.len()
+}
+
+/// How many characters of text a group holds: every title, summary, text, source and label.
+fn group_text_chars(g: &SuggestedGroup) -> usize {
+    let count = |t: Option<&String>| t.map_or(0, |t| t.chars().count());
+    let cards: usize = g
+        .cards
+        .iter()
+        .map(|c| {
+            c.title.chars().count()
+                + count(c.summary.as_ref())
+                + count(c.text.as_ref())
+                + c.visuals
+                    .iter()
+                    .map(|v| count(v.title.as_ref()) + v.source.chars().count())
+                    .sum::<usize>()
+        })
+        .sum();
+    let labels: usize = g.connections.iter().map(|c| count(c.label.as_ref())).sum();
+    count(g.new_frame.as_ref()) + cards + labels
+}
+
+/// One end of a group's Connection: a key of the group, else a live Card's id.
+fn group_end(board: &Board, keys: &[String], name: &str, raw: &str) -> Result<GroupEnd, String> {
+    let raw = raw.trim();
+    if keys.iter().any(|k| k == raw) {
+        return Ok(GroupEnd::Key(raw.to_string()));
+    }
+    live_card(board, raw).map(|id| GroupEnd::Card(id.0)).map_err(|_| {
+        format!(
+            "`{name}` is \"{}\", which is neither a key of a Card in this group nor the id of a Card on this Branch. Use list_cards to find Card ids.",
+            shown(raw)
+        )
+    })
+}
+
+/// Checks a group proposal against the Board at the Branch head (contract §23).
+pub fn draft_group(board: &Board, input: &GroupInput) -> Result<Draft, String> {
+    let frame = given(input.frame.as_deref());
+    let new_frame = clean("new_frame", input.new_frame.as_deref(), MAX_TEXT_CHARS)?;
+    if frame.is_some() && new_frame.is_some() {
+        return Err("Give `frame` or `new_frame`, not both.".to_string());
+    }
+    let frame = frame.map(|title| live_frame(board, title)).transpose()?;
+    if let Some(title) = &new_frame
+        && let Some((_, f)) = board.entities().find(|(_, e)| {
+            e.kind == EntityKind::Frame && !e.deleted && same_title(text(e, "title"), title)
+        })
+    {
+        return Err(format!(
+            "A Frame titled \"{}\" is already on this Branch: use `frame` to put the Cards inside it.",
+            shown(text(f, "title").trim())
+        ));
+    }
+
+    if input.cards.is_empty() || input.cards.len() > MAX_GROUP_CARDS {
+        return Err(format!(
+            "A group proposes 1 to {MAX_GROUP_CARDS} new Cards in `cards`, not {}.",
+            input.cards.len()
+        ));
+    }
+    let mut cards: Vec<GroupCard> = Vec::with_capacity(input.cards.len());
+    for (i, c) in input.cards.iter().enumerate() {
+        let key = c.key.trim();
+        if !is_key(key) {
+            return Err(format!(
+                "`cards[{i}].key` must be 1 to {MAX_KEY_CHARS} of a–z, 0–9, - and _, not \"{}\".",
+                shown(key)
+            ));
+        }
+        // A key is tried before a Card id when a Connection's end is read, so one that is
+        // an id could hide a live Card.
+        if Uuid::parse_str(key).is_ok() {
+            return Err(format!(
+                "`cards[{i}].key` is \"{key}\", which is written like a Card id: give the new Card a short name of your own, such as \"decoherence\"."
+            ));
+        }
+        if cards.iter().any(|other| other.key == key) {
+            return Err(format!(
+                "Two Cards of this group have the key \"{key}\": each key names one Card."
+            ));
+        }
+        let title = clean(&format!("cards[{i}].title"), Some(&c.title), MAX_TEXT_CHARS)?
+            .ok_or_else(|| format!("`cards[{i}].title` is required: the title of the new Card."))?;
+        if let Some(other) = cards.iter().find(|other| same_title(&other.title, &title)) {
+            return Err(format!(
+                "Two Cards of this group have the title \"{}\" (keys {} and {key}): each title must differ.",
+                shown(&title),
+                other.key
+            ));
+        }
+        title_free(board, &title)?;
+        if c.visuals.len() > MAX_VISUALS_PER_CARD {
+            return Err(format!(
+                "A Card may carry at most {MAX_VISUALS_PER_CARD} Visuals; `cards[{i}].visuals` has {}.",
+                c.visuals.len()
+            ));
+        }
+        let visuals = c
+            .visuals
+            .iter()
+            .enumerate()
+            .map(|(j, v)| clean_visual(&format!("cards[{i}].visuals[{j}]"), v))
+            .collect::<Result<_, _>>()?;
+        cards.push(GroupCard {
+            key: key.to_string(),
+            title,
+            summary: clean(
+                &format!("cards[{i}].summary"),
+                c.summary.as_deref(),
+                MAX_TEXT_CHARS,
+            )?,
+            status: card_status(&format!("cards[{i}].status"), c.status.as_deref())?,
+            text: clean_page_text(&format!("cards[{i}].text"), c.text.as_deref())?,
+            visuals,
+        });
+    }
+
+    if input.connections.len() > MAX_GROUP_CONNECTIONS {
+        return Err(format!(
+            "A group proposes at most {MAX_GROUP_CONNECTIONS} Connections; `connections` has {}.",
+            input.connections.len()
+        ));
+    }
+    let keys: Vec<String> = cards.iter().map(|c| c.key.clone()).collect();
+    let mut connections: Vec<GroupConnection> = Vec::with_capacity(input.connections.len());
+    for (i, c) in input.connections.iter().enumerate() {
+        let from = group_end(board, &keys, &format!("connections[{i}].from"), &c.from)?;
+        let to = group_end(board, &keys, &format!("connections[{i}].to"), &c.to)?;
+        if !matches!(from, GroupEnd::Key(_)) && !matches!(to, GroupEnd::Key(_)) {
+            return Err(format!(
+                "`connections[{i}]` joins two Cards already on the Board: at least one end must be the key of a new Card. Use suggest_connection for the other."
+            ));
+        }
+        if from == to {
+            return Err(format!("`connections[{i}]` must join two different Cards."));
+        }
+        if connections
+            .iter()
+            .any(|o| (o.from == from && o.to == to) || (o.from == to && o.to == from))
+        {
+            return Err(format!(
+                "`connections[{i}]` joins the same two Cards as an earlier Connection: no two Cards may be joined twice in one group."
+            ));
+        }
+        connections.push(GroupConnection {
+            from,
+            to,
+            kind: connection_kind(&format!("connections[{i}].kind"), c.kind.as_deref())?,
+            label: clean(
+                &format!("connections[{i}].label"),
+                c.label.as_deref(),
+                MAX_TEXT_CHARS,
+            )?,
+        });
+    }
+
+    let group = SuggestedGroup {
+        frame: frame.map(|f| f.0),
+        new_frame,
+        cards,
+        connections,
+    };
+    let chars = group_text_chars(&group);
+    if chars > MAX_GROUP_TEXT_CHARS {
+        return Err(format!(
+            "This group holds {chars} characters of text, more than {MAX_GROUP_TEXT_CHARS}. Split it into several smaller groups."
+        ));
+    }
+    let ops = group_accept_ops(&group);
+    if ops > MAX_GROUP_ACCEPT_OPS {
+        return Err(format!(
+            "Accepting this group would take {ops} operations, more than {MAX_GROUP_ACCEPT_OPS}. Split it into several smaller groups."
+        ));
+    }
+    Ok(Draft {
+        kind: SuggestionKind::Group,
+        card: None,
+        source: None,
+        connection: None,
+        new_card: None,
+        block: None,
+        group: Some(group),
         reason: clean_reason(&input.reason)?,
         model: clean("model", input.model.as_deref(), MAX_MODEL_CHARS)?,
     })
@@ -375,7 +734,8 @@ pub fn draft_block(board: &Board, input: &BlockInput) -> Result<Draft, String> {
 
 /// Whether `existing` (a Suggestion of the same Branch) proposes the same thing as
 /// `draft`: the same Card and the same doi or url; the same two Cards in either
-/// direction; a new Card of the same title; or the same Page text at the same place.
+/// direction; a new Card of the same title; the same Page text or Visual at the same place;
+/// or a group with the same `new_frame` and the same set of Card titles (contract §23).
 pub fn same_proposal(existing: &SuggestionRecord, draft: &Draft) -> bool {
     if existing.kind != draft.kind {
         return false;
@@ -410,6 +770,25 @@ pub fn same_proposal(existing: &SuggestionRecord, draft: &Draft) -> bool {
                 && a.action == b.action
                 && a.target == b.target
                 && a.text == b.text
+                && a.block_type == b.block_type
+                && a.title == b.title
+        }
+        SuggestionKind::Group => {
+            let (Some(a), Some(b)) = (&existing.group, &draft.group) else {
+                return false;
+            };
+            let titles = |g: &SuggestedGroup| {
+                g.cards
+                    .iter()
+                    .map(|c| c.title.trim().to_lowercase())
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let same_frame = match (&a.new_frame, &b.new_frame) {
+                (None, None) => true,
+                (Some(x), Some(y)) => same_title(x, y),
+                _ => false,
+            };
+            same_frame && titles(a) == titles(b)
         }
     }
 }
@@ -435,7 +814,8 @@ fn is_stale(board: &Board, s: &SuggestionRecord) -> bool {
         return true;
     }
     match s.kind {
-        SuggestionKind::Source | SuggestionKind::Connection => false,
+        // A group's Connections to live Cards are checked when it is accepted (§23).
+        SuggestionKind::Source | SuggestionKind::Connection | SuggestionKind::Group => false,
         SuggestionKind::Card => s
             .new_card
             .as_ref()
@@ -457,10 +837,85 @@ fn is_stale(board: &Board, s: &SuggestionRecord) -> bool {
     }
 }
 
+/// Whether the ops accepting a group refer to an entity that is not live at the head and
+/// is not created by an earlier op of the same ops (contract §23): by a `Ref` value, or as
+/// what a `Set`, `Delete` or `Undelete` changes. Which parts of the group they carry is not
+/// checked: leaving parts out is the Member's choice.
+fn refers_to_gone(board: &Board, ops: &[Op]) -> bool {
+    let live = |id: &EntityId| board.get(*id).is_some_and(|e| !e.deleted);
+    let as_ref = |v: &FieldValue| match v {
+        FieldValue::Ref(id) => Some(*id),
+        _ => None,
+    };
+    let mut created: HashSet<EntityId> = HashSet::new();
+    for op in ops {
+        let referred: Vec<EntityId> = match op {
+            Op::Create { fields, .. } => fields.values().filter_map(as_ref).collect(),
+            Op::Set { entity, value, .. } => {
+                std::iter::once(*entity).chain(as_ref(value)).collect()
+            }
+            Op::Delete { entity } | Op::Undelete { entity } => vec![*entity],
+        };
+        if referred.iter().any(|id| !live(id) && !created.contains(id)) {
+            return true;
+        }
+        if let Op::Create { entity, .. } = op {
+            created.insert(*entity);
+        }
+    }
+    false
+}
+
 /// Whether `who` may know of the Suggestion: every one that is not held, and their own
 /// held ones (contract §22). For everyone else a held one does not exist.
 pub fn visible_to(s: &SuggestionRecord, who: MemberId) -> bool {
     !s.held || s.created_by == who
+}
+
+/// One Card of a group's outline: what the list shows of it.
+#[derive(Serialize)]
+struct OutlineCard<'a> {
+    key: &'a str,
+    title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'a str>,
+}
+
+/// A group as the list carries it (contract §23): without any Card's summary, text or
+/// Visuals, which `GET /api/suggestions/{id}` gives.
+#[derive(Serialize)]
+struct GroupOutline<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_frame: Option<&'a str>,
+    cards: Vec<OutlineCard<'a>>,
+    connections: Vec<WireConnection<'a>>,
+}
+
+/// A Suggestion as the list and `suggestions` frames carry it: in full, except that a
+/// group's `group` is replaced by its `group_outline` (contract §23).
+pub fn listed_json(s: &SuggestionRecord) -> Value {
+    let mut listed = json!(s);
+    if let (Some(g), Some(fields)) = (&s.group, listed.as_object_mut()) {
+        fields.remove("group");
+        let outline = GroupOutline {
+            frame: g.frame,
+            new_frame: g.new_frame.as_deref(),
+            cards: g
+                .cards
+                .iter()
+                .map(|c| OutlineCard {
+                    key: &c.key,
+                    title: &c.title,
+                    status: c.status.as_deref(),
+                })
+                .collect(),
+            connections: g.connections.iter().map(WireConnection::from).collect(),
+        };
+        fields.insert("group_outline".to_string(), json!(outline));
+    }
+    listed
 }
 
 /// The Suggestions of a Branch as listed: all pending, plus those decided in the last
@@ -548,6 +1003,7 @@ pub async fn propose(
         connection: draft.connection,
         new_card: draft.new_card,
         block: draft.block,
+        group: draft.group,
         reason: draft.reason,
         created_by: who,
         model: draft.model,
@@ -586,8 +1042,23 @@ pub async fn list_suggestions(
     if st.workspace.read().await.branch(branch).is_none() {
         return Err(ApiError::NotFound);
     }
-    let suggestions = listed_for(&st, branch, who.id()).await?;
+    let suggestions: Vec<Value> = listed_for(&st, branch, who.id())
+        .await?
+        .iter()
+        .map(listed_json)
+        .collect();
     Ok(Json(json!({ "suggestions": suggestions })))
+}
+
+/// One Suggestion in full, a group's content included (contract §23); `404` for one the
+/// caller may not know of (§22).
+pub async fn get_suggestion(
+    State(st): State<Shared>,
+    MemberOrAdmin(who): MemberOrAdmin,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let suggestion = seen_by(&st, &id, who.id()).await?;
+    Ok(Json(json!({ "suggestion": suggestion })))
 }
 
 #[derive(Deserialize)]
@@ -604,9 +1075,11 @@ pub async fn accept(
     ApiJson(body): ApiJson<AcceptBody>,
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_id(&id)?;
-    if body.ops.is_empty() || body.ops.len() > MAX_ACCEPT_OPS {
+    // No kind takes more; the limit of this one's kind is checked once it is read.
+    let sent = body.ops.len();
+    if sent == 0 || sent > MAX_GROUP_ACCEPT_OPS {
         return Err(ApiError::BadRequest(format!(
-            "Send between 1 and {MAX_ACCEPT_OPS} ops."
+            "Send between 1 and {MAX_GROUP_ACCEPT_OPS} ops."
         )));
     }
     // The same checks as `post_ops`: these ops are built by the client.
@@ -619,6 +1092,15 @@ pub async fn accept(
         .await?
         .filter(|s| visible_to(s, who.id()))
         .ok_or(ApiError::NotFound)?;
+    let most = match suggestion.kind {
+        SuggestionKind::Group => MAX_GROUP_ACCEPT_OPS,
+        _ => MAX_ACCEPT_OPS,
+    };
+    if sent > most {
+        return Err(ApiError::BadRequest(format!(
+            "Send between 1 and {most} ops."
+        )));
+    }
     if suggestion.state != SuggestionState::Pending {
         return Err(ApiError::AlreadyDecided);
     }
@@ -630,6 +1112,9 @@ pub async fn accept(
         return Err(ApiError::SuggestionStale);
     }
     let ops = ops.on_board(&ws, before)?;
+    if suggestion.kind == SuggestionKind::Group && refers_to_gone(&board, &ops) {
+        return Err(ApiError::SuggestionStale);
+    }
     let mut next = ws.clone();
     let at = st.clock.now();
     let head = next
@@ -793,6 +1278,7 @@ mod tests {
             connection: draft.connection.clone(),
             new_card: draft.new_card.clone(),
             block: draft.block.clone(),
+            group: draft.group.clone(),
             reason: draft.reason.clone(),
             created_by: MemberId(Uuid::new_v4()),
             model: None,
@@ -1208,6 +1694,8 @@ mod tests {
                 text: "New text.".into(),
                 target: Some(Uuid::parse_str(&mine).unwrap()),
                 base: Some("Old text.".into()),
+                block_type: None,
+                title: None,
             })
         );
         let mut add = page_text(&a, "More.");
@@ -1356,5 +1844,416 @@ mod tests {
         assert!(is_stale(&b, &card_suggestion));
         delete(&mut b, &a);
         assert!(is_stale(&b, &add));
+    }
+
+    fn group_card(key: &str, title: &str) -> GroupCardInput {
+        GroupCardInput {
+            key: key.into(),
+            title: title.into(),
+            ..GroupCardInput::default()
+        }
+    }
+
+    fn link(from: &str, to: &str) -> GroupConnectionInput {
+        GroupConnectionInput {
+            from: from.into(),
+            to: to.into(),
+            ..GroupConnectionInput::default()
+        }
+    }
+
+    fn group(cards: Vec<GroupCardInput>, connections: Vec<GroupConnectionInput>) -> GroupInput {
+        GroupInput {
+            cards,
+            connections,
+            reason: "They belong together.".into(),
+            ..GroupInput::default()
+        }
+    }
+
+    fn many(n: usize) -> Vec<GroupCardInput> {
+        (0..n)
+            .map(|i| group_card(&format!("k{i}"), &format!("Card {i}")))
+            .collect()
+    }
+
+    #[test]
+    fn a_group_draft_resolves_keys_and_card_ids() {
+        let mut b = Board::new();
+        let c = card(&mut b, "Existing");
+        let mut directed = link("b", &format!(" {c} "));
+        directed.kind = Some("directed".into());
+        directed.label = Some(" leads to ".into());
+        let mut first = group_card("a", " Alpha ");
+        first.summary = Some(" first ".into());
+        first.status = Some("reading".into());
+        first.text = Some("$x$\r\n".into());
+        first.visuals = vec![VisualInput {
+            title: Some(" Plot ".into()),
+            source: "<p>hi</p>\r\n".into(),
+        }];
+        let draft = draft_group(
+            &b,
+            &group(
+                vec![first, group_card("b", "Beta")],
+                vec![link("a", "b"), directed],
+            ),
+        )
+        .unwrap();
+        assert_eq!(draft.kind, SuggestionKind::Group);
+        assert_eq!(draft.card, None);
+        let g = draft.group.unwrap();
+        assert_eq!((g.frame, g.new_frame.as_deref()), (None, None));
+        assert_eq!(
+            g.cards[0],
+            GroupCard {
+                key: "a".into(),
+                title: "Alpha".into(),
+                summary: Some("first".into()),
+                status: Some("reading".into()),
+                text: Some("$x$".into()),
+                visuals: vec![SuggestedVisual {
+                    title: Some("Plot".into()),
+                    source: "<p>hi</p>".into(),
+                }],
+            }
+        );
+        assert_eq!(
+            g.connections,
+            vec![
+                GroupConnection {
+                    from: GroupEnd::Key("a".into()),
+                    to: GroupEnd::Key("b".into()),
+                    kind: "related".into(),
+                    label: None,
+                },
+                GroupConnection {
+                    from: GroupEnd::Key("b".into()),
+                    to: GroupEnd::Card(Uuid::parse_str(&c).unwrap()),
+                    kind: "directed".into(),
+                    label: Some("leads to".into()),
+                },
+            ]
+        );
+        assert_eq!(group_accept_ops(&g), 2 + 1 + 1 + 2);
+    }
+
+    #[test]
+    fn a_group_needs_one_to_thirty_cards_with_unique_keys_and_titles() {
+        let b = Board::new();
+        let refused = |cards: Vec<GroupCardInput>| draft_group(&b, &group(cards, vec![]));
+        assert!(refused(vec![]).unwrap_err().contains("Card"));
+        assert!(refused(many(31)).unwrap_err().contains("30"));
+        assert!(refused(many(30)).is_ok());
+        assert!(
+            refused(vec![group_card("a", "One"), group_card("a", "Two")])
+                .unwrap_err()
+                .contains("key")
+        );
+        assert!(
+            refused(vec![group_card("a", "One"), group_card("b", " ONE ")])
+                .unwrap_err()
+                .contains("title")
+        );
+        for key in ["A b", "", "a.b", &"k".repeat(41)] {
+            assert!(
+                refused(vec![group_card(key, "One")])
+                    .unwrap_err()
+                    .contains("key"),
+                "{key:?}"
+            );
+        }
+        assert!(refused(vec![group_card(&"k".repeat(40), "One")]).is_ok());
+        let mut odd = group_card("a", "One");
+        odd.status = Some("done".into());
+        assert!(refused(vec![odd]).unwrap_err().contains("status"));
+        let mut crowded = group_card("a", "One");
+        crowded.visuals = (0..4)
+            .map(|_| VisualInput {
+                title: None,
+                source: "<p>x</p>".into(),
+            })
+            .collect();
+        assert!(refused(vec![crowded]).unwrap_err().contains("Visual"));
+        let mut empty = group_card("a", "One");
+        empty.visuals = vec![VisualInput {
+            title: None,
+            source: " \n ".into(),
+        }];
+        assert!(refused(vec![empty]).unwrap_err().contains("source"));
+        let mut huge = group_card("a", "One");
+        huge.visuals = vec![VisualInput {
+            title: None,
+            source: "x".repeat(MAX_VISUAL_SOURCE_CHARS + 1),
+        }];
+        assert!(refused(vec![huge]).unwrap_err().contains("50000"));
+        let mut bell = group_card("a", "One");
+        bell.visuals = vec![VisualInput {
+            title: None,
+            source: "a\u{7}".into(),
+        }];
+        assert!(refused(vec![bell]).unwrap_err().contains("control"));
+        let mut silent = group(many(1), vec![]);
+        silent.reason = " ".into();
+        assert!(draft_group(&b, &silent).unwrap_err().contains("`reason`"));
+    }
+
+    #[test]
+    fn a_group_key_may_not_be_a_card_id() {
+        let mut b = Board::new();
+        let live = card(&mut b, "Live");
+        let simple = Uuid::new_v4().simple().to_string();
+        for key in [live, Uuid::new_v4().to_string(), simple] {
+            let refused = draft_group(&b, &group(vec![group_card(&key, "One")], vec![]));
+            let sentence = refused.unwrap_err();
+            assert!(sentence.contains("`cards[0].key`"), "{sentence}");
+            assert!(sentence.contains("id"), "{sentence}");
+        }
+        // A key that only looks a little like an id is fine.
+        let fine = draft_group(&b, &group(vec![group_card("abc-123", "One")], vec![]));
+        assert!(fine.is_ok());
+    }
+
+    #[test]
+    fn a_group_refuses_a_title_already_on_the_board_naming_that_card() {
+        let mut b = Board::new();
+        let c = card(&mut b, "Spin glasses");
+        let gone = card(&mut b, "Old idea");
+        delete(&mut b, &gone);
+        let err = draft_group(
+            &b,
+            &group(
+                vec![group_card("a", "New"), group_card("b", " SPIN GLASSES ")],
+                vec![],
+            ),
+        )
+        .unwrap_err();
+        assert!(err.contains(&c), "{err}");
+        assert!(draft_group(&b, &group(vec![group_card("a", "Old idea")], vec![])).is_ok());
+    }
+
+    #[test]
+    fn a_connection_needs_a_new_end_and_two_different_ends() {
+        let mut b = Board::new();
+        let c = card(&mut b, "C");
+        let d = card(&mut b, "D");
+        let refused = |connections: Vec<GroupConnectionInput>| {
+            draft_group(
+                &b,
+                &group(
+                    vec![group_card("a", "A"), group_card("b", "B")],
+                    connections,
+                ),
+            )
+            .unwrap_err()
+        };
+        assert!(refused(vec![link(&c, &c)]).contains("key"));
+        assert!(refused(vec![link(&c, &d)]).contains("key"));
+        assert!(refused(vec![link("a", "a")]).contains("different"));
+        assert!(refused(vec![link("a", "zz")]).contains("zz"));
+        assert!(refused(vec![link("a", "b"), link("a", "b")]).contains("twice"));
+        assert!(refused(vec![link("a", "b"), link("b", "a")]).contains("twice"));
+        assert!(refused(vec![link(&c, "a"), link("a", &c)]).contains("twice"));
+        let mut odd = link("a", "b");
+        odd.kind = Some("causes".into());
+        assert!(refused(vec![odd]).contains("related, directed or contradicts"));
+        let mut long = link("a", "b");
+        long.label = Some("x".repeat(501));
+        assert!(refused(vec![long]).contains("label"));
+        let too_many = (0..61).map(|_| link("a", "b")).collect();
+        assert!(refused(too_many).contains("60"));
+    }
+
+    #[test]
+    fn frame_names_a_live_frame_and_new_frame_a_title_not_taken() {
+        let mut b = Board::new();
+        let frame = entity(
+            &mut b,
+            EntityKind::Frame,
+            &[("title", FieldValue::Text("Mean field".into()))],
+        );
+        let mut inside = group(many(1), vec![]);
+        inside.frame = Some(" MEAN FIELD ".into());
+        let g = draft_group(&b, &inside).unwrap().group.unwrap();
+        assert_eq!((g.frame, g.new_frame.clone()), (Some(frame.0), None));
+        assert_eq!(group_accept_ops(&g), 1 + 2);
+
+        let mut lost = group(many(1), vec![]);
+        lost.frame = Some("Nowhere".into());
+        assert!(draft_group(&b, &lost).unwrap_err().contains("Frame"));
+
+        let mut taken = group(many(1), vec![]);
+        taken.new_frame = Some(" mean field".into());
+        assert!(draft_group(&b, &taken).unwrap_err().contains("`frame`"));
+
+        let mut fresh = group(many(1), vec![]);
+        fresh.new_frame = Some(" Decoherence ".into());
+        let g = draft_group(&b, &fresh).unwrap().group.unwrap();
+        assert_eq!(
+            (g.frame, g.new_frame.as_deref()),
+            (None, Some("Decoherence"))
+        );
+        assert_eq!(group_accept_ops(&g), 1 + 1);
+
+        let mut both = group(many(1), vec![]);
+        both.frame = Some("Mean field".into());
+        both.new_frame = Some("Decoherence".into());
+        assert!(draft_group(&b, &both).unwrap_err().contains("not both"));
+    }
+
+    #[test]
+    fn a_group_over_200_accept_ops_or_400000_characters_is_refused() {
+        let b = Board::new();
+        let mut cards = many(30);
+        for c in &mut cards {
+            c.text = Some("Some text.".into());
+            c.visuals = (0..3)
+                .map(|_| VisualInput {
+                    title: None,
+                    source: "<p>x</p>".into(),
+                })
+                .collect();
+        }
+        let connections: Vec<_> = (0..60)
+            .map(|i| {
+                link(
+                    &format!("k{}", i % 30),
+                    &format!("k{}", (i % 30 + 1 + i / 30) % 30),
+                )
+            })
+            .collect();
+        let err = draft_group(&b, &group(cards.clone(), connections)).unwrap_err();
+        assert!(err.contains("split") || err.contains("Split"), "{err}");
+        // Without the Connections it fits: 30 × (1 + 1 + 3) = 150.
+        assert!(draft_group(&b, &group(cards, vec![])).is_ok());
+
+        let mut wordy = many(30);
+        for c in &mut wordy {
+            c.text = Some("x".repeat(MAX_PAGE_TEXT_CHARS));
+        }
+        let err = draft_group(&b, &group(wordy, vec![])).unwrap_err();
+        assert!(err.contains("400000"), "{err}");
+    }
+
+    #[test]
+    fn the_same_group_is_the_same_new_frame_and_set_of_titles() {
+        let b = Board::new();
+        let mut first = group(
+            vec![group_card("a", "Alpha"), group_card("b", "Beta")],
+            vec![],
+        );
+        first.new_frame = Some("Decoherence".into());
+        let existing = stored(&draft_group(&b, &first).unwrap());
+
+        let mut reordered = group(
+            vec![group_card("x", " beta "), group_card("y", "ALPHA")],
+            vec![link("x", "y")],
+        );
+        reordered.new_frame = Some("Decoherence".into());
+        assert!(same_proposal(
+            &existing,
+            &draft_group(&b, &reordered).unwrap()
+        ));
+
+        let mut elsewhere = reordered.clone();
+        elsewhere.new_frame = Some("Other".into());
+        assert!(!same_proposal(
+            &existing,
+            &draft_group(&b, &elsewhere).unwrap()
+        ));
+        let mut unframed = reordered.clone();
+        unframed.new_frame = None;
+        assert!(!same_proposal(
+            &existing,
+            &draft_group(&b, &unframed).unwrap()
+        ));
+        let mut more = reordered.clone();
+        more.cards.push(group_card("z", "Gamma"));
+        assert!(!same_proposal(&existing, &draft_group(&b, &more).unwrap()));
+        assert!(!same_proposal(
+            &existing,
+            &draft_card(&b, &new_card("Alpha")).unwrap()
+        ));
+    }
+
+    #[test]
+    fn a_visual_block_is_added_never_a_replacement() {
+        let mut b = Board::new();
+        let a = card(&mut b, "A");
+        let block = text_block(&mut b, &a, "Old.");
+        let visual = |title: Option<&str>, source: &str| BlockInput {
+            card: a.clone(),
+            visual: Some(VisualInput {
+                title: title.map(str::to_string),
+                source: source.into(),
+            }),
+            reason: "It shows it.".into(),
+            ..BlockInput::default()
+        };
+
+        let mut replacing = visual(None, "<p>x</p>");
+        replacing.replace = Some(block.clone());
+        assert!(draft_block(&b, &replacing).unwrap_err().contains("replace"));
+        let mut with_text = visual(None, "<p>x</p>");
+        with_text.text = "Words.".into();
+        assert!(draft_block(&b, &with_text).unwrap_err().contains("text"));
+        assert!(
+            draft_block(&b, &visual(None, "  "))
+                .unwrap_err()
+                .contains("source")
+        );
+        assert!(
+            draft_block(&b, &visual(None, &"x".repeat(MAX_VISUAL_SOURCE_CHARS + 1)))
+                .unwrap_err()
+                .contains("50000")
+        );
+        assert!(
+            draft_block(&b, &visual(Some(&"t".repeat(501)), "<p>x</p>"))
+                .unwrap_err()
+                .contains("title")
+        );
+
+        let mut after = visual(Some(" Plot "), "<p>x</p>\n");
+        after.after = Some(block.clone());
+        let draft = draft_block(&b, &after).unwrap();
+        assert_eq!(draft.kind, SuggestionKind::Block);
+        assert_eq!(
+            draft.block,
+            Some(SuggestedBlock {
+                action: BlockAction::Add,
+                text: "<p>x</p>".into(),
+                target: Some(Uuid::parse_str(&block).unwrap()),
+                base: None,
+                block_type: Some("visual".into()),
+                title: Some("Plot".into()),
+            })
+        );
+        let existing = stored(&draft);
+        assert!(same_proposal(&existing, &draft_block(&b, &after).unwrap()));
+        let mut other_title = after.clone();
+        other_title.visual.as_mut().unwrap().title = Some("Other".into());
+        assert!(!same_proposal(
+            &existing,
+            &draft_block(&b, &other_title).unwrap()
+        ));
+        let mut other_source = after.clone();
+        other_source.visual.as_mut().unwrap().source = "<p>y</p>".into();
+        assert!(!same_proposal(
+            &existing,
+            &draft_block(&b, &other_source).unwrap()
+        ));
+        let mut at_end = after.clone();
+        at_end.after = None;
+        assert!(!same_proposal(
+            &existing,
+            &draft_block(&b, &at_end).unwrap()
+        ));
+        // A text Block of the same text is another proposal.
+        let mut as_text = page_text(&a, "<p>x</p>");
+        as_text.after = Some(block.clone());
+        assert!(!same_proposal(
+            &existing,
+            &draft_block(&b, &as_text).unwrap()
+        ));
     }
 }

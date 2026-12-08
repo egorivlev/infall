@@ -32,6 +32,9 @@ use crate::{
 /// Request bodies over this are refused.
 pub const BODY_LIMIT: usize = 1024 * 1024;
 
+/// What `/mcp` reads: a whole group Suggestion arrives in one call (contract §23).
+pub const MCP_BODY_LIMIT: usize = 4 * 1024 * 1024;
+
 /// `worker-src 'self'` is what `default-src 'self'` already allows, said outright: the PDF
 /// reader's worker (pdf.js, shipped with the UI) runs from this origin, and from nowhere else.
 const CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' ws: wss:; worker-src 'self'; frame-ancestors 'none'";
@@ -153,7 +156,12 @@ pub fn router(st: Shared) -> Router {
         )
         .route("/tokens/{id}", delete(tokens::delete_token))
         .route("/suggestions", get(suggestions::list_suggestions))
-        .route("/suggestions/{id}/accept", post(suggestions::accept))
+        .route("/suggestions/{id}", get(suggestions::get_suggestion))
+        // The ops accepting a whole group must fit (contract §23).
+        .route(
+            "/suggestions/{id}/accept",
+            post(suggestions::accept).layer(DefaultBodyLimit::max(suggestions::ACCEPT_BODY_LIMIT)),
+        )
         .route("/suggestions/{id}/reject", post(suggestions::reject))
         .route("/suggestions/{id}/reopen", post(suggestions::reopen))
         .route("/suggestions/{id}/share", post(suggestions::share))
@@ -244,7 +252,12 @@ pub fn router(st: Shared) -> Router {
         // non-browser clients and has its own rules (bearer token only, no
         // `X-Infall-Request`, an `Origin` checked only when present). It is also outside
         // `/api`, so the session middleware never runs for it.
-        .route("/mcp", post(mcp::post).fallback(mcp::method_not_allowed))
+        .route(
+            "/mcp",
+            post(mcp::post)
+                .layer(DefaultBodyLimit::max(MCP_BODY_LIMIT))
+                .fallback(mcp::method_not_allowed),
+        )
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn(security_headers))
         .with_state(st)

@@ -556,6 +556,7 @@ fn tutorial(s: &mut Seeder<'_>, main: BranchId) -> Result<Seeded, String> {
         }),
         new_card: None,
         block: None,
+        group: None,
         reason: "Pearson asked where a random walker ends up; Pólya showed whether it comes back. Both are about the same walk.".to_string(),
         created_by: s.member,
         model: None,

@@ -175,7 +175,12 @@ fn todos_frame(todos: &[TodoRecord]) -> Utf8Bytes {
         .into()
 }
 
+/// A group goes out as its outline, as in the list (contract §23).
 fn suggestions_frame(branch: BranchId, suggestions: &[SuggestionRecord]) -> Utf8Bytes {
+    let suggestions: Vec<serde_json::Value> = suggestions
+        .iter()
+        .map(crate::suggestions::listed_json)
+        .collect();
     json!({ "type": "suggestions", "branch": branch, "suggestions": suggestions })
         .to_string()
         .into()

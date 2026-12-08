@@ -1173,7 +1173,8 @@ async fn no_tool_writes_code_or_a_result() {
             "suggest_source",
             "suggest_connection",
             "suggest_card",
-            "suggest_block"
+            "suggest_block",
+            "suggest_group"
         ]
     );
     // The ones that write take nothing that could be code or a result. Only the two that

@@ -328,10 +328,10 @@ async fn malformed_and_oversized_messages_are_refused_as_json_rpc_errors() {
         assert!(res.body.get("result").is_none());
     }
 
-    // Just over 1 MB, though perfectly valid.
+    // Just over 4 MiB, though perfectly valid.
     let big = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": "list_cards", "arguments": { "query": "x".repeat(1024 * 1024) } }
+        "params": { "name": "list_cards", "arguments": { "query": "x".repeat(4 * 1024 * 1024) } }
     });
     let res = w.app.mcp(Some(&w.token), big).await;
     assert_eq!(res.status, StatusCode::PAYLOAD_TOO_LARGE);
@@ -340,7 +340,7 @@ async fn malformed_and_oversized_messages_are_refused_as_json_rpc_errors() {
     // Just under is read.
     let fits = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": { "name": "list_cards", "arguments": { "query": "x".repeat(1024 * 1024 - 200) } }
+        "params": { "name": "list_cards", "arguments": { "query": "x".repeat(4 * 1024 * 1024 - 200) } }
     });
     let res = w.app.mcp(Some(&w.token), fits).await;
     assert_eq!(res.status, StatusCode::OK);
@@ -349,12 +349,12 @@ async fn malformed_and_oversized_messages_are_refused_as_json_rpc_errors() {
 }
 
 #[tokio::test]
-async fn tools_list_gives_the_ten_tools_with_schemas_and_annotations() {
+async fn tools_list_gives_the_eleven_tools_with_schemas_and_annotations() {
     let w = world().await;
     let res = w.app.rpc(&w.token, "tools/list", json!({})).await;
     assert_eq!(res.status, StatusCode::OK);
     let tools = res.body["result"]["tools"].as_array().unwrap();
-    let expected: [(&str, &[&str], &[&str], bool); 10] = [
+    let expected: [(&str, &[&str], &[&str], bool); 11] = [
         ("list_branches", &[], &[], true),
         ("list_cards", &["branch", "query", "frame"], &[], true),
         ("get_card", &["branch", "card"], &["card"], true),
@@ -394,9 +394,23 @@ async fn tools_list_gives_the_ten_tools_with_schemas_and_annotations() {
         (
             "suggest_block",
             &[
-                "branch", "card", "text", "replace", "after", "reason", "model",
+                "branch", "card", "text", "replace", "after", "visual", "reason", "model",
             ],
-            &["card", "text", "reason"],
+            &["card", "reason"],
+            false,
+        ),
+        (
+            "suggest_group",
+            &[
+                "branch",
+                "frame",
+                "new_frame",
+                "cards",
+                "connections",
+                "reason",
+                "model",
+            ],
+            &["cards", "reason"],
             false,
         ),
     ];
@@ -418,7 +432,12 @@ async fn tools_list_gives_the_ten_tools_with_schemas_and_annotations() {
         want.sort();
         assert_eq!(got, want, "{name}");
         for (arg, spec) in schema["properties"].as_object().unwrap() {
-            assert_eq!(spec["type"], "string", "{name}.{arg}");
+            let want = match (name, arg.as_str()) {
+                ("suggest_block", "visual") => "object",
+                ("suggest_group", "cards" | "connections") => "array",
+                _ => "string",
+            };
+            assert_eq!(spec["type"], want, "{name}.{arg}");
             assert!(spec["description"].is_string(), "{name}.{arg}");
         }
         assert_eq!(schema["required"], json!(required), "{name}");
@@ -443,7 +462,47 @@ async fn tools_list_gives_the_ten_tools_with_schemas_and_annotations() {
         assert!(description.contains("Markdown"), "{}", tool["name"]);
         assert!(description.contains("TeX"), "{}", tool["name"]);
     }
+    // Visuals and groups: the points a model must be told (contract §23).
+    let group = tools[10]["description"].as_str().unwrap();
+    for point in [
+        "nothing changes until a Member accepts it",
+        "leave out",
+        "one concrete",
+        "key",
+        "list_cards",
+        "Markdown",
+        "TeX",
+        "Visual",
+        "no network",
+        "--q-",
+        "instead of many",
+        "not a uuid",
+    ] {
+        assert!(group.contains(point), "{point}: {group}");
+    }
+    let limits = &tools[10]["inputSchema"]["properties"];
+    assert_eq!(limits["cards"]["minItems"], 1);
+    assert_eq!(limits["cards"]["maxItems"], 30);
+    assert_eq!(limits["connections"]["maxItems"], 60);
+    assert_eq!(
+        limits["cards"]["items"]["properties"]["visuals"]["maxItems"],
+        3
+    );
+    assert_eq!(
+        limits["cards"]["items"]["properties"]["visuals"]["items"]["properties"]["source"]["maxLength"],
+        50000
+    );
+    assert!(
+        tools[8]["description"]
+            .as_str()
+            .unwrap()
+            .contains("suggest_group")
+    );
     let block = tools[9]["description"].as_str().unwrap();
+    assert!(
+        block.contains("Visual") && block.contains("suggest_group"),
+        "{block}"
+    );
     assert!(block.contains("only to correct or rewrite it"), "{block}");
     assert!(
         block.contains("never to remove what a Member wrote"),
@@ -1889,7 +1948,10 @@ async fn suggest_block_refuses_what_the_rules_refuse() {
             "The proposed `text` is the same as the Block's text now.".into(),
         ),
         (block(json!({ "reason": "a\nb" })), "`reason` must be one line".into()),
-        (json!({ "card": s.spin, "reason": "r" }), "`text` is required.".into()),
+        (
+            json!({ "card": s.spin, "reason": "r" }),
+            "Give `text` for a text Block or `visual` for a Visual.".into(),
+        ),
         (json!({ "text": "t", "reason": "r" }), "`card` is required.".into()),
     ];
     for (arguments, sentence) in cases {
@@ -2103,4 +2165,225 @@ async fn a_server_fault_in_a_tool_is_one_plain_sentence() {
         "Something went wrong on the server."
     );
     assert!(!res.text.to_lowercase().contains("table"));
+}
+
+#[tokio::test]
+async fn suggest_group_proposes_one_pending_suggestion() {
+    let w = world().await;
+    let s = small_board(&w).await;
+    let made = w
+        .app
+        .tool_ok(
+            &w.token,
+            "suggest_group",
+            json!({
+                "new_frame": "Decoherence",
+                "cards": [
+                    { "key": "a", "title": "Pointer states", "text": "Selected by $H_{int}$." },
+                    { "key": "b", "title": "Einselection", "visuals": [{ "title": "Plot", "source": "<p>hi</p>" }] }
+                ],
+                "connections": [{ "from": "a", "to": "b", "kind": "directed" }],
+                "reason": "They map the topic."
+            }),
+        )
+        .await;
+    assert_eq!(made["state"], "pending");
+    let list = suggestions(&w, &w.main).await;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["kind"], "group");
+    let listed = w.app.tool_ok(&w.token, "list_suggestions", json!({})).await;
+    assert_eq!(
+        listed[0]["summary"],
+        "Group: 2 Cards, 1 Connection, in new Frame \"Decoherence\""
+    );
+    // A Connection to a Card on the Board uses its id; a live Frame its title.
+    let made = w
+        .app
+        .tool_ok(
+            &w.token,
+            "suggest_group",
+            json!({
+                "frame": "Mean field",
+                "cards": [{ "key": "c", "title": "Cavity trick" }],
+                "connections": [{ "from": "c", "to": s.spin }],
+                "reason": "Related."
+            }),
+        )
+        .await;
+    assert_eq!(made["state"], "pending");
+    let listed = w.app.tool_ok(&w.token, "list_suggestions", json!({})).await;
+    let summaries: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["summary"].as_str().unwrap())
+        .collect();
+    assert!(
+        summaries.contains(&"Group: 1 Card, 1 Connection, in Frame \"Mean field\""),
+        "{summaries:?}"
+    );
+    // No Frame part, no Connections.
+    w.app
+        .tool_ok(
+            &w.token,
+            "suggest_group",
+            json!({ "cards": [{ "key": "d", "title": "Lone" }], "reason": "r" }),
+        )
+        .await;
+    let listed = w.app.tool_ok(&w.token, "list_suggestions", json!({})).await;
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["summary"] == "Group: 1 Card, 0 Connections"),
+        "{listed}"
+    );
+}
+
+#[tokio::test]
+async fn suggest_group_refuses_bad_arguments_with_a_sentence() {
+    let w = world().await;
+    let _ = small_board(&w).await;
+    for arguments in [
+        json!({ "reason": "r" }),
+        json!({ "cards": "x", "reason": "r" }),
+        json!({ "cards": [], "reason": "r" }),
+        json!({ "cards": [{ "title": "T" }], "reason": "r" }),
+        json!({ "cards": [{ "key": "a" }], "reason": "r" }),
+        json!({ "cards": [{ "key": "a", "title": "T", "visuals": {} }], "reason": "r" }),
+        json!({ "cards": [{ "key": "a", "title": "T", "visuals": [{}] }], "reason": "r" }),
+        json!({ "cards": [{ "key": "a", "title": "T" }], "connections": [1], "reason": "r" }),
+        json!({ "cards": [{ "key": new_id(), "title": "T" }], "reason": "r" }),
+    ] {
+        let sentence = w
+            .app
+            .tool_err(&w.token, "suggest_group", arguments.clone())
+            .await;
+        assert!(sentence.ends_with('.'), "{arguments}: {sentence}");
+    }
+    assert!(suggestions(&w, &w.main).await.is_empty());
+}
+
+/// A group of `cards` Cards whose text and Visuals total about `chars` characters, of
+/// Cyrillic, TeX and quoted HTML (each of which grows when JSON-encoded).
+fn big_group(cards: usize, chars: usize) -> Value {
+    let per_card = chars / cards;
+    let visual_len = per_card * 2 / 9;
+    let text_len = per_card / 3 - 10;
+    let unit = "Квантовая декогеренция $\\alpha$\n";
+    let text: String = unit.chars().cycle().take(text_len).collect();
+    let html = "<p class=\"x\">\"Квантовая фаза\" декогеренция</p>\t";
+    let source: String = html.chars().cycle().take(visual_len).collect();
+    let items: Vec<Value> = (0..cards)
+        .map(|i| {
+            json!({
+                "key": format!("k{i}"),
+                "title": format!("Card {i}"),
+                "text": text,
+                "visuals": [{ "source": source }, { "source": source }, { "source": source }]
+            })
+        })
+        .collect();
+    json!({ "cards": items, "reason": "A whole topic." })
+}
+
+fn group_chars(arguments: &Value) -> usize {
+    let mut n = 0;
+    for c in arguments["cards"].as_array().unwrap() {
+        n += c["title"].as_str().unwrap().chars().count();
+        n += c["text"].as_str().unwrap().chars().count();
+        for v in c["visuals"].as_array().unwrap() {
+            n += v["source"].as_str().unwrap().chars().count();
+        }
+    }
+    n
+}
+
+#[tokio::test]
+async fn a_large_group_fits_through_mcp() {
+    let w = world().await;
+    let _ = small_board(&w).await;
+    let args = big_group(30, 390_000);
+    let chars = group_chars(&args);
+    assert!((380_000..=399_000).contains(&chars), "{chars}");
+    let body = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "suggest_group", "arguments": args }
+    });
+    // As many clients write it: ASCII only, every Cyrillic letter a `\\uXXXX` escape.
+    let mut raw = String::new();
+    for c in body.to_string().chars() {
+        if c.is_ascii() {
+            raw.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for u in c.encode_utf16(&mut units) {
+                raw.push_str(&format!("\\u{u:04x}"));
+            }
+        }
+    }
+    assert!(raw.len() > 1024 * 1024, "{}", raw.len());
+    let res = w.app.mcp_raw(Some(&w.token), raw).await;
+    assert_eq!(
+        res.status,
+        StatusCode::OK,
+        "{}",
+        &res.text[..res.text.len().min(300)]
+    );
+    assert_eq!(res.body["result"]["isError"], false, "{}", res.text);
+    let list = suggestions(&w, &w.main).await;
+    assert_eq!(list.len(), 1);
+
+    // Over 400 000 characters: a sentence, not a 413.
+    let over = big_group(30, 405_000);
+    assert!(group_chars(&over) > 400_000);
+    let sentence = w.app.tool_err(&w.token, "suggest_group", over).await;
+    assert!(sentence.ends_with('.'), "{sentence}");
+    assert_eq!(suggestions(&w, &w.main).await.len(), 1);
+}
+
+#[tokio::test]
+async fn suggest_block_proposes_a_visual() {
+    let w = world().await;
+    let s = small_board(&w).await;
+    let made = w
+        .app
+        .tool_ok(
+            &w.token,
+            "suggest_block",
+            json!({
+                "card": s.spin,
+                "visual": { "title": " Energy ", "source": "<canvas></canvas>" },
+                "after": s.overview,
+                "reason": "Shows it."
+            }),
+        )
+        .await;
+    assert_eq!(made["state"], "pending");
+    let list = suggestions(&w, &w.main).await;
+    assert_eq!(list[0]["kind"], "block");
+    assert_eq!(list[0]["block"]["type"], "visual");
+    assert_eq!(list[0]["block"]["text"], "<canvas></canvas>");
+    assert_eq!(list[0]["block"]["title"], "Energy");
+}
+
+#[tokio::test]
+async fn suggest_block_needs_text_or_a_visual_not_both() {
+    let w = world().await;
+    let s = small_board(&w).await;
+    for arguments in [
+        json!({ "card": s.spin, "reason": "r" }),
+        json!({ "card": s.spin, "text": "t", "visual": { "source": "<p/>" }, "reason": "r" }),
+        json!({ "card": s.spin, "visual": "x", "reason": "r" }),
+        json!({ "card": s.spin, "visual": {}, "reason": "r" }),
+        json!({ "card": s.spin, "visual": { "source": "<p/>" }, "replace": s.energy, "reason": "r" }),
+    ] {
+        let sentence = w
+            .app
+            .tool_err(&w.token, "suggest_block", arguments.clone())
+            .await;
+        assert!(sentence.ends_with('.'), "{arguments}: {sentence}");
+    }
+    assert!(suggestions(&w, &w.main).await.is_empty());
 }
