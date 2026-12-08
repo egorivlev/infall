@@ -89,7 +89,7 @@ A relation between two Cards, drawn as a line on the Board. It is one of three k
 _Avoid_: Link, edge, arrow
 
 **Suggestion**:
-A Source, Connection, new Card or Page text proposed by an AI that is not part of Research Content until a team member accepts it. Accepted Page text is marked AI-generated, as Pinned text is. A **held** Suggestion is one only the Member whose AI made it can see, because the AI could read that Member's own files at the time; it reaches the team when that Member shares it.
+A Source, Connection, new Card, Page text or Visual proposed by an AI that is not part of Research Content until a team member accepts it. Accepted Page text and Visuals are marked AI-generated, as Pinned text is. A **group** Suggestion proposes several new Cards at once, optionally with a new Frame around them and Connections among them, and is accepted in one step, with any of its Cards or Connections left out. A **held** Suggestion is one only the Member whose AI made it can see, because the AI could read that Member's own files at the time; it reaches the team when that Member shares it.
 _Avoid_: Recommendation, proposal
 
 ### Versioning

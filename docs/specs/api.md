@@ -320,7 +320,7 @@ Removing a Member and `reset-password` delete that Member's tokens. `last_used_a
 ### Suggestions
 Not Research Content, not versioned; each belongs to one Branch. Members and Admins only.
 
-Since M20 there are two more kinds, `card` and `block`: [§21](#21-m20--suggestions-of-new-cards-and-of-page-text).
+Since M20 there are two more kinds, `card` and `block`: [§21](#21-m20--suggestions-of-new-cards-and-of-page-text). Since M22 a fifth, `group`, and Visuals in `block`: [§23](#23-m22--group-suggestions-and-suggested-visuals).
 
 ```ts
 type Suggestion = {
@@ -343,16 +343,17 @@ type Suggestion = {
 | Method, path | Body | 200 response |
 |---|---|---|
 | `GET /api/suggestions?branch={id}` | — | `{ suggestions: Suggestion[] }` of that Branch: all pending, plus those decided in the last 7 days; newest first |
-| `POST /api/suggestions/{id}/accept` | `{ ops: Op[] }` (1–20) | `{ suggestion: Suggestion, seq: number, changes: Change[] }` — under the write lock: if the Suggestion is pending, apply `ops` to its Branch as an ordinary edit by the caller (same rules and broadcast as `POST …/ops`), then mark it accepted. All or nothing. The client builds the ops (create Source + Attachment, or attach an existing Source, or create the Connection). `409 already_decided` if not pending; `409 stale` if the Card it is for (or either Card of a Connection) is no longer live at the Branch head; `409 rejected` if the core refuses the ops — in both cases nothing is applied and the Suggestion stays pending |
+| `POST /api/suggestions/{id}/accept` | `{ ops: Op[] }` (1–20; 1–200 for a group, §23) | `{ suggestion: Suggestion, seq: number, changes: Change[] }` — under the write lock: if the Suggestion is pending, apply `ops` to its Branch as an ordinary edit by the caller (same rules and broadcast as `POST …/ops`), then mark it accepted. All or nothing. The client builds the ops (create Source + Attachment, or attach an existing Source, or create the Connection). `409 already_decided` if not pending; `409 stale` if the Card it is for (or either Card of a Connection) is no longer live at the Branch head; `409 rejected` if the core refuses the ops — in both cases nothing is applied and the Suggestion stays pending |
 | `POST /api/suggestions/{id}/reject` | — | `{ suggestion }`; `409 already_decided` if not pending |
 | `POST /api/suggestions/{id}/reopen` | — | `{ suggestion }` — a rejected one becomes pending again (undo); `409 already_decided` unless rejected |
+| `GET /api/suggestions/{id}` | — | `{ suggestion }` in full (since M22, §23; the list carries a group's outline only) |
 
 There is no HTTP route that creates a Suggestion: they come only through the tool layer. After any change the server sends `{ type: "suggestions", branch: string, suggestions: Suggestion[] }` (the same list as the GET) to every Member/Admin subscribed to that Branch, never to Guests.
 
 Rules at creation (tool layer): the Branch exists; for a Source the Card, and for a Connection both Cards, exist and are live at the Branch head and `from ≠ to`; a Source needs a `url` (http/https, ≤ 2000 characters) or a `doi`; text fields ≤ 500 characters, no control characters; an identical pending Suggestion (same Branch, kind, Card(s) and the same doi/url, or the same from/to in either direction) is returned instead of making a duplicate; at most 100 pending per Branch (then the tool call fails with a clear message). Removing a Member keeps the Suggestions they created.
 
 ### The tool endpoint — `POST /mcp`
-Model Context Protocol, Streamable HTTP transport, stateless: one JSON-RPC 2.0 message per `POST`, answered with `Content-Type: application/json` (no SSE, no sessions; `GET` and `DELETE` → `405`). Authentication: `Authorization: Bearer <secret>`; missing or unknown → `401` with `WWW-Authenticate: Bearer`. The `X-Infall-Request` header is not required here (non-browser clients), but if an `Origin` header is present it must be the public origin or the dev origin (`403`). Body limit 1 MB. Per token: at most 120 requests a minute (`429`).
+Model Context Protocol, Streamable HTTP transport, stateless: one JSON-RPC 2.0 message per `POST`, answered with `Content-Type: application/json` (no SSE, no sessions; `GET` and `DELETE` → `405`). Authentication: `Authorization: Bearer <secret>`; missing or unknown → `401` with `WWW-Authenticate: Bearer`. The `X-Infall-Request` header is not required here (non-browser clients), but if an `Origin` header is present it must be the public origin or the dev origin (`403`). Body limit 4 MiB (§23). Per token: at most 120 requests a minute (`429`).
 
 Methods: `initialize` (answer with the client's `protocolVersion` if it is one of `2025-06-18`, `2025-03-26`, `2024-11-05`, otherwise `2025-06-18`; `capabilities: { tools: {} }`; `serverInfo: { name: "infall", version }`; `instructions`: two sentences saying what Infall is and that changes are proposed as Suggestions for a Member to accept), `notifications/initialized` and any other notification (→ `202`, empty body), `ping` (→ `{}`), `tools/list`, `tools/call`. Unknown method → JSON-RPC error `-32601`; malformed → `-32700`/`-32600`; bad tool arguments → a tool result with `isError: true` and a plain sentence (not a protocol error), so the model can correct itself.
 
@@ -902,6 +903,100 @@ A Suggestion made while the AI could read the Member's own files ([desktop.md](d
 - Workspace files (§17, §19) leave out every held Suggestion except those of the Member who exports, which stay held with their creator: an Admin's export does not hand them other Members' held ones. `infall-server export-workspace` on the command line, which exports as no Member, leaves out all held ones; a Local Workspace's export (its one Member) keeps its own. When a Member is removed, their held Suggestions are deleted with them (no one else may see them).
 - Storage: the column `held INTEGER NOT NULL DEFAULT 0` on `suggestions`, in the same schema version 9 as §21 (both unreleased).
 - The OpenRouter path (§14) never holds: it has no files.
+
+## 23. M22 — group Suggestions and suggested Visuals
+
+The rule of §12 holds: nothing an AI sends becomes Research Content until a Member accepts it. What changes is how much one Suggestion can carry. Until M22 an AI that mapped a topic made one Suggestion per Card, and a Member accepted each on its own; a Connection between two of the new Cards could not be proposed at all until both were accepted, because a Suggestion has no Card id, so it took a second round. A **group** Suggestion carries a cluster at once (new Cards, optionally a new Frame around them, and the Connections among them and to Cards already on the Board), and the Member accepts it with one click, leaving out any part they do not want. An AI can also propose a **Visual**, in a group's Cards and with `suggest_block`. Runs stay out (§15): no tool proposes code that runs on anyone's machine.
+
+Decided with the person directing the work on 2026-12-06. Considered and not taken: keeping one Suggestion per item and letting a Suggestion refer to another pending one, with a select-many **Accept all**. It reuses the existing kinds, but needs the server to resolve chains of references (a Connection to a Card Suggestion that is later rejected), is not all or nothing, and fits an AI that proposes a little at a time, while the AI that maps a topic knows the whole cluster when it proposes.
+
+### The Suggestion
+
+```ts
+type Suggestion = {
+  // … as in §12 and §21, and:
+  kind: "source" | "connection" | "card" | "block" | "group";
+  group?: {                    // kind group
+    frame?: string;            // a live Frame's id: the new Cards go inside it
+    new_frame?: string;        // title of a Frame to create around the new Cards, 1–500 characters, one line; not with `frame`
+    cards: {                   // 1–30
+      key: string;             // the AI's name for it inside this group: 1–40 of a–z, 0–9, `-`, `_`; unique in the group; not written as a uuid (it could be read as a Card's id)
+      title: string;           // 1–500 characters, one line; unique in the group (trimmed, ignoring case)
+      summary?: string;        // ≤ 500 characters, one line
+      status?: "idea" | "reading" | "understood" | "open_question" | "dead_end";  // absent: idea
+      text?: string;           // Markdown with TeX math, 1–20 000 characters: the first text Block of its Page
+      visuals?: { title?: string; source: string }[];  // 0–3; `title` ≤ 500 characters, one line; `source` HTML/JavaScript, 1–50 000 characters
+    }[];
+    connections?: {            // 0–60
+      from: string;            // a key of this group, or a live Card's id
+      to: string;              // the same; at least one of `from` and `to` is a key; from ≠ to
+      kind?: "related" | "directed" | "contradicts";   // absent: related
+      label?: string;          // ≤ 500 characters, one line
+    }[];
+  };
+  block?: {                    // kind block, as in §21, and:
+    type?: "text" | "visual";  // absent: text
+    title?: string;            // visual only: the caption, ≤ 500 characters, one line
+  };
+};
+```
+
+`source` and `text` may hold newlines and tabs and no other control characters, as `text` in §21. The text of a whole group (every `text`, `source`, title, summary and label) is at most 400 000 characters.
+
+A Visual's source is what an AI wrote and is never run by the server. It runs only in the sandboxed frame of §13, which has no network, no storage and no access to the Board, the Member or the server, in the review as on a Page.
+
+### Tools
+
+One more tool on `/mcp`, and so in the OpenRouter path (§14) and the desktop sidebar ([desktop.md](desktop.md)): eleven in all.
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `suggest_group` | `branch?`, `frame?` (Frame **title**, as in `list_cards`), `new_frame?`, `cards`, `connections?`, `reason`, `model?` | `{ id, state: "pending", note }` as `suggest_source` |
+
+`suggest_block` gains `visual?: { title?, source }`: with it, the Block proposed is a Visual and `text` is not given. A Visual can only be added, not replace a Block (`replace` with `visual` is refused); a text Block still cannot replace a Visual (§21).
+
+The `suggest_group` description says plainly: nothing is added until a Member accepts, and the Member may leave out any Card or Connection; to give one concrete reason for the whole group; that `key` names a Card only inside this call and a Connection uses keys for new Cards and ids (from `list_cards`) for Cards already on the Board; that text is Markdown with TeX math; that a Visual is a self-contained HTML/JavaScript page that renders in a sandbox with no network, so it must load nothing from outside and read the colours of `--q-*` custom properties (§13); and to prefer one group over many `suggest_card` calls when proposing several related Cards. `suggest_card`'s description points to `suggest_group` for more than one Card. `suggest_block`'s description says the same about Visuals.
+
+`list_suggestions` summarises a group as, for example, `Group: 12 Cards, 18 Connections, in new Frame "Decoherence"`.
+
+### Rules at creation
+
+- **group**: everything in the shape above; a `frame` must be the title of a live Frame (as `list_cards`) and is stored as its id; a `new_frame` must not be the title of a live Frame (trimmed, ignoring case; the sentence says to use `frame` instead); no Card title may be that of a live Card on the Branch head (trimmed, ignoring case; the sentence names that Card's id, as §21); no `key` is written as a uuid; every `from` and `to` is a key of the group or a live Card; no two Connections join the same two ends (in either direction). The accept a group needs (one op per new Frame, Card, Block and Connection, and two more with `frame` for growing that Frame) must fit in 200 ops; a group that would not is refused with a sentence saying to split it. Identical pending one: same Branch, kind `group`, the same `new_frame` (or none) and the same set of Card titles (trimmed, ignoring case).
+- **block** with `visual`: as an added Block in §21; identical pending one: same Card, `target`, `title` and `source`.
+- A group is one Suggestion: it counts once toward the 100 pending per Branch. Holding (§22) applies to it as to any kind.
+
+### Accepting
+
+**The list carries a group's outline, not its content.** A group can hold 400 000 characters and the list of §12 is sent whole after every change, so in `GET /api/suggestions` and in `suggestions` broadcasts a group's `group` is replaced by `group_outline: { frame?: string; new_frame?: string; cards: { key: string; title: string; status?: string }[]; connections: { from: string; to: string; kind?: string; label?: string }[] }`, that is, without `summary`, `text` and `visuals`. `GET /api/suggestions/{id}` → `{ suggestion }` gives any Suggestion in full, with the visibility and `404` of §22; the review fetches it when a group is opened. Other kinds are sent in full, as before.
+
+**Body limits.** `/mcp`, and wherever the OpenRouter path (§14) reads a tool call's arguments, accept a body of up to 4 MiB, so that every group within the limits above arrives and a group over them is refused with a sentence, never a bare `413`.
+
+`POST /api/suggestions/{id}/accept` takes 1–200 ops for a group (20 for the other kinds, as before), and a body of up to 4 MiB. The client builds the ops, as for every kind; the server applies them as in §12. For a group the server answers `409 stale` (nothing applied, the Suggestion stays pending) when an op refers to an entity that is not live at the Branch head and is not created by an earlier op of the same accept (the web client sends Frames and Cards before the Blocks and Connections that refer to them). It does not check which parts of the group the ops carry: leaving parts out is the Member's choice.
+
+In the review each Card and each Connection of the group has a checkbox, checked at first except:
+
+- a Card whose title is now that of a live Card ("A Card with this title is on the Board now.");
+- a Connection to a Card already on the Board that is no longer live ("That Card was removed."), which cannot be checked;
+- a Connection whose new Card is unchecked: it is unchecked with it and cannot be checked until the Card is.
+
+Accept applies the checked parts as one edit. If nothing is checked, Accept is disabled and Reject is the way out. What the web client sends:
+
+- With `new_frame` and at least one Card checked: Create the Frame with that title, at a place beside the Board's live Cards and Frames that overlaps none of them, sized to hold the checked Cards in a grid with the size a new Card gets and room between them.
+- With `frame` still live: the checked Cards go in a grid in its free space, where they overlap no live Card; if they do not fit, the Frame is grown to the right and downward to hold them (Set its `w` and `h`; it never shrinks or moves). A Frame that has gone is not stale: the Cards are placed as with neither.
+- Each checked Card: Create it with `title`, `summary`, `status` (absent: `idea`) and a position: in the grid of the new or existing Frame; else in a grid beside the existing Cards. With `text`, Create a text Block holding it; then each Visual, in order, as a Block with `type: "visual"`, `text` its source and `title` its caption.
+- Each checked Connection: Create it, its keys replaced by the ids of the Cards just created.
+
+Every Block an accept creates is marked as §21 marks text (`ai_model`, `ai_pinned_by`, `ai_pinned_at`, `ai_reviewed_by` Null), Visuals included, so the Page shows them as AI-generated and not reviewed. A Suggestion whose parts were left out is still `accepted`; the parts left out are not kept anywhere, and History shows what the accept created. The accept is one step of Undo, as any accept ([undo.md](undo.md)).
+
+A **block** Suggestion with `visual` is accepted as an added Block of §21, with `type: "visual"`, `text` its source and `title` its caption.
+
+### The review
+
+In the Suggestions list a group shows the reason, the Frame (new, with its title, or the existing one), and the counts; opened, its Cards with their checkboxes, status, summary and the first lines of their text, then its Connections as "title → title" (directed) or "title — title" (otherwise, as the Suggestions list writes a Connection) with their kind and label. A Visual, in a group or a block Suggestion, shows its caption and **Show**, which renders it in the sandboxed frame of §13; it is not run until then. The accept button of a group says what it adds: "Accept 11 of 12 Cards and 15 of 18 Connections".
+
+### Storage (schema version 10)
+
+No new column: a group's JSON (`group` above, `frame` as the Frame's id) is in `payload`, and a Visual's `type` and `title` are in a block Suggestion's `payload`. The version moves from 9 to 10 so that a build that does not know the kind `group` refuses such a database or Workspace file as `newer_version` (§17) instead of failing on it. Bringing a version 9 database up changes nothing but the version.
 
 ## Names before the rename
 
