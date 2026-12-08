@@ -22,7 +22,8 @@
 	# server's own limits: a Workspace file brought onto an empty server (INFALL_MAX_IMPORT_MB,
 	# 8192 by default), a PDF (INFALL_MAX_PDF_MB, 100 by default) — compose.yaml passes the
 	# same values to both — 20 MiB for a PDF's text, 2 MiB on the route that carries the
-	# captured result of a Run, 1 MiB everywhere else. ("MiB": Caddy's "MB" is 1000-based and
+	# captured result of a Run, 4 MiB on the tool endpoint /mcp and on accepting a Suggestion (a whole
+	# group Suggestion), 1 MiB everywhere else. ("MiB": Caddy's "MB" is 1000-based and
 	# a little smaller.)
 	@import path /api/workspace/import
 	request_body @import {
@@ -40,7 +41,11 @@
 	request_body @ops {
 		max_size 2MiB
 	}
-	@other not path /api/branches/*/ops /api/workspace/import /api/files/pdf /api/files/pdf/*/text
+	@group path /mcp /api/suggestions/*/accept
+	request_body @group {
+		max_size 4MiB
+	}
+	@other not path /mcp /api/suggestions/*/accept /api/branches/*/ops /api/workspace/import /api/files/pdf /api/files/pdf/*/text
 	request_body @other {
 		max_size 1MiB
 	}
