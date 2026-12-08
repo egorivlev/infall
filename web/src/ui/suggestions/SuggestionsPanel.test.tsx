@@ -8,7 +8,7 @@ vi.mock('../../lib', async (orig) => fake.module(await orig<typeof import('../..
 const { ApiError } = await import('../../lib')
 const { SuggestionsPanel } = await import('./SuggestionsPanel')
 const { suggestionsPanel, useBoardRequest, usePagePanel, useSuggestionsPanel } = await import('../bridge')
-const { ANA, MEI, at, blockSuggestion, card, cardSuggestion, connectionSuggestion, sourceSuggestion } = await import('./testkit')
+const { ANA, MEI, at, blockSuggestion, card, cardSuggestion, connectionSuggestion, groupSuggestion, sourceSuggestion } = await import('./testkit')
 const { MAIN } = await import('../history/testkit')
 
 const { boardStore, membersStore, suggestions, todos } = fake
@@ -455,7 +455,7 @@ describe('M20: a new Card', () => {
     const b = within(block('n1'))
     expect(b.getByText('Card')).toHaveClass('qs-kind')
     expect(b.getByText('Decoder limits')).toHaveClass('qs-item__title')
-    expect(b.getByText('Open question · in Frame Noise')).toBeInTheDocument()
+    expect(b.getByText('Open question · in Frame "Noise"')).toBeInTheDocument()
     expect(block('n1').querySelector('.qs-item__why')).toHaveTextContent('Why: The Page mentions decoders but no Card covers them.')
     const excerpt = block('n1').querySelector('.qs-item__excerpt')!
     expect(excerpt).toHaveTextContent('First line Second line Third line Fourth line…')
@@ -590,5 +590,124 @@ describe('M21: held Suggestions', () => {
     await settle()
     expect(within(block('h1')).getByText(sentence)).toBeInTheDocument()
     expect(screen.getByText('Only you see this')).toBeInTheDocument()
+  })
+})
+
+describe('a group Suggestion', () => {
+  const GROUP = {
+    new_frame: 'Decoders',
+    cards: [
+      { key: 'n1', title: 'Union-find decoder', summary: 'Near-linear time', status: 'reading' as const, text: 'Line one\nLine two' },
+      { key: 'n2', title: 'MWPM decoder', visuals: [{ title: 'Matching graph', source: '<b id="secret">graph</b>' }] },
+    ],
+    connections: [{ from: 'n1', to: 'n2', kind: 'directed' as const, label: 'is faster than' }],
+  }
+  const show = () => {
+    fake.show(groupSuggestion('g1', GROUP))
+    renderPanel()
+    return settle()
+  }
+  const accept = () => within(block('g1')).getByRole('button', { name: /^Accept/ })
+  const review = async () => {
+    fireEvent.click(within(block('g1')).getByRole('button', { name: 'Review the parts' }))
+    await settle()
+  }
+
+  it('a_group_shows_its_outline_and_opens_to_its_parts', async () => {
+    await show()
+    const b = within(block('g1'))
+    expect(b.getByText('Group')).toHaveClass('qs-kind')
+    // The Frame and the counts are said once, in the item's title and meta line (hand check, 2026-12-08).
+    const text = block('g1').textContent ?? ''
+    expect(text.split('Frame "Decoders"').length - 1).toBe(1)
+    expect(text.split('2 Cards').length - 1).toBe(1)
+    expect(text).toContain('1 Connection')
+    expect(block('g1')).toHaveTextContent('Why: These Cards map the decoder literature.')
+    expect(b.queryByRole('checkbox')).toBeNull()
+    expect(fake.suggestions.full).not.toHaveBeenCalled()
+
+    await review()
+    expect(fake.suggestions.full).toHaveBeenCalledWith('g1')
+    expect(b.getByRole('checkbox', { name: 'Union-find decoder' })).toBeChecked()
+    expect(b.getByRole('checkbox', { name: 'MWPM decoder' })).toBeChecked()
+    expect(b.getByText('Reading')).toBeInTheDocument()
+    expect(b.getByText('Near-linear time')).toBeInTheDocument()
+    expect(block('g1')).toHaveTextContent('Line one')
+    expect(b.getByText('Matching graph')).toBeInTheDocument()
+    expect(b.getByRole('checkbox', { name: /Union-find decoder → MWPM decoder/ })).toBeChecked()
+    expect(block('g1')).toHaveTextContent('is faster than')
+    expect(accept()).toHaveTextContent('Accept 2 Cards and 1 Connection')
+  })
+
+  it('a_contradicts_connection_is_shown_as_contradicts', async () => {
+    fake.show(groupSuggestion('g1', { ...GROUP, connections: [{ from: 'n1', to: 'n2', kind: 'contradicts' as const }, { from: 'n2', to: 'n1' }] }))
+    renderPanel()
+    await settle()
+    await review()
+    const b = within(block('g1'))
+    expect(b.getByText('contradicts')).toHaveClass('qs-part__status')
+    expect(b.getByText('related')).toHaveClass('qs-part__status')
+  })
+
+  it('the_accept_button_counts_what_is_checked', async () => {
+    await show()
+    await review()
+    fireEvent.click(within(block('g1')).getByRole('checkbox', { name: 'MWPM decoder' }))
+    expect(accept()).toHaveTextContent('Accept 1 of 2 Cards and 0 of 1 Connections')
+    expect(within(block('g1')).getByRole('checkbox', { name: /Union-find decoder → MWPM decoder/ })).toBeDisabled()
+    fireEvent.click(accept())
+    await settle()
+    const [id, choice] = fake.suggestions.accept.mock.calls[0]!
+    expect(id).toBe('g1')
+    expect([...(choice as unknown as { cards: Set<string> }).cards]).toEqual(['n1'])
+  })
+
+  it('accept_is_disabled_when_nothing_is_checked', async () => {
+    await show()
+    await review()
+    fireEvent.click(within(block('g1')).getByRole('checkbox', { name: 'Union-find decoder' }))
+    fireEvent.click(within(block('g1')).getByRole('checkbox', { name: 'MWPM decoder' }))
+    expect(accept()).toBeDisabled()
+    expect(accept()).toHaveTextContent('Accept 0 of 2 Cards and 0 of 1 Connections')
+  })
+
+  it('a_visual_runs_only_after_show', async () => {
+    await show()
+    const b = within(block('g1'))
+    await review()
+    expect(block('g1').querySelector('iframe')).toBeNull()
+    fireEvent.click(b.getByRole('button', { name: 'Show Matching graph' }))
+    expect(block('g1').querySelector('iframe')).not.toBeNull()
+  })
+
+  it('a_suggested_visual_block_shows_its_caption_and_runs_only_after_show', async () => {
+    fake.show(blockSuggestion('v1', { block: { action: 'add', type: 'visual', title: 'Bloch sphere', text: '<p id="secret">x</p>' } }, { meta: 'Adds a Visual to the Page' }))
+    renderPanel()
+    await settle()
+    const b = within(block('v1'))
+    expect(b.getByText('Bloch sphere')).toBeInTheDocument()
+    expect(block('v1').querySelector('iframe')).toBeNull()
+    expect(block('v1')).not.toHaveTextContent('secret')
+    fireEvent.click(b.getByRole('button', { name: 'Show Bloch sphere' }))
+    expect(block('v1').querySelector('iframe')).not.toBeNull()
+  })
+
+  it('says what a held group adds for everyone', async () => {
+    fake.show(groupSuggestion('g1', GROUP, { held: true }))
+    renderPanel()
+    await settle()
+    await review()
+    expect(accept()).toHaveTextContent('Accept 2 Cards and 1 Connection — adds them to the Board for everyone')
+  })
+
+  it('keeps a Card whose title is on the Board unchecked, and a Connection to a Card that is gone disabled', async () => {
+    fake.show(groupSuggestion('g1', { cards: [{ key: 'n1', title: 'reward plateaus' }], connections: [{ from: 'n1', to: 'gone', kind: 'related' }] }))
+    renderPanel()
+    await settle()
+    await review()
+    expect(within(block('g1')).getByRole('checkbox', { name: 'reward plateaus' })).not.toBeChecked()
+    expect(block('g1')).toHaveTextContent('A Card with this title is on the Board now.')
+    expect(block('g1')).toHaveTextContent('That Card was removed.')
+    expect(accept()).toBeDisabled()
   })
 })

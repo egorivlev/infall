@@ -1,5 +1,5 @@
 // Words for the Suggestions panel.
-import type { Member, Suggestion } from '../../lib'
+import type { Member, Status, Suggestion } from '../../lib'
 import { formatDay } from '../history/format'
 import { firstName } from '../page/people'
 
@@ -51,3 +51,27 @@ export function codeOf(e: unknown): string | undefined {
 /** M21: on a held Suggestion, and on its Accept button (api.md §22). */
 export const HELD_LINE = 'Only you see this'
 export const ACCEPT_HELD = 'Accept — adds it to the Board for everyone'
+
+/** The first lines of a text, for a glance: at most four, with "…" when there is more. */
+export function firstLines(text: string): string {
+  const lines = text.split('\n').filter((l) => l.trim() !== '')
+  return lines.length > 4 ? `${lines.slice(0, 4).join('\n')}…` : lines.join('\n')
+}
+
+/** "1 Card", "2 Cards". */
+export const count = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+/** The text of a group's accept button (api.md §23): what it adds, and for a held one, that everyone will see it. */
+export function acceptGroupWords(cards: number, ofCards: number, connections: number, ofConnections: number, held: boolean): string {
+  const part = (n: number, of: number, word: string) => (n === of ? count(n, word) : `${n} of ${of} ${word}s`)
+  const what = [part(cards, ofCards, 'Card'), ofConnections > 0 ? part(connections, ofConnections, 'Connection') : ''].filter(Boolean).join(' and ')
+  return `Accept ${what}${held ? ' — adds them to the Board for everyone' : ''}`
+}
+
+export const STATUS_WORD: Record<Status, string> = {
+  idea: 'Idea',
+  reading: 'Reading',
+  understood: 'Understood',
+  open_question: 'Open question',
+  dead_end: 'Dead end',
+}

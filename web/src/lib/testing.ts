@@ -464,6 +464,14 @@ export type FakeBranch = {
   checkpoints: Checkpoint[]
 }
 
+/** M22: what the list carries of a group: its outline in place of its content. */
+function outlined(s: Suggestion): Suggestion {
+  const { group, ...rest } = s
+  if (!group) return { ...s }
+  const cards = group.cards.map(({ key, title, status }) => (status === undefined ? { key, title } : { key, title, status }))
+  return { ...rest, group_outline: { ...(group.frame === undefined ? {} : { frame: group.frame }), ...(group.new_frame === undefined ? {} : { new_frame: group.new_frame }), cards, connections: group.connections.map((c) => ({ ...c })) } }
+}
+
 function fail(status: number, code: string, message = 'nope', detail: unknown = null) {
   return { status, body: { error: { code, message, detail } } }
 }
@@ -961,7 +969,8 @@ export class FakeServer {
       | { card: string; source: NonNullable<Suggestion['source']>; reason?: string; model?: string }
       | { connection: NonNullable<Suggestion['connection']>; reason?: string; model?: string }
       | { new_card: NonNullable<Suggestion['new_card']>; reason?: string; model?: string }
-      | { card: string; block: NonNullable<Suggestion['block']>; reason?: string; model?: string },
+      | { card: string; block: NonNullable<Suggestion['block']>; reason?: string; model?: string }
+      | { group: NonNullable<Suggestion['group']>; reason?: string; model?: string },
     /** M21: made while the AI could read the Member's files. */
     author = this.actor.id,
     key?: string,
@@ -970,7 +979,7 @@ export class FakeServer {
     const s: Suggestion = {
       id: `s${this.n++}`,
       branch: this.find(key).info.id,
-      kind: 'connection' in input ? 'connection' : 'new_card' in input ? 'card' : 'block' in input ? 'block' : 'source',
+      kind: 'connection' in input ? 'connection' : 'new_card' in input ? 'card' : 'block' in input ? 'block' : 'group' in input ? 'group' : 'source',
       reason: input.reason ?? 'Because.',
       created_by: author,
       created_at: this.now,
@@ -978,6 +987,7 @@ export class FakeServer {
     }
     if ('connection' in input) s.connection = { ...input.connection }
     else if ('new_card' in input) s.new_card = { ...input.new_card }
+    else if ('group' in input) s.group = structuredClone(input.group)
     else if ('block' in input) {
       s.card = input.card
       s.block = { ...input.block }
@@ -1000,7 +1010,7 @@ export class FakeServer {
       .filter((s) => !s.held || s.created_by === this.actor.id)
       .map((s, i) => ({ s, i }))
       .sort((a, b) => b.s.created_at - a.s.created_at || b.i - a.i)
-      .map(({ s }) => ({ ...s }))
+      .map(({ s }) => outlined(s))
   }
 
   suggestionsFrame(key?: string): ServerFrame {
@@ -1009,6 +1019,13 @@ export class FakeServer {
 
   private async suggestionRoute(path: string, method: string, body: unknown) {
     if (this.actor.role === 'guest') return fail(403, 'forbidden')
+    // M22: one Suggestion in full.
+    const one = /^\/api\/suggestions\/([^/?]+)$/.exec(path)
+    if (method === 'GET' && one) {
+      const s = this.suggestions.find((x) => x.id === decodeURIComponent(one[1]!))
+      if (!s || (s.held && s.created_by !== this.actor.id)) return fail(404, 'not_found')
+      return { status: 200, body: { suggestion: { ...s } } }
+    }
     if (method === 'GET') {
       const id = new URLSearchParams(path.split('?')[1] ?? '').get('branch')
       if (!path.startsWith('/api/suggestions?') || !this.all.some((b) => b.info.id === id)) return fail(404, 'not_found')
@@ -1050,7 +1067,7 @@ export class FakeServer {
       return { status: 200, body: { suggestion } }
     }
     const ops = (body as { ops?: Op[] } | undefined)?.ops
-    if (!Array.isArray(ops) || ops.length < 1 || ops.length > 20) return fail(400, 'bad_request')
+    if (!Array.isArray(ops) || ops.length < 1 || ops.length > (was.kind === 'group' ? 200 : 20)) return fail(400, 'bad_request')
     const b = this.find(was.branch)
     const r = applyOps(b.entities, ops)
     if (!r.ok) return fail(409, 'rejected', r.rejection.message, r.rejection)

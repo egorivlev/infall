@@ -6,9 +6,9 @@ import { ops } from './ops'
 import { membersStore } from './people'
 import { sessionStore } from './session-store'
 import type { SuggestionWorld } from './suggestions'
-import { acceptOps, createSuggestions, sourceMeta, toSuggestionVMs } from './suggestions'
+import { acceptOps, canCheckConnection, createSuggestions, groupStart, sourceMeta, toggleCard, toSuggestionVMs } from './suggestions'
 import { FakeServer, FakeSocket, FakeTimers, GUEST, ME, OTHER, settle } from './testing'
-import type { BlockVM, CardVM, FrameVM, Op, SourceVM, Suggestion } from './types'
+import type { BlockVM, CardVM, FrameVM, GroupFull, Op, SourceVM, Suggestion } from './types'
 
 let server: FakeServer
 let timers: FakeTimers
@@ -807,7 +807,7 @@ describe('M20: a new Card ready to show', () => {
     const w = world({ frames: [frameVM('f', 'Noise')] })
     expect(one(forNewCard({ title: 'Decoder limits', status: 'open_question', frame: 'f', related_to: 'a', text: 'x' }), w)).toMatchObject({
       title: 'Decoder limits',
-      meta: 'Open question · in Frame Noise',
+      meta: 'Open question · in Frame "Noise"',
       target: 'Board: main',
       cards: ['a'],
       stale: false,
@@ -980,5 +980,189 @@ describe('the fake server', () => {
     expect((await post(Array.from({ length: 21 }, (_, i) => card(`n${i}`)))).status).toBe(400)
     expect((await server.fetch('/api/suggestions?branch=nowhere')).status).toBe(404)
     expect(server.suggestions[0]!.state).toBe('pending')
+  })
+})
+
+// ---- M22: group Suggestions and Visuals ----
+
+const forGroup = (group: GroupFull, over: Partial<Suggestion> = {}): Suggestion => ({
+  id: `x${made++}`,
+  branch: 'main-id',
+  kind: 'group',
+  group,
+  reason: 'Because.',
+  created_by: OTHER.id,
+  created_at: 1,
+  state: 'pending',
+  ...over,
+})
+const GROUP: GroupFull = {
+  new_frame: 'Decoherence',
+  cards: [
+    { key: 'p', title: 'Pure state', summary: 'S', status: 'reading', text: '# Hi', visuals: [{ title: 'Plot', source: '<b>1</b>' }, { source: '<b>2</b>' }] },
+    { key: 'm', title: 'Mixed state' },
+    { key: 't', title: 'Threshold' },
+  ],
+  connections: [
+    { from: 'p', to: 'm', kind: 'directed', label: 'becomes' },
+    { from: 'm', to: 'a', kind: 'related' },
+    { from: 'p', to: 'gone', kind: 'related' },
+    { from: 'a', to: 't' },
+  ],
+}
+const NEWID = /^[0-9a-f-]{36}$/
+
+describe('M22: the review of a group', () => {
+  it('groupStart_unchecks_a_taken_title_and_a_removed_card', () => {
+    const { choice, unavailable, taken } = groupStart(GROUP, world())
+    expect([...taken]).toEqual([['t', 'A Card with this title is on the Board now.']])
+    expect([...unavailable]).toEqual([[2, 'That Card was removed.']])
+    expect([...choice.cards]).toEqual(['p', 'm'])
+    // The one to the taken Card is unchecked with it; the one to the removed Card cannot be checked.
+    expect([...choice.connections]).toEqual([0, 1])
+  })
+
+  it('unchecking_a_card_unchecks_its_connections', () => {
+    const { choice, unavailable } = groupStart(GROUP, world())
+    const off = toggleCard(choice, GROUP, 'm')
+    expect([...off.cards]).toEqual(['p'])
+    expect([...off.connections]).toEqual([])
+    expect(canCheckConnection(off, GROUP, 0, unavailable)).toBe(false)
+    expect(canCheckConnection(off, GROUP, 1, unavailable)).toBe(false)
+    const on = toggleCard(off, GROUP, 'm')
+    expect([...on.cards].sort()).toEqual(['m', 'p'])
+    // Checking the Card does not check its Connections again, but lets them be checked.
+    expect([...on.connections]).toEqual([])
+    expect(canCheckConnection(on, GROUP, 0, unavailable)).toBe(true)
+    expect(canCheckConnection(on, GROUP, 2, unavailable)).toBe(false)
+    expect(canCheckConnection(on, GROUP, 3, unavailable)).toBe(false)
+  })
+})
+
+describe('M22: accepting a group', () => {
+  const kinds = (list: Op[]) => list.map((o) => ('Create' in o ? o.Create.kind : 'Set' in o ? 'Set' : 'other'))
+  const group = (g: GroupFull = GROUP, over: Partial<Suggestion> = {}) => one(forGroup(g, { model: 'claude-x', ...over }))
+
+  it('a_group_accept_creates_frame_cards_blocks_then_connections', () => {
+    const vm = group()
+    const choice = groupStart(GROUP, world()).choice
+    const r = acceptOps(vm, ctxOf(), choice)
+    expect(kinds(r.ops)).toEqual(['Frame', 'Card', 'Block', 'Block', 'Block', 'Card', 'Connection', 'Connection'])
+    const created = (kind: string) => r.ops.filter((o) => 'Create' in o && o.Create.kind === kind) as { Create: { entity: string; fields: Record<string, unknown> } }[]
+    const [frame] = created('Frame')
+    expect(frame!.Create.fields).toMatchObject({ title: { Text: 'Decoherence' } })
+    const [pure, mixed] = created('Card')
+    expect(pure!.Create.fields).toMatchObject({ title: { Text: 'Pure state' }, summary: { Text: 'S' }, status: { Text: 'reading' } })
+    expect(mixed!.Create.fields).toMatchObject({ title: { Text: 'Mixed state' }, status: { Text: 'idea' } })
+    const blocks = created('Block')
+    expect(blocks.map((b) => b.Create.fields.type)).toEqual([{ Text: 'text' }, { Text: 'visual' }, { Text: 'visual' }])
+    expect(blocks[1]!.Create.fields).toEqual({ card: { Ref: pure!.Create.entity }, type: { Text: 'visual' }, order: { Text: expect.any(String) }, text: { Text: '<b>1</b>' }, title: { Text: 'Plot' }, ...ACCEPT_MARKS('claude-x') })
+    expect(blocks[2]!.Create.fields).toMatchObject({ text: { Text: '<b>2</b>' }, ...ACCEPT_MARKS('claude-x') })
+    expect(blocks[2]!.Create.fields).not.toHaveProperty('title')
+    const orders = blocks.map((b) => (b.Create.fields.order as { Text: string }).Text)
+    expect([...orders].sort()).toEqual(orders)
+    // Keys are replaced by the ids just made; a live Card's id stays.
+    const [first, second] = created('Connection')
+    expect(first!.Create.fields).toEqual({ from: { Ref: pure!.Create.entity }, to: { Ref: mixed!.Create.entity }, kind: { Text: 'directed' }, label: { Text: 'becomes' } })
+    expect(second!.Create.fields).toMatchObject({ from: { Ref: mixed!.Create.entity }, to: { Ref: 'a' } })
+    for (const c of [pure!, mixed!, frame!]) expect(c.Create.entity).toMatch(NEWID)
+    expect(r.cardId).toBe(pure!.Create.entity)
+  })
+
+  it('a_card_whose_title_became_taken_is_left_out_with_its_connections', () => {
+    const vm = group()
+    const choice = groupStart(GROUP, world()).choice
+    const r = acceptOps(vm, ctxOf({ cards: [...world().cards, { ...world().cards[0]!, id: 'late', title: '  PURE state ' }] }), choice)
+    // Without it 'Pure state' would be a Card with its Connection 'becomes' to 'Mixed state'.
+    expect(kinds(r.ops)).toEqual(['Frame', 'Card', 'Connection'])
+    const titles = (r.ops as { Create: { kind: string; fields: Record<string, { Text?: string }> } }[]).filter((o) => o.Create.kind === 'Card').map((o) => o.Create.fields.title!.Text)
+    expect(titles).toEqual(['Mixed state'])
+  })
+
+  it('a_connection_to_a_removed_card_is_left_out', () => {
+    const choice = { cards: new Set(['p', 'm']), connections: new Set([0, 2]) }
+    const r = acceptOps(group(), ctxOf(), choice)
+    expect(kinds(r.ops).filter((k) => k === 'Connection')).toHaveLength(1)
+    expect(kinds(r.ops).filter((k) => k === 'Card')).toHaveLength(2)
+  })
+
+  it('leaves out an unchecked Card, its Connections and a Frame when no Card is checked', () => {
+    const r = acceptOps(group(), ctxOf(), { cards: new Set(['m']), connections: new Set([0, 1]) })
+    expect(kinds(r.ops)).toEqual(['Frame', 'Card', 'Connection'])
+    expect(kinds(acceptOps(group(), ctxOf(), { cards: new Set(), connections: new Set() }).ops)).toEqual([])
+  })
+
+  it('needs a choice and the whole group', () => {
+    expect(() => acceptOps(group(), ctxOf())).toThrow(expect.objectContaining({ code: 'bad_request' }))
+    const outline = { ...forGroup(GROUP), group: undefined, group_outline: { cards: [], connections: [] } }
+    expect(() => acceptOps(one(outline), ctxOf(), { cards: new Set(), connections: new Set() })).toThrow(expect.objectContaining({ code: 'bad_request' }))
+  })
+
+  it('grows an existing Frame with a Set of its size, never moving it', () => {
+    const w = { frames: [{ id: 'f', title: 'F', x: 1000, y: 1000, w: 300, h: 200 }] }
+    const g: GroupFull = { frame: 'f', cards: [{ key: 'p', title: 'P' }, { key: 'q', title: 'Q' }, { key: 'r', title: 'R' }], connections: [] }
+    const vm = one(forGroup(g), world(w))
+    const r = acceptOps(vm, ctxOf(w), { cards: new Set(['p', 'q', 'r']), connections: new Set() })
+    expect(kinds(r.ops)).toEqual(['Set', 'Set', 'Card', 'Card', 'Card'])
+    expect(r.ops[0]).toEqual({ Set: { entity: 'f', field: 'w', value: { Float: expect.any(Number) } } })
+    const [sw, sh] = [0, 1].map((i) => (r.ops[i] as { Set: { value: { Float: number } } }).Set.value.Float)
+    expect(sw).toBeGreaterThanOrEqual(300)
+    expect(sh).toBeGreaterThanOrEqual(200)
+  })
+
+  it('a_visual_block_suggestion_accepts_as_a_marked_visual', () => {
+    const s = forBlock('a', { action: 'add', text: '<i>x</i>', type: 'visual', title: 'Cap' }, { model: 'm' })
+    const r = acceptOps(one(s), ctxOf())
+    expect(r).toEqual({
+      cardId: 'a',
+      ops: [{ Create: { entity: expect.stringMatching(NEWID), kind: 'Block', fields: { card: { Ref: 'a' }, type: { Text: 'visual' }, order: { Text: expect.any(String) }, text: { Text: '<i>x</i>' }, title: { Text: 'Cap' }, ...ACCEPT_MARKS('m') } } }],
+    })
+    expect(one(s).meta).toBe('Adds a Visual to the Page')
+  })
+
+  it('shows a group by its counts and where it goes', () => {
+    expect(group()).toMatchObject({ title: 'Group: 3 Cards, 4 Connections', meta: 'in new Frame "Decoherence"', stale: false })
+  })
+})
+
+describe('M22: the review fetches a group', () => {
+  it('the_review_fetches_a_group_in_full_once', async () => {
+    const s = server.suggest({ group: GROUP })
+    const listed = server.suggestionsOf()[0]!
+    expect(listed.group).toBeUndefined()
+    expect(listed.group_outline?.cards[0]).toEqual({ key: 'p', title: 'Pure state', status: 'reading' })
+    const [a, b] = await Promise.all([suggestions.full(s.id), suggestions.full(s.id)])
+    expect(a.group).toEqual(GROUP)
+    expect(b).toBe(a)
+    expect(await suggestions.full(s.id)).toBe(a)
+    expect(calls('GET').filter((r) => r.path === `/api/suggestions/${s.id}`)).toHaveLength(1)
+  })
+
+  it('fetches again once the list changes that Suggestion, and does not cache a failure', async () => {
+    const s = server.suggest({ group: GROUP })
+    const first = await suggestions.full(s.id)
+    await openLive()
+    server.suggestions.find((x) => x.id === s.id)!.reason = 'Changed.'
+    FakeSocket.last().receive(server.suggestionsFrame())
+    await settle()
+    expect((await suggestions.full(s.id)).reason).toBe('Changed.')
+    expect(first.reason).toBe('Because.')
+    await expect(suggestions.full('nope')).rejects.toMatchObject({ code: 'not_found' })
+    await expect(suggestions.full('nope')).rejects.toMatchObject({ code: 'not_found' })
+    expect(calls('GET').filter((r) => r.path === '/api/suggestions/nope')).toHaveLength(2)
+  })
+
+  it('accepts a group with the Cards, Blocks and Connections left in, as one Undo step', async () => {
+    await openLive()
+    const s = server.suggest({ group: GROUP })
+    FakeSocket.last().receive(server.suggestionsFrame())
+    await settle()
+    const full = await suggestions.full(s.id)
+    const { choice } = groupStart(full.group!, world({ cards: snap().cards }))
+    await suggestions.accept(s.id, choice)
+    expect(snap().cards.map((c) => c.title)).toEqual(expect.arrayContaining(['Pure state', 'Mixed state']))
+    expect(snap().frames.map((f) => f.title)).toEqual(['Decoherence'])
+    expect(snap().connections).toHaveLength(2)
+    expect(states()).toEqual([`${s.id}:accepted`])
   })
 })

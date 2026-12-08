@@ -283,17 +283,45 @@ export type Todo = {
 
 export type AccessToken = { id: string; name: string; created_at: number; last_used_at?: number }
 
+/** M22 (api.md §23): a Card of a group Suggestion; `key` names it inside the group only. */
+export type GroupCardFull = {
+  key: string
+  title: string
+  summary?: string
+  status?: Status
+  text?: string
+  visuals?: { title?: string; source: string }[]
+}
+
+/** M22: a Connection of a group; `from` and `to` are a key of the group or a live Card's id. */
+export type GroupConnectionFull = { from: string; to: string; kind?: ConnectionKind; label?: string }
+
+/** M22, kind group, as `GET /api/suggestions/{id}` sends it. */
+export type GroupFull = { frame?: string; new_frame?: string; cards: GroupCardFull[]; connections: GroupConnectionFull[] }
+
+/** M22: what the list and the `suggestions` frames carry of a group, without summaries, texts and Visuals. */
+export type GroupOutline = {
+  frame?: string
+  new_frame?: string
+  cards: { key: string; title: string; status?: Status }[]
+  connections: GroupConnectionFull[]
+}
+
 export type Suggestion = {
   id: string
   branch: string
-  kind: 'source' | 'connection' | 'card' | 'block'
+  kind: 'source' | 'connection' | 'card' | 'block' | 'group'
   card?: string // kind source: the Card to attach to; kind block: the Card whose Page it changes
   source?: { url?: string; doi?: string; title?: string; authors?: string; year?: string }
   connection?: { from: string; to: string; kind: ConnectionKind; label?: string }
   /** M20, kind card */
   new_card?: { title: string; summary?: string; status?: Status; frame?: string; text?: string; related_to?: string }
   /** M20, kind block: `target` is the Block it goes after (add) or whose text it replaces; `base` that text when suggested */
-  block?: { action: 'add' | 'replace'; text: string; target?: string; base?: string }
+  block?: { action: 'add' | 'replace'; text: string; target?: string; base?: string; type?: 'visual'; title?: string }
+  /** M22, kind group: in full only from `GET /api/suggestions/{id}` and the answers to accept and reject */
+  group?: GroupFull
+  /** M22, kind group: in the list and in `suggestions` frames, instead of `group` */
+  group_outline?: GroupOutline
   reason: string
   created_by: string
   model?: string
