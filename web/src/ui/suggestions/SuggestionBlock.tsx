@@ -1,11 +1,12 @@
 import { memo, useEffect, useId, useState } from 'react'
 import type { FocusEvent, ReactNode } from 'react'
 import { suggestions, todos } from '../../lib'
-import type { CardVM, Member, SuggestionVM } from '../../lib'
+import type { CardVM, GroupChoice, Member, SuggestionVM } from '../../lib'
 import { boardBridge, pagePanel, suggestionsPanel, useSuggestionsPanel } from '../bridge'
 import { MarkdownView } from '../page/MarkdownView'
 import { firstName } from '../page/people'
-import { ACCEPT_HELD, HELD_LINE, codeOf, decidedLine, failureSentence, viaLine } from './words'
+import { GroupReview, ShowVisual } from './GroupReview'
+import { ACCEPT_HELD, HELD_LINE, codeOf, decidedLine, failureSentence, firstLines, viaLine } from './words'
 import type { People } from './words'
 
 type Props = {
@@ -23,13 +24,7 @@ type Mine = 'accepted' | 'rejected' | null
 /** After accepting a Source: the To-do offer, then how it ended. */
 type Offer = 'none' | 'open' | 'created' | 'declined'
 
-const KIND_WORD = { source: 'Source', connection: 'Connection', card: 'Card', block: 'Page text' } as const
-
-/** The first lines of a text, for a glance: at most four, with "…" when there is more. */
-function firstLines(text: string): string {
-  const lines = text.split('\n').filter((l) => l.trim() !== '')
-  return lines.length > 4 ? `${lines.slice(0, 4).join('\n')}…` : lines.join('\n')
-}
+const KIND_WORD = { source: 'Source', connection: 'Connection', card: 'Card', block: 'Page text', group: 'Group' } as const
 
 function CardName({ card }: { card: CardVM }) {
   return (
@@ -93,17 +88,19 @@ function SuggestionBlockImpl({ vm, me, people, owners, cards, branchId, previewi
     if (codeOf(e) === 'already_decided') void suggestions.reload().catch(() => {})
   }
 
-  const accept = async () => {
+  const accept = async (choice?: GroupChoice) => {
     if (busy) return
     setBusy('accept')
     setError(null)
     try {
-      const result = await suggestions.accept(s.id)
+      const result = await (choice ? suggestions.accept(s.id, choice) : suggestions.accept(s.id))
       setMine('accepted')
       if (s.kind === 'source') {
         const id = result.cardId ?? s.card
         if (id) setAddedTo({ id, title: cards.get(id)?.title ?? '' })
         setOffer('open')
+      } else if (s.kind === 'group') {
+        if (result.cardId) boardBridge.focus('card', result.cardId)
       } else if ((s.kind === 'card' || s.kind === 'block') && result.cardId) {
         // The new Card, or the Card whose Page changed: show it, Page open.
         if (s.kind === 'card') boardBridge.focus('card', result.cardId)
@@ -238,7 +235,8 @@ function SuggestionBlockImpl({ vm, me, people, owners, cards, branchId, previewi
       <div className="qs-item__title">{title}</div>
       {vm.meta && <div className="qs-item__meta">{vm.meta}</div>}
       {s.kind === 'card' && s.new_card?.text && <p className="qs-item__excerpt">{firstLines(s.new_card.text)}</p>}
-      {s.kind === 'block' && s.block && (
+      {s.kind === 'block' && s.block?.type === 'visual' && <ShowVisual caption={s.block.title ?? ''} source={s.block.text} />}
+      {s.kind === 'block' && s.block && s.block.type !== 'visual' && (
         <>
           {s.block.action === 'replace' && s.block.base !== undefined && (
             <div className="qs-text qs-text--old" data-testid={`suggestion-old-${s.id}`}>
@@ -267,7 +265,20 @@ function SuggestionBlockImpl({ vm, me, people, owners, cards, branchId, previewi
         <p className="qs-item__note">Already in Infall — accepting attaches the existing Source.</p>
       )}
 
-      {pending && (
+      {s.kind === 'group' && (
+        <GroupReview vm={vm} cards={cards} pending={pending} busy={busy !== null} held={s.held === true} onAccept={(choice) => void accept(choice)}>
+          {s.held && (
+            <button type="button" className="q-btn q-btn--sm qs-btn" disabled={busy !== null} onClick={() => void share()}>
+              Share with the team
+            </button>
+          )}
+          <button type="button" className="q-btn q-btn--sm qs-btn" disabled={busy !== null} onClick={() => void reject()}>
+            Reject
+          </button>
+        </GroupReview>
+      )}
+
+      {pending && s.kind !== 'group' && (
         <div className="qs-item__actions">
           {!vm.stale && (
             <button type="button" className="q-btn q-btn--sm q-btn--primary qs-btn" disabled={busy !== null} onClick={() => void accept()}>

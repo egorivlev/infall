@@ -1,6 +1,7 @@
 // Where a new Card goes when a Suggestion is accepted (api.md §21, "Accepting"): next to the Card it relates to; else
 // inside the Frame it asked for, if that is still live; else beside the existing Cards. In each case on the nearest
 // spot that overlaps no live Card, when there is one near. Pure, in Board units.
+import type { FrameVM } from './types'
 import { CARD_H, CARD_W } from './types'
 
 type Rect = { x: number; y: number; w: number; h: number }
@@ -76,3 +77,74 @@ export function placeNewCard({ cards, frames, relatedTo, frame }: PlaceNewCard):
   return nearest(first, free, outsideFrames)
 }
 
+export type PlaceGroup = {
+  /** The live Cards. */
+  cards: readonly Rect[]
+  frames: readonly FrameVM[]
+  /** How many Cards are placed. */
+  count: number
+  /** The existing Frame they go in; one that is not live is the same as none. */
+  frame?: string
+  /** Create a Frame around them. */
+  newFrame: boolean
+}
+
+/**
+ * Where the checked Cards of a group go (api.md §23, "Accepting"), in a grid of `ceil(sqrt(count))` columns with the size
+ * and room of a new Card. `frame` is the Frame to create (a place beside every live Card and Frame, overlapping none),
+ * or the existing one with `grow` its new size when its free room is short: grown to the right and downward only, never
+ * smaller, never moved. With neither, the grid lies beside the live Cards and Frames. `at[i]` is the place of the i-th Card.
+ */
+export function placeGroup({ cards, frames, count, frame, newFrame }: PlaceGroup): {
+  frame?: { x: number; y: number; w: number; h: number; grow?: { w: number; h: number } }
+  at: { x: number; y: number }[]
+} {
+  const pad = NEW_CARD_GAP
+  const sx = CARD_W + NEW_CARD_GAP
+  const sy = CARD_H + NEW_CARD_GAP
+  const columns = Math.max(1, Math.ceil(Math.sqrt(count)))
+  const rows = Math.ceil(count / columns)
+  const cell = (origin: { x: number; y: number }, i: number, cols: number) => ({ x: origin.x + (i % cols) * sx, y: origin.y + Math.floor(i / cols) * sy })
+  const everything = [...cards, ...frames]
+  // Right of everything, level with the topmost of it.
+  const beside = () => ({
+    x: everything.length === 0 ? 0 : Math.max(...everything.map((r) => r.x + r.w)) + BESIDE,
+    y: everything.length === 0 ? 0 : Math.min(...everything.map((r) => r.y)),
+  })
+
+  const home = newFrame || frame === undefined ? undefined : frames.find((f) => f.id === frame)
+  if (home) {
+    const free = (r: Rect) => !cards.some((c) => clear(r, c, NEW_CARD_GAP / 2))
+    const origin = { x: home.x + pad, y: home.y + pad }
+    // The free cells of a grid of `cols` columns, row by row, as many rows as it takes; `within` the room there is.
+    const take = (cols: number, within: boolean) => {
+      const found: { x: number; y: number }[] = []
+      for (let i = 0; found.length < count; i++) {
+        const at = cell(origin, i, cols)
+        if (within && at.y + CARD_H > home.y + home.h - pad) break
+        if (free({ ...at, w: CARD_W, h: CARD_H })) found.push(at)
+        // Occupied cells are skipped. Growing, it always ends: below every live Card the cells are free.
+      }
+      return found
+    }
+    const fit = Math.max(0, Math.floor((home.w - 2 * pad + NEW_CARD_GAP) / sx))
+    if (fit > 0) {
+      const inside = take(fit, true)
+      if (inside.length === count) return { frame: { x: home.x, y: home.y, w: home.w, h: home.h }, at: inside }
+    }
+    const cols = Math.max(fit, columns)
+    const at = take(cols, false)
+    const right = Math.max(...at.map((a) => a.x + CARD_W)) + pad
+    const bottom = Math.max(...at.map((a) => a.y + CARD_H)) + pad
+    return { frame: { x: home.x, y: home.y, w: home.w, h: home.h, grow: { w: Math.max(home.w, right - home.x), h: Math.max(home.h, bottom - home.y) } }, at }
+  }
+
+  const start = beside()
+  if (newFrame) {
+    const w = 2 * pad + columns * CARD_W + (columns - 1) * NEW_CARD_GAP
+    const h = 2 * pad + rows * CARD_H + (rows - 1) * NEW_CARD_GAP
+    const origin = { x: start.x + pad, y: start.y + pad }
+    return { frame: { x: start.x, y: start.y, w, h }, at: Array.from({ length: count }, (_, i) => cell(origin, i, columns)) }
+  }
+  return { at: Array.from({ length: count }, (_, i) => cell(start, i, columns)) }
+}

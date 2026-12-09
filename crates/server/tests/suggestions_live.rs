@@ -506,3 +506,103 @@ async fn a_held_suggestion_reaches_only_its_creators_sockets_until_it_is_shared(
     assert_eq!(next_news(&mut bea).await, to_admin);
     quiet(&mut guest).await;
 }
+
+/// Stores a pending group Suggestion of the Member `by` as the tool layer would, whose
+/// Card `p` has a Page text; held for them when `held`.
+async fn store_group(w: &World, by: &str, held: bool, frame: &str) -> String {
+    use infall_server::store::{
+        GroupCard, GroupConnection, GroupEnd, SuggestedGroup, SuggestionKind, SuggestionRecord,
+        SuggestionState,
+    };
+    let me = w.app.get("/api/me", Some(by)).await.body["member"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let uuid = |s: &str| uuid::Uuid::parse_str(s).unwrap();
+    let record = SuggestionRecord {
+        id: uuid::Uuid::new_v4(),
+        branch: infall_core::BranchId(uuid(&w.main)),
+        kind: SuggestionKind::Group,
+        card: None,
+        source: None,
+        connection: None,
+        new_card: None,
+        block: None,
+        group: Some(SuggestedGroup {
+            frame: None,
+            new_frame: Some(frame.into()),
+            cards: vec![GroupCard {
+                key: "p".into(),
+                title: format!("{frame} card"),
+                summary: Some("A summary.".into()),
+                status: None,
+                text: Some("Long Page text.".into()),
+                visuals: vec![],
+            }],
+            connections: vec![GroupConnection {
+                from: GroupEnd::Key("p".into()),
+                to: GroupEnd::Card(uuid(&w.a)),
+                kind: "related".into(),
+                label: None,
+            }],
+        }),
+        reason: "A cluster.".into(),
+        created_by: infall_core::MemberId(uuid(&me)),
+        model: None,
+        created_at: START,
+        state: SuggestionState::Pending,
+        decided_by: None,
+        decided_at: None,
+        held,
+    };
+    w.app.store.insert_suggestion(&record).unwrap();
+    record.id.to_string()
+}
+
+#[tokio::test]
+async fn the_suggestions_frame_carries_the_outline() {
+    let w = world().await;
+    let mut bea = subscribed(w.addr, &w.bea, &w.main).await;
+    let mut admin = subscribed(w.addr, &w.admin, &w.main).await;
+    let mut guest = guest_subscribed(w.addr, &w.guest, &w.main).await;
+    let shared = store_group(&w, &w.admin, false, "Shared").await;
+    let held = store_group(&w, &w.bea, true, "Held").await;
+
+    // Any change sends the list: here a new Suggestion through the tool layer.
+    w.app
+        .tool_ok(
+            &w.token,
+            "suggest_source",
+            json!({ "card": w.a, "doi": "10.1/x", "reason": "Relevant." }),
+        )
+        .await;
+    let to_admin = next_news(&mut admin).await;
+    assert_eq!(to_admin, w.frame(&w.main).await);
+    let group = to_admin["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == shared)
+        .expect("the shared group is listed")
+        .clone();
+    assert!(group.get("group").is_none(), "{group}");
+    assert_eq!(
+        group["group_outline"],
+        json!({
+            "new_frame": "Shared",
+            "cards": [{ "key": "p", "title": "Shared card" }],
+            "connections": [{ "from": "p", "to": w.a, "kind": "related" }],
+        })
+    );
+    assert!(!to_admin.to_string().contains("Long Page text"));
+    assert!(!to_admin.to_string().contains(&held), "held for Bea only");
+
+    let to_bea = next_news(&mut bea).await;
+    let list = to_bea["suggestions"].as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    let theirs = list.iter().find(|s| s["id"] == held).expect("Bea's own");
+    assert_eq!(theirs["group_outline"]["cards"][0]["title"], "Held card");
+    assert!(theirs.get("group").is_none());
+    assert!(!to_bea.to_string().contains("Long Page text"));
+    quiet(&mut guest).await;
+}

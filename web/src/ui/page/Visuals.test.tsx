@@ -688,3 +688,22 @@ describe('Visuals: read-only', () => {
     expect(sourceField()).toHaveValue(SOURCE)
   })
 })
+
+describe('a Visual from a Suggestion', () => {
+  it('an_accepted_visual_is_marked_ai_generated_and_not_reviewed', () => {
+    pageStore.setState({
+      blocks: [{ ...visual('v1', 'a', '2', 'Bloch sphere of one qubit', SOURCE), ai: { model: 'claude-opus-4', pinnedBy: MEI.id, pinnedAt: 0 } }],
+    })
+    open()
+    const r = within(row('v1'))
+    expect(r.getByText('AI-generated')).toBeInTheDocument()
+    expect(r.getByText('claude-opus-4')).toBeInTheDocument()
+    expect(r.getByText('Not reviewed by a Member.')).toBeInTheDocument()
+    expect(frameOf('v1')).not.toBeNull() // still the sandboxed frame
+  })
+
+  it('a_visual_that_is_not_from_an_AI_has_no_mark', () => {
+    open()
+    expect(within(row('v1')).queryByText('AI-generated')).toBeNull()
+  })
+})

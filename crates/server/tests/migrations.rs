@@ -339,7 +339,10 @@ fn a_file_of_schema_version_8_gains_the_payload_and_held_of_suggestions() {
             text: "New\ntext".into(),
             target: Some(uuid::Uuid::new_v4()),
             base: Some("Old".into()),
+            block_type: None,
+            title: None,
         }),
+        group: None,
         reason: "r".into(),
         created_by: member,
         model: None,
@@ -641,4 +644,133 @@ fn a_file_of_the_new_layout_exports_and_imports_from_its_tables() {
         import_workspace(&broken, &dir.path().join("x").join("workspace.db")),
         Err(infall_server::local::PortError::NotAWorkspaceFile)
     );
+}
+
+fn draft_suggestion(
+    kind: infall_server::store::SuggestionKind,
+) -> infall_server::store::SuggestionRecord {
+    infall_server::store::SuggestionRecord {
+        id: uuid::Uuid::new_v4(),
+        branch: infall_core::BranchId(uuid::Uuid::new_v4()),
+        kind,
+        card: None,
+        source: None,
+        connection: None,
+        new_card: None,
+        block: None,
+        group: None,
+        reason: "r".into(),
+        created_by: infall_core::MemberId(uuid::Uuid::new_v4()),
+        model: Some("m".into()),
+        created_at: 1,
+        state: infall_server::store::SuggestionState::Pending,
+        decided_by: None,
+        decided_at: None,
+        held: false,
+    }
+}
+
+#[test]
+fn a_group_suggestion_round_trips_through_its_payload() {
+    use infall_server::store::{
+        GroupCard, GroupConnection, GroupEnd, SuggestedGroup, SuggestedVisual, SuggestionKind,
+    };
+    let store = SqliteStore::open_in_memory().unwrap();
+    let existing = uuid::Uuid::new_v4();
+    let mut s = draft_suggestion(SuggestionKind::Group);
+    s.group = Some(SuggestedGroup {
+        frame: Some(uuid::Uuid::new_v4()),
+        new_frame: None,
+        cards: vec![
+            GroupCard {
+                key: "a".into(),
+                title: "Decoherence".into(),
+                summary: Some("Loss of phase".into()),
+                status: Some("reading".into()),
+                text: Some("Text with $x^2$".into()),
+                visuals: vec![SuggestedVisual {
+                    title: Some("Bloch sphere".into()),
+                    source: "<canvas></canvas>".into(),
+                }],
+            },
+            GroupCard {
+                key: "b".into(),
+                title: "Pointer states".into(),
+                summary: None,
+                status: None,
+                text: None,
+                visuals: vec![],
+            },
+        ],
+        connections: vec![
+            GroupConnection {
+                from: GroupEnd::Key("a".into()),
+                to: GroupEnd::Key("b".into()),
+                kind: "directed".into(),
+                label: Some("selects".into()),
+            },
+            GroupConnection {
+                from: GroupEnd::Key("b".into()),
+                to: GroupEnd::Card(existing),
+                kind: "related".into(),
+                label: None,
+            },
+        ],
+    });
+    store.insert_suggestion(&s).unwrap();
+    assert_eq!(store.suggestion(s.id).unwrap(), Some(s));
+}
+
+#[test]
+fn a_visual_block_suggestion_keeps_its_type_and_caption() {
+    use infall_server::store::{BlockAction, SuggestedBlock, SuggestionKind};
+    let store = SqliteStore::open_in_memory().unwrap();
+    let mut s = draft_suggestion(SuggestionKind::Block);
+    s.card = Some(uuid::Uuid::new_v4());
+    s.block = Some(SuggestedBlock {
+        action: BlockAction::Add,
+        text: "<canvas></canvas>".into(),
+        target: None,
+        base: None,
+        block_type: Some("visual".into()),
+        title: Some("Bloch sphere".into()),
+    });
+    store.insert_suggestion(&s).unwrap();
+    assert_eq!(store.suggestion(s.id).unwrap(), Some(s));
+}
+
+#[test]
+fn a_version_9_database_is_brought_to_10_unchanged() {
+    use infall_server::store::{SuggestedCard, SuggestionKind};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("v9.sqlite");
+    let mut s = draft_suggestion(SuggestionKind::Card);
+    s.new_card = Some(SuggestedCard {
+        title: "Parisi".into(),
+        summary: None,
+        status: None,
+        frame: None,
+        text: None,
+        related_to: None,
+    });
+    drop(SqliteStore::open(&db).unwrap());
+    // Version 10 changed no table, so a version 9 file is this build's file at 9.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 9")
+        .unwrap();
+    {
+        let store = SqliteStore::open(&db).unwrap();
+        assert_eq!(version(&db), 10);
+        store.insert_suggestion(&s).unwrap();
+    }
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 9")
+        .unwrap();
+    let before = rows(&db);
+    let store = SqliteStore::open(&db).unwrap();
+    assert_eq!(version(&db), 10);
+    assert_eq!(rows(&db), before);
+    assert_eq!(store.suggestion(s.id).unwrap(), Some(s));
 }

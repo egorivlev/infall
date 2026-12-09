@@ -112,6 +112,9 @@ export const ops = {
     card: string
     text: string
     order: string
+    /** `'visual'`: a Visual Block, its `text` the source and `title` the caption. Default `'text'`. */
+    type?: 'text' | 'visual'
+    title?: string
     model: string
     pinnedBy: string
     pinnedAt: number
@@ -119,8 +122,9 @@ export const ops = {
     unreviewed?: boolean
   }): Op {
     if (input.pinnedBy === '') throw new RangeError('A pinned block needs the Member who pinned it.')
-    const fields: Fields = { card: { Ref: input.card }, type: txt('text'), order: txt(orderKey(input.order)) }
+    const fields: Fields = { card: { Ref: input.card }, type: txt(input.type ?? 'text'), order: txt(orderKey(input.order)) }
     if (input.text !== '') fields.text = txt(input.text)
+    if (input.title) fields.title = txt(input.title)
     if (input.model !== '') fields.ai_model = txt(input.model)
     fields.ai_pinned_by = txt(input.pinnedBy)
     fields.ai_pinned_at = num(input.pinnedAt)

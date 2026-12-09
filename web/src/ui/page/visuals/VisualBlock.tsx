@@ -2,6 +2,7 @@ import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from 'react
 import type { KeyboardEvent } from 'react'
 import type { BlockVM } from '../../../lib'
 import { BlockTools } from '../BlockTools'
+import { PinFoot, PinHead } from '../Pinned'
 import type { BlockHandlers, VisualResult } from '../BlockTools'
 import { VisualFrame } from './VisualFrame'
 
@@ -140,7 +141,7 @@ type Props = {
  * the move / delete controls. Memoised like a text Block.
  */
 export const VisualBlock = memo(function VisualBlock({ block, index, last, editing, canEdit, handlers }: Props) {
-  const { id, title, text } = block
+  const { id, title, text, ai } = block
   const viewRef = useRef<HTMLDivElement>(null)
   const refocus = useRef(false)
   const n = index + 1
@@ -153,17 +154,28 @@ export const VisualBlock = memo(function VisualBlock({ block, index, last, editi
   }, [editing])
 
   if (editing) {
+    const editor = (
+      <VisualEditor
+        n={n}
+        title={title}
+        source={text}
+        onFinish={(result) => {
+          refocus.current = true
+          handlers.finishVisual(id, result)
+        }}
+      />
+    )
     return (
       <div className="qp-block is-editing" data-block={id} data-testid={`block-${id}`}>
-        <VisualEditor
-          n={n}
-          title={title}
-          source={text}
-          onFinish={(result) => {
-            refocus.current = true
-            handlers.finishVisual(id, result)
-          }}
-        />
+        {ai ? (
+          // Editing keeps the marking, as for text.
+          <div className="qp-pin qp-pin--editing">
+            <PinHead ai={ai} />
+            <div className="qp-pin__editor">{editor}</div>
+          </div>
+        ) : (
+          editor
+        )}
       </div>
     )
   }
@@ -174,9 +186,7 @@ export const VisualBlock = memo(function VisualBlock({ block, index, last, editi
     handlers.edit(id)
   }
 
-  return (
-    <div className="qp-block" data-block={id} data-testid={`block-${id}`}>
-      {canEdit && <BlockTools id={id} index={index} last={last} handlers={handlers} />}
+  const visual = (
       <div
         ref={viewRef}
         className="qp-visual"
@@ -202,6 +212,21 @@ export const VisualBlock = memo(function VisualBlock({ block, index, last, editi
         </div>
         {text.trim() ? <VisualFrame source={text} title={title} /> : <p className="qp-visual__blank">This Visual has no source yet.</p>}
       </div>
+  )
+
+  return (
+    <div className="qp-block" data-block={id} data-testid={`block-${id}`}>
+      {canEdit && <BlockTools id={id} index={index} last={last} handlers={handlers} />}
+      {ai ? (
+        // Accepted from a Suggestion: AI-generated and not reviewed until a Member says so, as text is.
+        <div className="qp-pin" role="group" aria-label={`Block ${n}, AI-generated Visual`}>
+          <PinHead ai={ai} />
+          {visual}
+          <PinFoot block={id} ai={ai} canReview={canEdit} />
+        </div>
+      ) : (
+        visual
+      )}
     </div>
   )
 })

@@ -172,6 +172,8 @@ pub enum SuggestionKind {
     Card,
     /// A new text Block, or new text for one, on a Card's Page (contract §21).
     Block,
+    /// A cluster of new Cards and Connections, accepted at once (contract §23).
+    Group,
 }
 
 impl SuggestionKind {
@@ -181,6 +183,7 @@ impl SuggestionKind {
             SuggestionKind::Connection => "connection",
             SuggestionKind::Card => "card",
             SuggestionKind::Block => "block",
+            SuggestionKind::Group => "group",
         }
     }
 
@@ -190,6 +193,7 @@ impl SuggestionKind {
             "connection" => Some(SuggestionKind::Connection),
             "card" => Some(SuggestionKind::Card),
             "block" => Some(SuggestionKind::Block),
+            "group" => Some(SuggestionKind::Group),
             _ => None,
         }
     }
@@ -288,6 +292,131 @@ pub struct SuggestedBlock {
     /// Replace only: that Block's text when the Suggestion was made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// `visual` for a Visual (its source in `text`); absent: a text Block.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub block_type: Option<String>,
+    /// A Visual's caption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// A Visual a group's Card proposes (contract §23).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuggestedVisual {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// HTML/JavaScript; never run by the server.
+    pub source: String,
+}
+
+/// One new Card of a group Suggestion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupCard {
+    /// The AI's name for it inside the group.
+    pub key: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visuals: Vec<SuggestedVisual>,
+}
+
+/// One end of a group's Connection: a key of the group or a Card already on the Board.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupEnd {
+    Key(String),
+    Card(Uuid),
+}
+
+impl GroupEnd {
+    /// The end as clients see it (contract §23): the key, or the Card's id.
+    pub fn wire(&self) -> String {
+        match self {
+            GroupEnd::Key(key) => key.clone(),
+            GroupEnd::Card(id) => id.to_string(),
+        }
+    }
+}
+
+/// A Connection of a group Suggestion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroupConnection {
+    pub from: GroupEnd,
+    pub to: GroupEnd,
+    /// `related`, `directed` or `contradicts`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// A group's Connection as clients see it: each end a plain string (`GroupEnd::wire`).
+/// The stored `payload` keeps `GroupConnection`'s own shape.
+#[derive(Serialize)]
+pub struct WireConnection<'a> {
+    from: String,
+    to: String,
+    kind: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'a str>,
+}
+
+impl<'a> From<&'a GroupConnection> for WireConnection<'a> {
+    fn from(c: &'a GroupConnection) -> Self {
+        WireConnection {
+            from: c.from.wire(),
+            to: c.to.wire(),
+            kind: &c.kind,
+            label: c.label.as_deref(),
+        }
+    }
+}
+
+/// A group as clients see it in full (contract §23): as stored, with the ends of its
+/// Connections as plain strings.
+#[derive(Serialize)]
+struct WireGroup<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_frame: Option<&'a str>,
+    cards: &'a [GroupCard],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    connections: Vec<WireConnection<'a>>,
+}
+
+/// `SuggestionRecord::group` in its JSON, which only clients read.
+fn group_on_wire<S: serde::Serializer>(
+    group: &Option<SuggestedGroup>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    group
+        .as_ref()
+        .map(|g| WireGroup {
+            frame: g.frame,
+            new_frame: g.new_frame.as_deref(),
+            cards: &g.cards,
+            connections: g.connections.iter().map(WireConnection::from).collect(),
+        })
+        .serialize(s)
+}
+
+/// What a Suggestion of kind `group` proposes (contract §23); this is its `payload`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SuggestedGroup {
+    /// A live Frame the new Cards go inside, by id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<Uuid>,
+    /// The title of a Frame to create around them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_frame: Option<String>,
+    pub cards: Vec<GroupCard>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<GroupConnection>,
 }
 
 /// A stored Suggestion (contract §12, §21); this is also its JSON shape.
@@ -307,6 +436,12 @@ pub struct SuggestionRecord {
     pub new_card: Option<SuggestedCard>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block: Option<SuggestedBlock>,
+    /// Stored as `SuggestedGroup`'s own JSON (`payload`); sent to clients by `group_on_wire`.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "group_on_wire"
+    )]
+    pub group: Option<SuggestedGroup>,
     pub reason: String,
     /// The Member whose access token proposed it.
     pub created_by: MemberId,
@@ -596,7 +731,7 @@ fn unsupported() -> StoreError {
 // ---------------------------------------------------------------- SQLite
 
 /// The schema version this binary writes; kept in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE members (
@@ -821,6 +956,9 @@ const MIGRATIONS: &[Step] = &[
     Step::Sql(SCHEMA_V8),
     // Version 9: M20, Suggestions of new Cards and of Page text; M21, held Suggestions.
     Step::Sql(SCHEMA_V9),
+    // Version 10: M22, group Suggestions and suggested Visuals live in `payload`; no table
+    // changes, the version only keeps older builds from opening what they cannot read.
+    Step::Sql(""),
 ];
 
 /// The SQLite store: one connection behind a mutex.
@@ -1314,10 +1452,11 @@ fn suggestion_row(r: &Row<'_>) -> rusqlite::Result<SuggestionRecord> {
         _ => None,
     };
     let payload: Option<String> = r.get(20)?;
-    let (new_card, block) = match (kind, payload.as_deref()) {
-        (SuggestionKind::Card, Some(json)) => (Some(payload_of(json)?), None),
-        (SuggestionKind::Block, Some(json)) => (None, Some(payload_of(json)?)),
-        _ => (None, None),
+    let (new_card, block, group) = match (kind, payload.as_deref()) {
+        (SuggestionKind::Card, Some(json)) => (Some(payload_of(json)?), None, None),
+        (SuggestionKind::Block, Some(json)) => (None, Some(payload_of(json)?), None),
+        (SuggestionKind::Group, Some(json)) => (None, None, Some(payload_of(json)?)),
+        _ => (None, None, None),
     };
     Ok(SuggestionRecord {
         id: parse_uuid(&r.get::<_, String>(0)?)?,
@@ -1328,6 +1467,7 @@ fn suggestion_row(r: &Row<'_>) -> rusqlite::Result<SuggestionRecord> {
         connection,
         new_card,
         block,
+        group,
         reason: r.get(13)?,
         created_by: MemberId(parse_uuid(&r.get::<_, String>(14)?)?),
         model: r.get(15)?,
@@ -1346,14 +1486,16 @@ fn payload_of<T: serde::de::DeserializeOwned>(json: &str) -> rusqlite::Result<T>
     })
 }
 
-/// The `payload` column of a Suggestion to store: the JSON of `new_card` or `block`.
+/// The `payload` column of a Suggestion to store, by its kind: the JSON of `new_card`,
+/// `block` or `group`; none for a Source or Connection, which keep their columns.
 fn payload_json(s: &SuggestionRecord) -> StoreResult<Option<String>> {
-    let json = match (&s.new_card, &s.block) {
-        (Some(card), _) => serde_json::to_string(card),
-        (None, Some(block)) => serde_json::to_string(block),
-        (None, None) => return Ok(None),
+    let json = match s.kind {
+        SuggestionKind::Card => s.new_card.as_ref().map(serde_json::to_string),
+        SuggestionKind::Block => s.block.as_ref().map(serde_json::to_string),
+        SuggestionKind::Group => s.group.as_ref().map(serde_json::to_string),
+        SuggestionKind::Source | SuggestionKind::Connection => None,
     };
-    json.map(Some)
+    json.transpose()
         .map_err(|e| StoreError::Backend(format!("a Suggestion could not be written: {e}")))
 }
 

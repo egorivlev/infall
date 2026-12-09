@@ -1483,3 +1483,330 @@ async fn card_and_block_suggestions_survive_a_restart() {
         .await;
     assert_eq!(again["id"], list[0]["id"]);
 }
+
+// ---------------------------------------------------------------- groups (contract §23)
+
+impl World {
+    /// Stores a pending group Suggestion as the tool layer would: Cards `p` and `q` in a new
+    /// Frame, `p → q`, and `q` related to Card A. Made by the Member `by`, held for them
+    /// when `held`.
+    fn store_group(&self, by: &str, held: bool) -> String {
+        use infall_server::store::{
+            GroupCard, GroupConnection, GroupEnd, SuggestedGroup, SuggestedVisual, SuggestionKind,
+            SuggestionRecord, SuggestionState,
+        };
+        let uuid = |s: &str| uuid::Uuid::parse_str(s).unwrap();
+        let record = SuggestionRecord {
+            id: uuid::Uuid::new_v4(),
+            branch: infall_core::BranchId(uuid(&self.main)),
+            kind: SuggestionKind::Group,
+            card: None,
+            source: None,
+            connection: None,
+            new_card: None,
+            block: None,
+            group: Some(SuggestedGroup {
+                frame: None,
+                new_frame: Some("Decoherence".into()),
+                cards: vec![
+                    GroupCard {
+                        key: "p".into(),
+                        title: "Pointer states".into(),
+                        summary: Some("What survives.".into()),
+                        status: Some("reading".into()),
+                        text: Some("Einselection picks them.".into()),
+                        visuals: vec![SuggestedVisual {
+                            title: Some("Bloch sphere".into()),
+                            source: "<canvas></canvas>".into(),
+                        }],
+                    },
+                    GroupCard {
+                        key: "q".into(),
+                        title: "Quantum Darwinism".into(),
+                        summary: None,
+                        status: None,
+                        text: Some("Records spread.".into()),
+                        visuals: vec![],
+                    },
+                ],
+                connections: vec![
+                    GroupConnection {
+                        from: GroupEnd::Key("p".into()),
+                        to: GroupEnd::Key("q".into()),
+                        kind: "directed".into(),
+                        label: Some("leads to".into()),
+                    },
+                    GroupConnection {
+                        from: GroupEnd::Key("q".into()),
+                        to: GroupEnd::Card(uuid(&self.a)),
+                        kind: "related".into(),
+                        label: None,
+                    },
+                ],
+            }),
+            reason: "A cluster.".into(),
+            created_by: infall_core::MemberId(uuid(by)),
+            model: None,
+            created_at: START,
+            state: SuggestionState::Pending,
+            decided_by: None,
+            decided_at: None,
+            held,
+        };
+        self.app.store.insert_suggestion(&record).unwrap();
+        record.id.to_string()
+    }
+
+    async fn get_one(&self, cookie: &str, id: &str) -> Res {
+        self.app
+            .get(&format!("/api/suggestions/{id}"), Some(cookie))
+            .await
+    }
+
+    /// The ops that accept Card `p` of `store_group`, with its text Block.
+    fn group_card_ops(&self, card: &str) -> Vec<Value> {
+        vec![
+            create(
+                card,
+                "Card",
+                json!({ "title": { "Text": "Pointer states" }, "x": { "Float": 0.0 },
+                        "y": { "Float": 0.0 } }),
+            ),
+            create(
+                &new_id(),
+                "Block",
+                json!({ "card": { "Ref": card }, "type": { "Text": "text" },
+                        "order": { "Text": "a" }, "text": { "Text": "Einselection picks them." } }),
+            ),
+        ]
+    }
+}
+
+#[tokio::test]
+async fn a_group_is_listed_as_an_outline_and_read_in_full_by_id() {
+    for store in stores() {
+        let w = world_on(store).await;
+        let id = w.store_group(&w.admin_id, false);
+
+        let listed = w.list().await;
+        let item = listed.iter().find(|s| s["id"] == id).expect("listed");
+        assert_eq!(item["kind"], "group");
+        assert!(item.get("group").is_none(), "{item}");
+        assert_eq!(
+            item["group_outline"],
+            json!({
+                "new_frame": "Decoherence",
+                "cards": [
+                    { "key": "p", "title": "Pointer states", "status": "reading" },
+                    { "key": "q", "title": "Quantum Darwinism" },
+                ],
+                "connections": [
+                    { "from": "p", "to": "q", "kind": "directed", "label": "leads to" },
+                    { "from": "q", "to": w.a, "kind": "related" },
+                ],
+            })
+        );
+        assert!(!item.to_string().contains("Einselection"));
+        assert!(!item.to_string().contains("canvas"));
+
+        let res = w.get_one(&w.bea, &id).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+        let full = &res.body["suggestion"];
+        assert_eq!(full["id"], id);
+        assert!(full.get("group_outline").is_none());
+        assert_eq!(
+            full["group"]["cards"][0]["text"],
+            "Einselection picks them."
+        );
+        assert_eq!(full["group"]["cards"][0]["summary"], "What survives.");
+        assert_eq!(
+            full["group"]["cards"][0]["visuals"],
+            json!([{ "title": "Bloch sphere", "source": "<canvas></canvas>" }])
+        );
+        assert_eq!(full["group"]["connections"][0]["from"], "p");
+        assert_eq!(full["group"]["connections"][1]["to"], w.a);
+
+        // Other kinds come in full, by id as in the list.
+        let source = w.suggest_source("10.1/x").await;
+        let res = w.get_one(&w.admin, &source).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+        let listed = w.list().await;
+        let item = listed.iter().find(|s| s["id"] == source).unwrap();
+        assert_eq!(&res.body["suggestion"], item);
+
+        for unknown in [new_id(), "nope".to_string()] {
+            let res = w.get_one(&w.admin, &unknown).await;
+            assert_eq!(res.status, StatusCode::NOT_FOUND, "{unknown}");
+        }
+        for (who, status) in [
+            (Some(w.guest.as_str()), StatusCode::FORBIDDEN),
+            (None, StatusCode::UNAUTHORIZED),
+        ] {
+            let res = w.app.get(&format!("/api/suggestions/{id}"), who).await;
+            assert_eq!(res.status, status);
+            assert!(!res.text.contains("Pointer"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_group_accept_takes_up_to_200_ops() {
+    let w = world().await;
+    let id = w.store_group(&w.admin_id, false);
+    let stored = w.app.workspace_bytes();
+
+    let too_many: Vec<Value> = (0..201)
+        .map(|i| create_card(&new_id(), &format!("c{i}")))
+        .collect();
+    let res = w
+        .act(&w.bea, &id, "accept", json!({ "ops": too_many }))
+        .await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.text);
+    assert_eq!(res.code(), "bad_request");
+    assert_eq!(w.app.workspace_bytes(), stored);
+    assert_eq!(w.state_of(&id).await, "pending");
+
+    // 150 ops in a body over the usual 1 MiB: twenty Blocks of 60 000 characters.
+    let mut ops: Vec<Value> = (0..130)
+        .map(|i| create_card(&new_id(), &format!("c{i}")))
+        .collect();
+    ops.extend((0..20).map(|i| {
+        create(
+            &new_id(),
+            "Block",
+            json!({ "card": { "Ref": w.a }, "type": { "Text": "text" },
+                    "order": { "Text": format!("b{i:02}") }, "text": { "Text": "x".repeat(60_000) } }),
+        )
+    }));
+    let body = json!({ "ops": ops });
+    assert!(body.to_string().len() > 1024 * 1024);
+    let res = w.act(&w.bea, &id, "accept", body).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+    assert_eq!(res.body["changes"].as_array().unwrap().len(), 150);
+    assert_eq!(res.body["suggestion"]["state"], "accepted");
+
+    // Other kinds still take at most 20.
+    let card = w
+        .suggest("suggest_card", json!({ "title": "Lone", "reason": "r" }))
+        .await;
+    let many: Vec<Value> = (0..21)
+        .map(|i| create_card(&new_id(), &format!("d{i}")))
+        .collect();
+    let res = w.act(&w.bea, &card, "accept", json!({ "ops": many })).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.text);
+    assert_eq!(w.state_of(&card).await, "pending");
+}
+
+#[tokio::test]
+async fn a_group_accept_referring_to_a_removed_card_is_stale() {
+    for store in stores() {
+        let w = world_on(store).await;
+        let id = w.store_group(&w.admin_id, false);
+        // Card A, which `q` is to be related to, is removed after the proposal.
+        w.app.ops(&w.admin, &w.main, json!([delete_op(&w.a)])).await;
+        let stored = w.app.workspace_bytes();
+        let seq = w.board().await["seq"].clone();
+
+        let q = new_id();
+        let connection = create(
+            &new_id(),
+            "Connection",
+            json!({ "from": { "Ref": q }, "to": { "Ref": w.a }, "kind": { "Text": "related" } }),
+        );
+        let set_on_gone =
+            json!({ "Set": { "entity": w.a, "field": "title", "value": { "Text": "Back" } } });
+        for last in [connection, set_on_gone] {
+            let mut ops = w.group_card_ops(&new_id());
+            ops.push(create_card(&q, "Quantum Darwinism"));
+            ops.push(last);
+            let res = w.act(&w.bea, &id, "accept", json!({ "ops": ops })).await;
+            assert_eq!(res.status, StatusCode::CONFLICT, "{}", res.text);
+            assert_eq!(res.code(), "stale");
+        }
+        assert_eq!(w.app.workspace_bytes(), stored, "nothing was applied");
+        assert_eq!(w.board().await["seq"], seq);
+        assert_eq!(w.state_of(&id).await, "pending");
+
+        // Leaving that Connection out, the rest is accepted.
+        let mut ops = w.group_card_ops(&new_id());
+        ops.push(create_card(&q, "Quantum Darwinism"));
+        let res = w.act(&w.bea, &id, "accept", json!({ "ops": ops })).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+    }
+}
+
+#[tokio::test]
+async fn a_group_accept_may_leave_parts_out() {
+    let w = world().await;
+    let id = w.store_group(&w.admin_id, false);
+    // Only Card `p`: `q` and both Connections are left out.
+    let res = w
+        .act(
+            &w.bea,
+            &id,
+            "accept",
+            json!({ "ops": w.group_card_ops(&new_id()) }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+    assert_eq!(res.body["changes"].as_array().unwrap().len(), 2);
+    let suggestion = &res.body["suggestion"];
+    assert_eq!(suggestion["state"], "accepted");
+    assert_eq!(suggestion["decided_by"], w.bea_id);
+    // The answer carries the Suggestion in full, each end a plain string.
+    assert_eq!(suggestion["group"]["connections"][1]["from"], "q");
+    assert_eq!(suggestion["group"]["connections"][1]["to"], w.a);
+    assert_eq!(w.state_of(&id).await, "accepted");
+}
+
+#[tokio::test]
+async fn a_held_group_is_seen_only_by_its_creator() {
+    let w = world().await;
+    let id = w.store_group(&w.bea_id, true);
+
+    let res = w
+        .app
+        .get(&format!("/api/suggestions?branch={}", w.main), Some(&w.bea))
+        .await;
+    let theirs = res.body["suggestions"].as_array().unwrap();
+    assert_eq!(theirs.len(), 1);
+    assert_eq!(theirs[0]["id"], id);
+    assert_eq!(theirs[0]["held"], true);
+    assert_eq!(theirs[0]["group_outline"]["cards"][1]["key"], "q");
+    let res = w.get_one(&w.bea, &id).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+    assert_eq!(res.body["suggestion"]["held"], true);
+    assert_eq!(
+        res.body["suggestion"]["group"]["cards"][1]["text"],
+        "Records spread."
+    );
+
+    // For the Admin it does not exist.
+    assert!(w.list().await.is_empty());
+    let res = w.get_one(&w.admin, &id).await;
+    assert_eq!(
+        (res.status, res.code()),
+        (StatusCode::NOT_FOUND, "not_found")
+    );
+    assert!(!res.text.contains("Pointer"));
+    let res = w
+        .act(
+            &w.admin,
+            &id,
+            "accept",
+            json!({ "ops": w.group_card_ops(&new_id()) }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND);
+
+    // Its creator accepts it.
+    let res = w
+        .act(
+            &w.bea,
+            &id,
+            "accept",
+            json!({ "ops": w.group_card_ops(&new_id()) }),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+}

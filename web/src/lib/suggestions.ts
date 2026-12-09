@@ -8,11 +8,11 @@ import { sync } from './board-sync'
 import { ApiError, request } from './http'
 import { newId, ops } from './ops'
 import { orderBetween } from './order'
-import { placeNewCard } from './place-card'
+import { placeGroup, placeNewCard } from './place-card'
 import { sessionStore } from './session-store'
 import { findSourceIn, normalizeDoi, normalizeUrl } from './sources'
 import { undoFor } from './undo-store'
-import type { BlockVM, CardVM, Change, FrameVM, Member, Op, SourceVM, Status, Suggestion, SuggestionVM } from './types'
+import type { BlockVM, CardVM, Change, FrameVM, GroupFull, Member, Op, SourceVM, Status, Suggestion, SuggestionVM } from './types'
 
 /** What a Suggestion is read against: the live Cards and Sources of the open Branch, and its name. */
 export type SuggestionWorld = {
@@ -96,6 +96,8 @@ function blockStale(s: Suggestion, live: Map<string, CardVM>, world: SuggestionW
   return target.type !== 'text' || target.text !== (b.base ?? '') ? CHANGED : null
 }
 
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+
 function resolve(s: Suggestion, world: SuggestionWorld, live: Map<string, CardVM>): SuggestionVM {
   const titleOf = (id: string) => {
     const card = live.get(id)
@@ -107,7 +109,7 @@ function resolve(s: Suggestion, world: SuggestionWorld, live: Map<string, CardVM
     const related = n.related_to
     const frame = n.frame === undefined ? undefined : world.frames?.find((f) => f.id === n.frame)
     const stale = related !== undefined && !live.has(related)
-    const where = frame ? (frame.title.trim() === '' ? 'in a Frame' : `in Frame ${frame.title}`) : ''
+    const where = frame ? (frame.title.trim() === '' ? 'in a Frame' : `in Frame "${frame.title}"`) : ''
     const vm: SuggestionVM = {
       suggestion: s,
       title: n.title.trim() || 'Untitled',
@@ -126,12 +128,30 @@ function resolve(s: Suggestion, world: SuggestionWorld, live: Map<string, CardVM
     const base = {
       suggestion: s,
       title: titleOf(card),
-      meta: b.action === 'replace' ? 'Replaces text on the Page' : 'Adds text to the Page',
+      meta: b.action === 'replace' ? 'Replaces text on the Page' : b.type === 'visual' ? 'Adds a Visual to the Page' : 'Adds text to the Page',
       target: `for Card: ${titleOf(card)}`,
       cards: live.has(card) ? [card] : [],
     }
     const why = blockStale(s, live, world)
     return why ? { ...base, stale: true, staleReason: why } : { ...base, stale: false }
+  }
+  if (s.kind === 'group') {
+    const g = s.group ?? s.group_outline ?? { cards: [], connections: [] }
+    const keys = new Set(g.cards.map((c) => c.key))
+    const frame = g.frame === undefined ? undefined : world.frames?.find((f) => f.id === g.frame)
+    const where = g.new_frame !== undefined ? `in new Frame "${g.new_frame}"` : frame ? (frame.title.trim() === '' ? 'in a Frame' : `in Frame "${frame.title}"`) : ''
+    const ends = g.connections.flatMap((c) => [c.from, c.to]).filter((id) => !keys.has(id) && live.has(id))
+    const vm: SuggestionVM = {
+      suggestion: s,
+      title: `Group: ${plural(g.cards.length, 'Card')}, ${plural(g.connections.length, 'Connection')}`,
+      meta: where,
+      target: `Board: ${world.branchName}`,
+      cards: [...new Set(ends)],
+      // Parts of a group can always be left out, so what has gone does not make the whole of it stale.
+      stale: false,
+    }
+    if (frame) vm.frame = frame.title
+    return vm
   }
   if (s.kind === 'connection') {
     const c = s.connection ?? { from: '', to: '', kind: 'related' as const }
@@ -195,10 +215,12 @@ export function toSuggestionVMs(list: readonly Suggestion[], world: SuggestionWo
  * Branch already has that Source, or the Connection; for a new Card, the Card with its first text and its Connection;
  * for Page text, a new text Block or the new text of one. `sourceId` / `cardId` say what the UI can show afterwards
  * (`cardId`: the new Card, or the Card whose Page changed). Card and block Suggestions need `ctx`: where the Cards are,
- * which Blocks the Page has, who accepts and when.
+ * which Blocks the Page has, who accepts and when. A group (api.md §23) needs `ctx`, the Suggestion in full (`group`, as
+ * `full` fetches it) and `choice`, the parts left in.
  */
-export function acceptOps(vm: SuggestionVM, ctx?: AcceptContext): { ops: Op[]; sourceId?: string; cardId?: string } {
+export function acceptOps(vm: SuggestionVM, ctx?: AcceptContext, choice?: GroupChoice): { ops: Op[]; sourceId?: string; cardId?: string } {
   const s = vm.suggestion
+  if (s.kind === 'group') return acceptGroup(s, needed(ctx), choice)
   if (s.kind === 'card') return acceptCard(s, needed(ctx))
   if (s.kind === 'block') return acceptBlock(s, needed(ctx))
   if (s.kind === 'connection') {
@@ -257,7 +279,103 @@ function acceptBlock(s: Suggestion, ctx: AcceptContext): { ops: Op[]; cardId: st
   // Right after the Block it asked for; at the end of the Page when there is none or it has gone.
   const i = b.target === undefined ? -1 : page.findIndex((x) => x.id === b.target)
   const order = i >= 0 ? orderBetween(page[i]!.order, page[i + 1]?.order) : orderBetween(page.at(-1)?.order)
-  return { ops: [ops.pinBlock({ card, text: b.text, order, unreviewed: true, ...marks(s, ctx) })], cardId: card }
+  const visual = b.type === 'visual' ? { type: 'visual' as const, title: b.title } : {}
+  return { ops: [ops.pinBlock({ card, text: b.text, order, unreviewed: true, ...visual, ...marks(s, ctx) })], cardId: card }
+}
+
+/** The parts of a group a Member has left in: Cards by their `key`, Connections by their index in the group. */
+export type GroupChoice = { cards: ReadonlySet<string>; connections: ReadonlySet<number> }
+
+const TAKEN = 'A Card with this title is on the Board now.'
+const REMOVED = 'That Card was removed.'
+const sameTitle = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase()
+
+/**
+ * What the review of a group starts from (api.md §23, "Accepting"): everything checked except a Card whose title is now
+ * that of a live Card (`taken`, key → why), a Connection to a live Card that has gone (`unavailable`, index → why;
+ * it can never be checked), and a Connection whose new Card is unchecked.
+ */
+export function groupStart(
+  full: GroupFull,
+  world: SuggestionWorld,
+): { choice: GroupChoice; unavailable: ReadonlyMap<number, string>; taken: ReadonlyMap<string, string> } {
+  const taken = new Map<string, string>()
+  for (const c of full.cards) if (world.cards.some((live) => sameTitle(live.title, c.title))) taken.set(c.key, TAKEN)
+  const keys = new Set(full.cards.map((c) => c.key))
+  const unavailable = new Map<number, string>()
+  full.connections.forEach((c, i) => {
+    if ([c.from, c.to].some((end) => !keys.has(end) && !world.cards.some((live) => live.id === end))) unavailable.set(i, REMOVED)
+  })
+  const cards = new Set(full.cards.filter((c) => !taken.has(c.key)).map((c) => c.key))
+  const choice = { cards, connections: new Set<number>() }
+  full.connections.forEach((_, i) => {
+    if (canCheckConnection(choice, full, i, unavailable)) choice.connections.add(i)
+  })
+  return { choice, unavailable, taken }
+}
+
+/** Checks or unchecks a Card of a group; unchecking it unchecks its Connections, and checking it does not check them again. */
+export function toggleCard(choice: GroupChoice, full: GroupFull, key: string): GroupChoice {
+  const cards = new Set(choice.cards)
+  if (!cards.delete(key)) return { cards: cards.add(key), connections: choice.connections }
+  const connections = new Set([...choice.connections].filter((i) => ![full.connections[i]?.from, full.connections[i]?.to].includes(key)))
+  return { cards, connections }
+}
+
+/** Whether a Connection of a group can be checked: it is not `unavailable` and every new Card it joins is checked. */
+export function canCheckConnection(choice: GroupChoice, full: GroupFull, index: number, unavailable: ReadonlyMap<number, string>): boolean {
+  const c = full.connections[index]
+  if (!c || unavailable.has(index)) return false
+  const keys = new Set(full.cards.map((card) => card.key))
+  return [c.from, c.to].every((end) => !keys.has(end) || choice.cards.has(end))
+}
+
+// The ops of a group, in the order the server needs: the Frame, then each Card with its Blocks, then the Connections.
+function acceptGroup(s: Suggestion, ctx: AcceptContext, choice: GroupChoice | undefined): { ops: Op[]; cardId?: string } {
+  const g = s.group
+  if (!g) throw new ApiError(400, 'bad_request', 'The whole of the group is needed to accept it.')
+  if (!choice) throw new ApiError(400, 'bad_request', 'The parts to accept are needed to accept a group.')
+  const { world } = ctx
+  // A title that became taken since the review opened: the Card is left out, and its Connections with it.
+  const cards = g.cards.filter((c) => choice.cards.has(c.key) && !world.cards.some((live) => sameTitle(live.title, c.title)))
+  if (cards.length === 0) return { ops: [] }
+  const place = placeGroup({
+    cards: world.cards,
+    frames: world.frames ?? [],
+    count: cards.length,
+    frame: g.frame,
+    newFrame: g.new_frame !== undefined,
+  })
+  const made: Op[] = []
+  if (place.frame) {
+    const { x, y, w, h, grow } = place.frame
+    if (g.new_frame !== undefined) made.push(ops.createFrame({ x, y, w, h, title: g.new_frame }))
+    else if (grow && g.frame !== undefined) made.push(...ops.resize(g.frame, grow.w, grow.h))
+  }
+  const ids = new Map<string, string>()
+  cards.forEach((c, i) => {
+    const id = newId()
+    ids.set(c.key, id)
+    const at = place.at[i]!
+    made.push(ops.createCard({ id, x: at.x, y: at.y, title: c.title, summary: c.summary, status: c.status ?? 'idea' }))
+    let last: string | undefined
+    const block = (text: string, extra: { type: 'visual'; title?: string } | object) => {
+      last = orderBetween(last)
+      made.push(ops.pinBlock({ card: id, text, order: last, unreviewed: true, ...extra, ...marks(s, ctx) }))
+    }
+    if (c.text !== undefined && c.text !== '') block(c.text, {})
+    for (const v of c.visuals ?? []) block(v.source, { type: 'visual', title: v.title })
+  })
+  const live = new Set(world.cards.map((c) => c.id))
+  const end = (key: string) => ids.get(key) ?? (g.cards.some((c) => c.key === key) ? undefined : live.has(key) ? key : undefined)
+  g.connections.forEach((c, i) => {
+    if (!choice.connections.has(i)) return
+    const from = end(c.from)
+    const to = end(c.to)
+    // Left out: one end is a Card left out or one that has gone.
+    if (from !== undefined && to !== undefined) made.push(ops.createConnection({ from, to, kind: c.kind ?? 'related', label: c.label?.trim() }))
+  })
+  return { ops: made, cardId: ids.get(cards[0]!.key) }
 }
 
 type Edit = (list: Suggestion[]) => Suggestion[]
@@ -313,17 +431,25 @@ export function createSuggestions(boardSync: BoardSync) {
   }
 
   function forget() {
+    wholes = new Map()
     confirmed = NO_SUGGESTIONS
     pending = []
     publish()
   }
 
   function setList(list: Suggestion[]) {
+    const before = new Map(confirmed.map((s) => [s.id, JSON.stringify(s)]))
+    for (const s of list) if (before.get(s.id) !== JSON.stringify(s)) wholes.delete(s.id)
+    for (const id of wholes.keys()) if (!list.some((s) => s.id === id)) wholes.delete(id)
     confirmed = [...list]
     publish()
   }
 
+  // M22: Suggestions fetched in full, by id; one is dropped when the list or a decision changes it.
+  let wholes = new Map<string, Promise<Suggestion>>()
+
   function upsert(s: Suggestion) {
+    wholes.delete(s.id)
     confirmed = confirmed.some((x) => x.id === s.id) ? confirmed.map((x) => (x.id === s.id ? s : x)) : [...confirmed, s]
   }
 
@@ -371,16 +497,46 @@ export function createSuggestions(boardSync: BoardSync) {
     }
   }
 
+  // One Suggestion in full (api.md §23): the list carries a group's outline only.
+  function full(id: string): Promise<Suggestion> {
+    member('read')
+    const known = wholes.get(id)
+    if (known) return known
+    const owner = self()?.id
+    const fetched = request<{ suggestion: Suggestion }>('GET', `/api/suggestions/${encodeURIComponent(id)}`).then(({ suggestion }) => suggestion)
+    wholes.set(id, fetched)
+    // A failure is not kept; neither is an answer that arrived after the session changed hands.
+    fetched.then(
+      () => {
+        if (self()?.id !== owner && wholes.get(id) === fetched) wholes.delete(id)
+      },
+      () => {
+        if (wholes.get(id) === fetched) wholes.delete(id)
+      },
+    )
+    return fetched
+  }
+
   const api = {
     reload,
-    async accept(id: string): Promise<{ sourceId?: string; cardId?: string }> {
+    full,
+    async accept(id: string, choice?: GroupChoice): Promise<{ sourceId?: string; cardId?: string }> {
       const me = member('accept')
       const at = open()
-      const vm = visible(id)
+      let vm = visible(id)
       if (vm.suggestion.state !== 'pending') throw decided()
       if (vm.stale) throw new ApiError(400, 'stale', vm.staleReason ?? 'A Card this Suggestion needs is no longer on this Branch.')
+      if (vm.suggestion.kind === 'group') {
+        if (!choice) throw new ApiError(400, 'bad_request', 'The parts to accept are needed to accept a group.')
+        const whole = await full(id)
+        // What it became while it was fetched.
+        vm = visible(id)
+        if (vm.suggestion.state !== 'pending') throw decided()
+        vm = { ...vm, suggestion: whole }
+      }
       const now = Date.now()
-      const { ops: toSend, ...made } = acceptOps(vm, { world: worldNow(), me: me.id, now })
+      const { ops: toSend, ...made } = acceptOps(vm, { world: worldNow(), me: me.id, now }, choice)
+      if (toSend.length === 0) throw new ApiError(400, 'bad_request', 'Nothing is checked.')
       await decide(
         change(id, (s) => ({ ...s, state: 'accepted', decided_by: me.id, decided_at: now })),
         () => request<Answer & { seq: number; changes: Change[] }>('POST', path(id, 'accept'), { ops: toSend }),
@@ -462,7 +618,7 @@ export function createSuggestions(boardSync: BoardSync) {
 
 const own = createSuggestions(sync)
 
-export const suggestions = { reload: own.reload, accept: own.accept, reject: own.reject, reopen: own.reopen, share: own.share }
+export const suggestions = { reload: own.reload, full: own.full, accept: own.accept, reject: own.reject, reopen: own.reopen, share: own.share }
 
 export function useSuggestions(): SuggestionVM[] {
   return useStore(own.internal.store, (s) => s.items)

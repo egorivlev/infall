@@ -15,17 +15,20 @@ use axum::response::{IntoResponse, Response};
 use infall_core::{Board, BranchId, MemberId, Workspace};
 use serde_json::{Map, Value, json};
 
-use crate::app::{BODY_LIMIT, Shared, blocking};
+use crate::app::{MCP_BODY_LIMIT, Shared, blocking};
 use crate::auth::origin_allowed;
 use crate::error::ApiError;
-use crate::suggestions::{self, BlockInput, CardInput, ConnectionInput, SourceInput};
+use crate::suggestions::{
+    self, BlockInput, CardInput, ConnectionInput, GroupCardInput, GroupConnectionInput, GroupInput,
+    SourceInput, VisualInput,
+};
 use crate::tokens::bearer_member;
 use crate::tools::{self, shown};
 
 /// Protocol versions this server speaks, newest first.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Infall is a shared research workspace: a team maps a topic as Cards on a Board, each with a Page of notes, attached Sources and Connections to other Cards, on one or more Branches. These tools read that Workspace; the only change you can make is to propose a Suggestion (a Source for a Card, a Connection between two Cards, a new Card, or text for a Card's Page), which is added only if a Member reviews and accepts it.";
+const INSTRUCTIONS: &str = "Infall is a shared research workspace: a team maps a topic as Cards on a Board, each with a Page of notes, attached Sources and Connections to other Cards, on one or more Branches. These tools read that Workspace; the only change you can make is to propose a Suggestion (a Source for a Card, a Connection between two Cards, a new Card, text for a Card's Page, or a group of Cards and Visuals), which is added only if a Member reviews and accepts it.";
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -108,14 +111,14 @@ pub async fn post(State(st): State<Shared>, req: Request) -> Response {
     if !st.tool_rate.allow(who.token, st.clock.now()) {
         return ApiError::TooManyRequests.into_response();
     }
-    let bytes = match axum::body::to_bytes(Body::new(body), BODY_LIMIT).await {
+    let bytes = match axum::body::to_bytes(Body::new(body), MCP_BODY_LIMIT).await {
         Ok(b) => b,
         Err(_) => {
             return rpc_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 &Value::Null,
                 INVALID_REQUEST,
-                "The request body is larger than 1 MB or could not be read.",
+                "The request body is larger than 4 MiB or could not be read.",
             );
         }
     };
@@ -246,7 +249,21 @@ fn schema(properties: Value, required: &[&str]) -> Value {
     })
 }
 
-/// The ten tools as `tools/list` gives them.
+/// The schema of a Visual: an optional caption and its source (contract §23).
+fn visual_schema(description: &str) -> Value {
+    json!({
+        "type": "object",
+        "description": description,
+        "properties": {
+            "title": { "type": "string", "maxLength": 500, "description": "The caption of the Visual, one line." },
+            "source": { "type": "string", "minLength": 1, "maxLength": 50000, "description": "The HTML/JavaScript of the Visual, at most 50,000 characters. It runs in a sandbox with no network: load nothing from outside." },
+        },
+        "required": ["source"],
+        "additionalProperties": false,
+    })
+}
+
+/// The eleven tools as `tools/list` gives them.
 pub fn definitions() -> Value {
     let branch = json!({ "type": "string", "description": BRANCH_ARG });
     let read_only = json!({ "readOnlyHint": true });
@@ -308,7 +325,7 @@ pub fn definitions() -> Value {
         {
             "name": "list_suggestions",
             "title": "List pending Suggestions",
-            "description": format!("Lists the Suggestions on a Branch that are waiting for a Member's review, as a JSON array of {{ id, kind, summary, reason }} (`kind` is source, connection, card or block). Check this before suggesting something, so you do not repeat what is already waiting. {DATA_NOTE}"),
+            "description": format!("Lists the Suggestions on a Branch that are waiting for a Member's review, as a JSON array of {{ id, kind, summary, reason }} (`kind` is source, connection, card, block or group). Check this before suggesting something, so you do not repeat what is already waiting. {DATA_NOTE}"),
             "inputSchema": schema(json!({ "branch": branch }), &[]),
             "annotations": read_only,
         },
@@ -347,7 +364,7 @@ pub fn definitions() -> Value {
         {
             "name": "suggest_card",
             "title": "Suggest a new Card",
-            "description": "Proposes a new Card for the Board: a topic, question, finding or idea that the map is missing. This does NOT add anything to the Board: it creates a Suggestion that a Member of the team reviews and accepts or rejects, so nothing changes until a Member accepts it. Check list_cards first: a Card with the same title must not exist already (the call fails if one does; then propose Page text, a Source or a Connection for that Card instead). Give a `title`; if you can, a one-line `summary`, a `status`, the `frame` it belongs in (the title of a Frame, as list_cards gives it), a first `text` for its Page — Markdown with TeX math ($…$ inline, $$…$$ displayed) — and `related_to`, the id of the Card it follows from, which places it next to that Card and connects the two. Give a concrete `reason`: why this Card belongs on the Board. Returns { id, state: \"pending\", note }. If a Suggestion of a Card with the same title is already waiting, that one is returned.",
+            "description": "Proposes a new Card for the Board: a topic, question, finding or idea that the map is missing. This does NOT add anything to the Board: it creates a Suggestion that a Member of the team reviews and accepts or rejects, so nothing changes until a Member accepts it. Check list_cards first: a Card with the same title must not exist already (the call fails if one does; then propose Page text, a Source or a Connection for that Card instead). Give a `title`; if you can, a one-line `summary`, a `status`, the `frame` it belongs in (the title of a Frame, as list_cards gives it), a first `text` for its Page — Markdown with TeX math ($…$ inline, $$…$$ displayed) — and `related_to`, the id of the Card it follows from, which places it next to that Card and connects the two. Give a concrete `reason`: why this Card belongs on the Board. Returns { id, state: \"pending\", note }. If a Suggestion of a Card with the same title is already waiting, that one is returned. To propose more than one Card, use suggest_group: one group is easier for a Member to review than many suggest_card calls.",
             "inputSchema": schema(json!({
                 "branch": branch,
                 "title": { "type": "string", "minLength": 1, "maxLength": 500, "description": "The title of the new Card, one line." },
@@ -363,17 +380,66 @@ pub fn definitions() -> Value {
         },
         {
             "name": "suggest_block",
-            "title": "Suggest text for a Card's Page",
-            "description": "Proposes text for a Card's Page: a new text Block, or new text for one of its text Blocks. This does NOT change the Page: it creates a Suggestion that a Member of the team reviews and accepts or rejects, so nothing changes until a Member accepts it. Read the Card with get_card first: its `blocks` give each Block's id, type and text. `text` is Markdown with TeX math ($…$ inline, $$…$$ displayed). Without `replace`, the text is added as a new Block, right after the Block given as `after`, or at the end of the Page. With `replace` (the id of a text Block) it is proposed as that Block's new text: replace a Block only to correct or rewrite it, never to remove what a Member wrote — to add something, add a Block. Give a concrete `reason`: what this text adds or corrects. Returns { id, state: \"pending\", note }. If the same text for the same place is already waiting, that Suggestion is returned.",
+            "title": "Suggest text or a Visual for a Card's Page",
+            "description": "Proposes text or a Visual for a Card's Page: a new text Block, new text for one of its text Blocks, or a new Visual Block. This does NOT change the Page: it creates a Suggestion that a Member of the team reviews and accepts or rejects, so nothing changes until a Member accepts it. Read the Card with get_card first: its `blocks` give each Block's id, type and text. Give either `text` or `visual`, not both. `text` is Markdown with TeX math ($…$ inline, $$…$$ displayed). Without `replace`, the text is added as a new Block, right after the Block given as `after`, or at the end of the Page. With `replace` (the id of a text Block) it is proposed as that Block's new text: replace a Block only to correct or rewrite it, never to remove what a Member wrote — to add something, add a Block. `visual` is { title?, source }: a Visual is a self-contained HTML/JavaScript page that is shown in a sandbox with no network, so it must load nothing from outside, and it should read its colours from the `--q-*` CSS custom properties (as in `getComputedStyle(document.documentElement)`) so it follows the theme. A Visual can only be added, not replace a Block; the Member sees it only when they choose Show. To propose Visuals together with new Cards, use suggest_group. Give a concrete `reason`: what this text or Visual adds or corrects. Returns { id, state: \"pending\", note }. If the same text or Visual for the same place is already waiting, that Suggestion is returned.",
             "inputSchema": schema(json!({
                 "branch": branch,
                 "card": { "type": "string", "description": "The id of the Card whose Page it is, as returned by list_cards." },
-                "text": { "type": "string", "minLength": 1, "maxLength": 20000, "description": "The Markdown of the Block, with TeX math; several lines allowed, at most 20,000 characters." },
-                "replace": { "type": "string", "description": "The id of the text Block (from get_card's `blocks`) whose text this replaces. Leave it out to add a new Block." },
+                "text": { "type": "string", "minLength": 1, "maxLength": 20000, "description": "The Markdown of the Block, with TeX math; several lines allowed, at most 20,000 characters. Not together with `visual`." },
+                "visual": visual_schema("A Visual to add to the Page, instead of `text`: a self-contained HTML/JavaScript page."),
+                "replace": { "type": "string", "description": "The id of the text Block (from get_card's `blocks`) whose text this replaces. Leave it out to add a new Block. Not with `visual`." },
                 "after": { "type": "string", "description": "The id of the Block (from get_card's `blocks`) the new Block goes after. Leave it out to add at the end of the Page. Not together with `replace`." },
                 "reason": reason,
                 "model": model,
-            }), &["card", "text", "reason"]),
+            }), &["card", "reason"]),
+            "annotations": proposes,
+        },
+        {
+            "name": "suggest_group",
+            "title": "Suggest a group of Cards",
+            "description": "Proposes a whole cluster at once: new Cards, optionally inside a Frame, and the Connections among them and to Cards already on the Board. This does NOT add anything to the Board: it creates one Suggestion that a Member of the team reviews, and nothing changes until a Member accepts it; the Member may leave out any Card or Connection they do not want. When you propose several related Cards, prefer one group instead of many suggest_card calls. Give one concrete `reason` for the whole group: why this cluster belongs on the Board. Check list_cards first: no Card may have the title of a Card that is already on the Board. Each Card has a `key`, a short name such as `a` or `decoherence` (1–40 of a–z, 0–9, `-`, `_`; not a uuid) that names it only inside this call. A Connection's `from` and `to` use the `key` of a new Card, and the id (from list_cards) of a Card already on the Board; at least one end is a key. `frame` is the title of a Frame already on the Board, as list_cards gives it, to put the new Cards in; `new_frame` is the title of a Frame to create around them (not together with `frame`). A Card's `text` is Markdown with TeX math ($…$ inline, $$…$$ displayed). A Card may have up to 3 `visuals`: a Visual is a self-contained HTML/JavaScript page that is shown in a sandbox with no network, so it must load nothing from outside, and it should read its colours from the `--q-*` CSS custom properties (as in `getComputedStyle(document.documentElement)`) so it follows the theme. Limits: 1–30 Cards, at most 60 Connections, 400,000 characters of text in all; a larger cluster is proposed as several groups. Returns { id, state: \"pending\", note }. If the same group is already waiting, that Suggestion is returned.",
+            "inputSchema": schema(json!({
+                "branch": branch,
+                "frame": { "type": "string", "description": "The title of a Frame already on the Board, as list_cards gives it: the new Cards go inside it." },
+                "new_frame": { "type": "string", "minLength": 1, "maxLength": 500, "description": "The title of a Frame to create around the new Cards, one line. Not together with `frame`, and not the title of a Frame that exists." },
+                "cards": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 30,
+                    "description": "The new Cards.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "key": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[a-z0-9_-]+$", "description": "Your name for this Card inside this call, e.g. `a` or `decoherence`; unique in the group; not a uuid." },
+                            "title": { "type": "string", "minLength": 1, "maxLength": 500, "description": "The title of the new Card, one line; different for every Card of the group." },
+                            "summary": { "type": "string", "maxLength": 500, "description": "A one-line summary of the Card." },
+                            "status": { "type": "string", "enum": ["idea", "reading", "understood", "open_question", "dead_end"], "description": "Where the research on it stands. Defaults to idea." },
+                            "text": { "type": "string", "minLength": 1, "maxLength": 20000, "description": "A first text for the Card's Page: Markdown with TeX math, several lines allowed, at most 20,000 characters." },
+                            "visuals": { "type": "array", "maxItems": 3, "description": "Up to 3 Visuals for the Card's Page, after its text.", "items": visual_schema("A Visual: a self-contained HTML/JavaScript page.") },
+                        },
+                        "required": ["key", "title"],
+                        "additionalProperties": false,
+                    },
+                },
+                "connections": {
+                    "type": "array",
+                    "maxItems": 60,
+                    "description": "Connections among the new Cards and from them to Cards already on the Board.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "from": { "type": "string", "description": "The `key` of a new Card, or the id of a Card on the Board (from list_cards)." },
+                            "to": { "type": "string", "description": "The same; must differ from `from`, and at least one of the two is a `key`." },
+                            "kind": { "type": "string", "enum": ["related", "directed", "contradicts"], "description": "The kind of Connection. Defaults to related; directed goes from `from` to `to`." },
+                            "label": { "type": "string", "maxLength": 500, "description": "Optional short text shown on the Connection." },
+                        },
+                        "required": ["from", "to"],
+                        "additionalProperties": false,
+                    },
+                },
+                "reason": reason,
+                "model": model,
+            }), &["cards", "reason"]),
             "annotations": proposes,
         },
     ])
@@ -429,6 +495,105 @@ impl<'a> Args<'a> {
         self.text(name)?
             .ok_or_else(|| format!("`{name}` is required."))
     }
+
+    /// An optional value of any type; `null` counts as absent.
+    fn value(&self, name: &str) -> Option<&'a Value> {
+        match self.0.and_then(|m| m.get(name)) {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v),
+        }
+    }
+}
+
+/// An optional string inside an object of the arguments (`path` names it in a sentence).
+fn member_text(
+    object: &Map<String, Value>,
+    name: &str,
+    path: &str,
+) -> Result<Option<String>, String> {
+    match object.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("`{path}.{name}` must be a string.")),
+    }
+}
+
+fn member_required(object: &Map<String, Value>, name: &str, path: &str) -> Result<String, String> {
+    member_text(object, name, path)?.ok_or_else(|| format!("`{path}.{name}` is required."))
+}
+
+fn member_object<'v>(value: &'v Value, path: &str) -> Result<&'v Map<String, Value>, String> {
+    value
+        .as_object()
+        .ok_or_else(|| format!("`{path}` must be an object."))
+}
+
+fn member_array<'v>(value: &'v Value, path: &str) -> Result<&'v Vec<Value>, String> {
+    value
+        .as_array()
+        .ok_or_else(|| format!("`{path}` must be an array."))
+}
+
+/// `{ title?, source }` as sent.
+fn visual_of(value: &Value, path: &str) -> Result<VisualInput, String> {
+    let object = member_object(value, path)?;
+    Ok(VisualInput {
+        title: member_text(object, "title", path)?,
+        source: member_required(object, "source", path)?,
+    })
+}
+
+/// The arguments of `suggest_group`.
+fn group_of(args: &Args<'_>) -> Result<GroupInput, String> {
+    let cards = match args.value("cards") {
+        None => return Err("`cards` is required.".to_string()),
+        Some(v) => member_array(v, "cards")?,
+    };
+    let mut made = Vec::with_capacity(cards.len());
+    for (i, card) in cards.iter().enumerate() {
+        let path = format!("cards[{i}]");
+        let object = member_object(card, &path)?;
+        let visuals = match object.get("visuals") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => {
+                let list = member_array(v, &format!("{path}.visuals"))?;
+                let mut visuals = Vec::with_capacity(list.len());
+                for (j, visual) in list.iter().enumerate() {
+                    visuals.push(visual_of(visual, &format!("{path}.visuals[{j}]"))?);
+                }
+                visuals
+            }
+        };
+        made.push(GroupCardInput {
+            key: member_required(object, "key", &path)?,
+            title: member_required(object, "title", &path)?,
+            summary: member_text(object, "summary", &path)?,
+            status: member_text(object, "status", &path)?,
+            text: member_text(object, "text", &path)?,
+            visuals,
+        });
+    }
+    let mut connections = Vec::new();
+    if let Some(v) = args.value("connections") {
+        for (i, c) in member_array(v, "connections")?.iter().enumerate() {
+            let path = format!("connections[{i}]");
+            let object = member_object(c, &path)?;
+            connections.push(GroupConnectionInput {
+                from: member_required(object, "from", &path)?,
+                to: member_required(object, "to", &path)?,
+                kind: member_text(object, "kind", &path)?,
+                label: member_text(object, "label", &path)?,
+            });
+        }
+    }
+    Ok(GroupInput {
+        frame: args.owned("frame")?,
+        new_frame: args.owned("new_frame")?,
+        cards: made,
+        connections,
+        reason: args.required("reason")?.to_string(),
+        model: args.owned("model")?,
+    })
 }
 
 /// The Branch named by the `branch` argument (default `main`).
@@ -572,16 +737,40 @@ async fn run(
             Ok(proposed(&made))
         }
         "suggest_block" => {
+            let visual = args
+                .value("visual")
+                .map(|v| visual_of(v, "visual"))
+                .transpose()?;
+            let text = args.owned("text")?;
+            if visual.is_none() && text.is_none() {
+                return Err(Failure::Told(
+                    "Give `text` for a text Block or `visual` for a Visual.".to_string(),
+                ));
+            }
+            if visual.is_some() && text.is_some() {
+                return Err(Failure::Told(
+                    "Give either `text` or `visual`, not both.".to_string(),
+                ));
+            }
             let input = BlockInput {
                 card: args.required("card")?.to_string(),
-                text: args.required("text")?.to_string(),
+                text: text.unwrap_or_default(),
                 replace: args.owned("replace")?,
                 after: args.owned("after")?,
+                visual,
                 reason: args.required("reason")?.to_string(),
                 model: args.owned("model")?,
             };
             let made = suggestions::propose(st, &ws, branch, who, hold, |board| {
                 suggestions::draft_block(board, &input)
+            })
+            .await??;
+            Ok(proposed(&made))
+        }
+        "suggest_group" => {
+            let input = group_of(&args)?;
+            let made = suggestions::propose(st, &ws, branch, who, hold, |board| {
+                suggestions::draft_group(board, &input)
             })
             .await??;
             Ok(proposed(&made))
@@ -629,7 +818,8 @@ mod tests {
                 "suggest_source",
                 "suggest_connection",
                 "suggest_card",
-                "suggest_block"
+                "suggest_block",
+                "suggest_group"
             ]
         );
         for t in tools {
@@ -658,6 +848,7 @@ mod tests {
         assert_eq!(INSTRUCTIONS.matches(". ").count() + 1, 2);
         assert!(INSTRUCTIONS.contains("Suggestion"));
         assert!(INSTRUCTIONS.contains("a new Card"));
+        assert!(INSTRUCTIONS.contains("a group of Cards and Visuals"));
         assert!(INSTRUCTIONS.contains("Page"));
     }
 }

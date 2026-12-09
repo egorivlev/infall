@@ -159,3 +159,18 @@
 .qs-empty__title { margin: 0; font: 600 calc(17px * var(--q-text, 1))/1.3 var(--q-serif); }
 .qs-empty__line { margin: 0; font-size: calc(12.5px * var(--q-text, 1)); line-height: 1.5; color: var(--q-ink-2); }
 .qs-empty__note { margin: 0; color: var(--q-ink-3); }
+
+/* ---- a group Suggestion (api.md §23): its parts, each with a checkbox; a Visual with its Show ---- */
+.qs-group { display: flex; flex-direction: column; gap: 7px; }
+.qs-parts { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.qs-part { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 7px 10px; border: 1px solid var(--q-line-soft); border-radius: var(--q-r); background: var(--q-raised); }
+.qs-part__check { display: flex; align-items: baseline; gap: 8px; min-width: 0; cursor: pointer; }
+.qs-part__title { font-weight: 600; overflow-wrap: anywhere; }
+.qs-part__status, .qs-part__label { font: calc(11px * var(--q-text, 1))/1.4 var(--q-mono); color: var(--q-ink-3); }
+.qs-part__why { flex-basis: 100%; font-size: calc(12px * var(--q-text, 1)); color: var(--q-ink-3); }
+.qs-part .qs-item__excerpt { flex-basis: 100%; }
+.qs-part .qs-visual { flex-basis: 100%; }
+.qs-visual { display: flex; flex-direction: column; gap: 6px; }
+.qs-visual__head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.qs-visual__kind { font: 500 calc(10px * var(--q-text, 1))/1 var(--q-mono); letter-spacing: .07em; text-transform: uppercase; color: var(--q-ink-3); }
+.qs-visual__caption { overflow-wrap: anywhere; }
