@@ -4,6 +4,14 @@ What changed in Infall, newest first. The format follows [Keep a Changelog](http
 
 ## [Unreleased]
 
+## [0.9.3] — not yet released
+
+Group Suggestions and suggested Visuals, for the Team servers. 0.9.2 was never published as a release; only its container image went out.
+
+**Upgrading.** The server's schema is version 10; a database or Workspace file of any earlier version is brought up to it when it is opened. A Team server is updated with `./update.sh` ([deploy/README.md](deploy/README.md)), which also brings in the deploy Caddyfiles that let 4 MiB through to `/mcp` and to accepting a Suggestion.
+
+### Added
+
 - **Group Suggestions and suggested Visuals.** An AI can propose a whole cluster of new Cards in one `suggest_group` call: up to 30 Cards with their Page text and Visuals, an optional new Frame around them (or an existing Frame, grown to fit), and the Connections among them and to Cards already on the Board. It arrives as one Suggestion: the review lists every Card and Connection with a checkbox, and one **Accept** adds the checked parts as one step of Undo. Unchecking a Card leaves out its Connections; a Card whose title is now on the Board starts unchecked. An AI can also propose a Visual with `suggest_block`; a Visual in a Suggestion runs only after **Show**, in the same sandbox as on a Page, and once accepted is marked AI-generated and not reviewed, as text is. Runs stay out of reach of the AI. The Suggestions list now carries a group's outline and the review fetches the rest; `/mcp`, the AI sidebar's tool calls and accepting a Suggestion take up to 4 MiB (and so do the deploy Caddyfiles). Eleven tools in all. The server's schema is version 10. *Seen in a browser against a development server: a group proposed over `/mcp`, reviewed, a Card left out, accepted and undone in one step, and a version 9 database brought to 10. Not seen: a Visual drawn in the review or on the Page (the browser used blocked the sandboxed frame), the desktop app, a Team server behind Caddy.* ([api.md §23](docs/specs/api.md#23-m22--group-suggestions-and-suggested-visuals))
 
 ## [0.9.2] — not yet released
@@ -156,5 +164,7 @@ Internal milestones of the [plan](docs/plans/2026-11-24-road-to-1.0.md), all num
 
 - The core model (Cards, Frames, Connections, Changes), the server, the web app with its live Board, the deploy kit.
 
-[Unreleased]: https://github.com/egorivlev/infall/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/egorivlev/infall/compare/v0.9.3...HEAD
+[0.9.3]: https://github.com/egorivlev/infall/releases/tag/v0.9.3
+[0.9.2]: https://github.com/egorivlev/infall/releases/tag/v0.9.2
 [0.9.0]: https://github.com/egorivlev/infall/releases/tag/v0.9.0

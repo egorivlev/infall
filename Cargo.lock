@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "infall-core"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "proptest",
  "serde",
@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "infall-server"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "argon2",
  "axum",
