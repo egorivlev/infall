@@ -4,7 +4,7 @@ What changed in Infall, newest first. The format follows [Keep a Changelog](http
 
 ## [Unreleased]
 
-## [0.9.3] — not yet released
+## [0.9.3] — 2026-12-09
 
 Group Suggestions and suggested Visuals, for the Team servers. 0.9.2 was never published as a release; only its container image went out.
 
