@@ -20,7 +20,7 @@ When this page is done, the next thing to read, for the Admin and the new Member
 
 If the link is lost, used by the wrong person or expired: **Revoke** it if it is still pending (or **Remove** the wrong account), and create a new invite. An invite cannot be sent again.
 
-If the Member will use the desktop app, also give them the package for their computer and its SHA-256, so they can tell the real file: `Infall-<version>.dmg` for a Mac (`scripts/package-macos.sh`), `infall_<version>_amd64.deb` for Ubuntu (`scripts/package-linux.sh`), `Infall-<version>-x64-setup.exe` for Windows (`scripts/package-windows.sh`; never yet started on Windows). Each script prints the SHA-256.
+If the Member will use the desktop app, also give them the package for their computer and its SHA-256, so they can tell the real file. Take it from the [Releases page](https://github.com/egorivlev/infall/releases): `Infall-<version>-arm64.dmg` for a Mac with Apple silicon, `Infall-<version>-x64.dmg` for an Intel Mac, `infall_<version>_amd64.deb` or `infall_<version>_arm64.deb` for Ubuntu, `Infall-<version>-x64-setup.exe` for Windows (never yet started on Windows). The release's notes and its file `SHA256SUMS` give each SHA-256, and the notes say how to open a build that is not signed.
 
 ### After a Workspace file came in
 

@@ -30,4 +30,4 @@ body:
     id: version
     attributes:
       label: Infall version you use
-      placeholder: "0.9.0"
+      placeholder: "0.9.3"

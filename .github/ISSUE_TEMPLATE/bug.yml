@@ -26,7 +26,7 @@ body:
     attributes:
       label: Infall version
       description: "Desktop app: the version in the app menu (About Infall) or the file name you installed. Team server: the image's version (`INFALL_VERSION` in `deploy/.env`; for `latest`, `docker compose images server`). From source: the commit (`git rev-parse --short HEAD`)."
-      placeholder: "0.9.0"
+      placeholder: "0.9.3"
     validations:
       required: true
   - type: input
