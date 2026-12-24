@@ -11,8 +11,9 @@
 //! present Board of `main` names its hash; for any other hash a Guest gets the same `404`
 //! as for one that was never stored, so nothing about other Branches or the past leaks.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Json;
@@ -25,13 +26,14 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt};
-use infall_core::{EntityKind, Op, Value as FieldValue};
+use infall_core::{EntityKind, MemberId, Op, Value as FieldValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::app::{Shared, blocking};
-use crate::auth::{MemberOrAdmin, SignedIn};
+use crate::auth::{MemberOrAdmin, SignedIn, live_session};
 use crate::error::{ApiError, ApiJson, ApiQuery};
 use crate::store::{CHUNK_BYTES, Role, TextOutcome};
 
@@ -669,6 +671,24 @@ pub struct SearchQuery {
     q: Option<String>,
 }
 
+/// Whose turn it is to search: one search at a time for each person. Their next one waits
+/// for it here, where it holds neither a thread nor the database.
+#[derive(Default)]
+pub struct SearchTurns(Mutex<HashMap<MemberId, Arc<tokio::sync::Mutex<()>>>>);
+
+impl SearchTurns {
+    async fn take(&self, who: MemberId) -> OwnedMutexGuard<()> {
+        let turn = {
+            let mut turns = match self.0.lock() {
+                Ok(turns) => turns,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            turns.entry(who).or_default().clone()
+        };
+        turn.lock_owned().await
+    }
+}
+
 /// One page where the words were found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hit {
@@ -694,6 +714,11 @@ pub async fn search(
             "Search for 1 to {MAX_QUERY_CHARS} characters."
         )));
     }
+    let turn = st.searching.take(who.id()).await;
+    // Whoever is no longer signed in once it is their turn does not search.
+    let (who, _) = live_session(&st, who.token_hash)
+        .await?
+        .ok_or(ApiError::NotSignedIn)?;
     let only = if who.member.role == Role::Guest {
         Some(hashes_on_main(&st).await?)
     } else {
@@ -706,9 +731,15 @@ pub async fn search(
         .join(" ")
         .to_lowercase();
     let hits = blocking(&st, move |s| {
+        // Kept until the search is over, also when nobody waits for it any more.
+        let _turn = turn;
         let mut hits = Vec::new();
+        let mut lower = String::new();
         s.scan_pdf_text(&mut |hash, page, text| {
             if only.as_ref().is_some_and(|o| !o.contains(hash)) {
+                return true;
+            }
+            if !may_hold(text, &needle, &mut lower) {
                 return true;
             }
             if let Some(snippet) = snippet(text, &needle) {
@@ -726,6 +757,39 @@ pub async fn search(
     Ok(Json(hits))
 }
 
+/// Whether every word of `needle` (as for `snippet`) is somewhere in `text`, ignoring case:
+/// a quick look that spares most pages the exact one. True also when it cannot tell.
+/// `lower` is only room to work in, kept from page to page.
+fn may_hold(text: &str, needle: &str, lower: &mut String) -> bool {
+    // The two characters that are not ASCII and have ASCII in their lowercase.
+    if !needle.is_ascii() || text.contains('\u{212A}') || text.contains('\u{130}') {
+        return true;
+    }
+    lower.clear();
+    lower.push_str(text);
+    lower.make_ascii_lowercase();
+    needle.split(' ').all(|word| lower.contains(word))
+}
+
+/// Gives `push` the characters of `text` in lowercase, each run of white space as one space (a
+/// PDF's text breaks lines where the page did), each with the byte of `text` it came from.
+fn folded(text: &str, mut push: impl FnMut(usize, char)) {
+    let mut in_space = false;
+    for (i, c) in text.char_indices() {
+        if c.is_whitespace() || c.is_control() {
+            if !in_space {
+                push(i, ' ');
+            }
+            in_space = true;
+        } else {
+            in_space = false;
+            for l in c.to_lowercase() {
+                push(i, l);
+            }
+        }
+    }
+}
+
 /// Where `needle` (lowercase, white space as single spaces) first is in `text`, ignoring
 /// case and how the white space runs: up to
 /// `SNIPPET_CHARS` characters of `text` around it, white space collapsed. `None` when it
@@ -734,27 +798,20 @@ pub fn snippet(text: &str, needle: &str) -> Option<String> {
     if needle.is_empty() {
         return None;
     }
-    // The lowercase text with each run of white space as one space (a PDF's text breaks
-    // lines where the page did), and for each of its bytes the byte of `text` it came from.
     let mut lower = String::with_capacity(text.len());
-    let mut from: Vec<usize> = Vec::with_capacity(text.len());
-    for (i, c) in text.char_indices() {
-        if c.is_whitespace() || c.is_control() {
-            if !lower.ends_with(' ') {
-                lower.push(' ');
-                from.push(i);
-            }
-            continue;
-        }
-        for l in c.to_lowercase() {
-            let before = lower.len();
-            lower.push(l);
-            from.extend(std::iter::repeat_n(i, lower.len() - before));
-        }
-    }
+    folded(text, |_, c| lower.push(c));
     let at = lower.find(needle)?;
-    let start = from[at];
-    let last = from[at + needle.len() - 1];
+    // Folded again, to see where in `text` the first and the last byte found came from.
+    let (mut len, mut start, mut last) = (0, 0, 0);
+    folded(text, |i, c| {
+        if len <= at {
+            start = i;
+        }
+        if len < at + needle.len() {
+            last = i;
+        }
+        len += c.len_utf8();
+    });
     let end = last + text[last..].chars().next().map_or(0, char::len_utf8);
     let found = text[start..end].chars().count();
     let room = SNIPPET_CHARS.saturating_sub(found);
@@ -839,6 +896,46 @@ mod tests {
         ] {
             assert_eq!(parse_range(h, size), want, "{h:?}");
         }
+    }
+
+    #[test]
+    fn the_quick_look_passes_every_page_that_has_the_words() {
+        let mut lower = String::new();
+        for (text, needle) in [
+            ("The Surface\nCODE works.", "surface code"),
+            ("a 5 \u{212A}elvin bath", "kelvin"),
+            ("in \u{130}zmir", "i\u{307}zmir"),
+            ("in \u{130}zmir", "i"),
+            ("ÉTAT", "état"),
+            ("naïve ESTIMATE", "estimate"),
+        ] {
+            assert!(snippet(text, needle).is_some(), "{text}");
+            assert!(may_hold(text, needle, &mut lower), "{text}");
+        }
+        assert!(!may_hold("surface tension", "surface code", &mut lower));
+        // No other character is lost by it: this is all of them.
+        for c in ('\u{80}'..=char::MAX).filter(|c| !['\u{212A}', '\u{130}'].contains(c)) {
+            assert!(!c.to_lowercase().any(|l| l.is_ascii()), "{c:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_next_search_of_a_person_waits_for_theirs_and_for_no_one_elses() {
+        let turns = Arc::new(SearchTurns::default());
+        let (ada, bo) = (MemberId::new(), MemberId::new());
+        let first = turns.take(ada).await;
+        let next = tokio::spawn({
+            let turns = turns.clone();
+            async move { drop(turns.take(ada).await) }
+        });
+        // Bo's turn comes at once, while Ada's next search is waiting.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+            drop(turns.take(bo).await);
+        }
+        assert!(!next.is_finished());
+        drop(first);
+        next.await.unwrap();
     }
 
     #[test]

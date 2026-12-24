@@ -65,6 +65,8 @@ pub struct AppState {
     pub lookup_rate: RateLimit,
     /// PDFs fetched from arXiv per Member (M19, api.md §20).
     pub pdf_fetch_rate: RateLimit,
+    /// Searches in the text of PDFs, one at a time per person.
+    pub searching: files::SearchTurns,
     /// The OpenRouter path of the AI sidebar: its HTTP client, turn limit and model list.
     pub ai: AiState,
     pub clock: Clock,

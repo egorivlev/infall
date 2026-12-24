@@ -4,10 +4,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 use infall_core::{BranchId, MemberId, Workspace};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -969,12 +969,66 @@ const MIGRATIONS: &[Step] = &[
     Step::Sql(""),
 ];
 
-/// The SQLite store: one connection behind a mutex.
+/// The SQLite store: one connection behind a mutex, and for a database on disk two more that
+/// only read (`Readers`).
 pub struct SqliteStore {
+    /// Before `conn`, so that they are closed before it: the last connection to close is the
+    /// one that tidies up the write-ahead log.
+    readers: Option<Readers>,
     conn: Mutex<Connection>,
     /// `CONTENT_EPOCH_SETTING` as it was when the Workspace was last read.
     epoch: Mutex<Option<String>>,
 }
+
+/// Connections that only read, so that they need not wait for the one that writes, nor it for
+/// them: in WAL mode each statement reads what was committed when it began, whatever is being
+/// written meanwhile. Reads that belong to a write stay on the one that writes, or call
+/// `Store::settled` first. Opened with the store, after any migration, and closed with it.
+struct Readers {
+    /// For everything that only reads and is soon done.
+    short: Mutex<Connection>,
+    /// For searching the text of all PDFs.
+    long: Mutex<Connection>,
+}
+
+impl Readers {
+    fn open(db: &str) -> StoreResult<Readers> {
+        let one = || -> StoreResult<Mutex<Connection>> {
+            // Not `SQLITE_OPEN_READ_ONLY`: such a connection cannot make a checkpoint.
+            let conn = Connection::open_with_flags(
+                db,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.execute_batch(
+                "PRAGMA query_only = ON; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;",
+            )?;
+            Ok(Mutex::new(conn))
+        };
+        Ok(Readers {
+            short: one()?,
+            long: one()?,
+        })
+    }
+}
+
+/// A panic while reading leaves nothing half done, so the connection is still good after it.
+fn reader(conn: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
+    conn.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Copies what is in the write-ahead log into the database, as far as others who read allow.
+fn checkpoint(conn: &Connection) {
+    if let Err(e) = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())) {
+        tracing::warn!("a checkpoint of the write-ahead log: {e}");
+    }
+}
+
+/// A PDF of at least this size is copied from the write-ahead log into the database apart
+/// from the transaction that stores it.
+const LARGE_PDF: u64 = 4 * 1024 * 1024;
+/// SQLite's own `wal_autocheckpoint`: a commit that leaves this many pages in the write-ahead
+/// log copies them into the database.
+const AUTO_CHECKPOINT: i64 = 1000;
 
 impl SqliteStore {
     /// Opens (creating if needed) and migrates the database file.
@@ -1006,7 +1060,13 @@ impl SqliteStore {
             "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
         )?;
         migrate(&mut conn, file)?;
+        // An in-memory database is this connection's alone, so that one does everything.
+        let readers = match conn.path() {
+            Some(db) if file.is_some() && !db.is_empty() => Some(Readers::open(db)?),
+            _ => None,
+        };
         Ok(SqliteStore {
+            readers,
             conn: Mutex::new(conn),
             epoch: Mutex::new(None),
         })
@@ -1016,6 +1076,22 @@ impl SqliteStore {
         self.conn
             .lock()
             .map_err(|_| StoreError::Backend("database lock poisoned".to_string()))
+    }
+
+    /// The connection for short reads (`Readers::short`).
+    fn short(&self) -> StoreResult<MutexGuard<'_, Connection>> {
+        match &self.readers {
+            Some(r) => Ok(reader(&r.short)),
+            None => self.conn(),
+        }
+    }
+
+    /// The connection for long reads (`Readers::long`).
+    fn long(&self) -> StoreResult<MutexGuard<'_, Connection>> {
+        match &self.readers {
+            Some(r) => Ok(reader(&r.long)),
+            None => self.conn(),
+        }
     }
 
     fn epoch(&self) -> StoreResult<MutexGuard<'_, Option<String>>> {
@@ -1796,7 +1872,9 @@ impl Store for SqliteStore {
     }
 
     fn comments(&self, card: Uuid) -> StoreResult<(bool, Vec<CommentRecord>)> {
-        let conn = self.conn()?;
+        let conn = self.short()?;
+        // One read transaction: both as of one moment.
+        let conn = conn.unchecked_transaction()?;
         let card = card.to_string();
         let resolved: Option<bool> = conn
             .query_row(
@@ -1818,7 +1896,7 @@ impl Store for SqliteStore {
     fn comment(&self, id: Uuid) -> StoreResult<Option<CommentRecord>> {
         let sql = format!("SELECT {COMMENT_COLS} FROM comments WHERE id = ?1");
         Ok(self
-            .conn()?
+            .short()?
             .query_row(&sql, params![id.to_string()], comment_row)
             .optional()?)
     }
@@ -1915,7 +1993,7 @@ impl Store for SqliteStore {
     }
 
     fn comment_counts(&self) -> StoreResult<Vec<(Uuid, usize, bool)>> {
-        let conn = self.conn()?;
+        let conn = self.short()?;
         let mut stmt = conn.prepare(
             "SELECT c.card, COUNT(*), COALESCE(t.resolved, 0) FROM comments c
              LEFT JOIN comment_threads t ON t.card = c.card
@@ -1933,13 +2011,13 @@ impl Store for SqliteStore {
 
     fn comment_total(&self) -> StoreResult<usize> {
         let n: i64 = self
-            .conn()?
+            .short()?
             .query_row("SELECT COUNT(*) FROM comments", [], |r| r.get(0))?;
         Ok(usize::try_from(n).unwrap_or(0))
     }
 
     fn for_you(&self, member: MemberId) -> StoreResult<Vec<ForYouRecord>> {
-        let conn = self.conn()?;
+        let conn = self.short()?;
         let mut stmt = conn.prepare(
             "SELECT comment, card, author, at, seen FROM for_you WHERE member = ?1
              ORDER BY at DESC, comment DESC",
@@ -1976,15 +2054,38 @@ impl Store for SqliteStore {
     }
 
     fn pdf_file(&self, hash: &str) -> StoreResult<Option<PdfFile>> {
-        files::file_on(&*self.conn()?, hash)
+        files::file_on(&*self.short()?, hash)
     }
 
     fn insert_pdf(&self, hash: &str, size: u64, from: &Path, at: i64) -> StoreResult<bool> {
-        files::insert_on(&mut *self.conn()?, hash, size, from, at)
+        let readers = match &self.readers {
+            Some(readers) if size >= LARGE_PDF => readers,
+            _ => return files::insert_on(&mut *self.conn()?, hash, size, from, at),
+        };
+        // The commit would copy the whole file from the write-ahead log into the database,
+        // which takes as long again as writing it there, before anyone else could write.
+        let stored = {
+            let mut conn = self.conn()?;
+            conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+            let stored = files::insert_on(&mut conn, hash, size, from, at);
+            conn.pragma_update(None, "wal_autocheckpoint", AUTO_CHECKPOINT)?;
+            stored
+        };
+        // The connection for searching does it instead, beside what others read and write.
+        // During a search it is left to the next one, or to a later commit.
+        let free = match readers.long.try_lock() {
+            Ok(conn) => Some(conn),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        if let (Ok(true), Some(conn)) = (&stored, free) {
+            checkpoint(&conn);
+        }
+        stored
     }
 
     fn pdf_chunk(&self, hash: &str, n: u64) -> StoreResult<Option<Vec<u8>>> {
-        files::chunk_on(&*self.conn()?, hash, n)
+        files::chunk_on(&*self.short()?, hash, n)
     }
 
     fn set_pdf_text(&self, hash: &str, pages: &[String]) -> StoreResult<TextOutcome> {
@@ -1992,11 +2093,15 @@ impl Store for SqliteStore {
     }
 
     fn pdf_text(&self, hash: &str) -> StoreResult<Option<Vec<String>>> {
-        files::text_on(&*self.conn()?, hash)
+        files::text_on(&*self.short()?, hash)
     }
 
     fn scan_pdf_text(&self, visit: &mut dyn FnMut(&str, u32, &str) -> bool) -> StoreResult<()> {
-        files::scan_on(&*self.conn()?, visit)
+        let conn = self.long()?;
+        // A search that begins when the whole write-ahead log is copied does not keep SQLite
+        // from starting it anew; otherwise it would grow while one search follows another.
+        checkpoint(&conn);
+        files::scan_on(&conn, visit)
     }
 
     fn load_workspace(&self) -> StoreResult<Option<Workspace>> {
@@ -2029,7 +2134,7 @@ impl Store for SqliteStore {
     fn member(&self, id: MemberId) -> StoreResult<Option<MemberRecord>> {
         let sql = format!("SELECT {MEMBER_COLS} FROM members WHERE id = ?1");
         Ok(self
-            .conn()?
+            .short()?
             .query_row(&sql, params![id.0.to_string()], member_row)
             .optional()?)
     }
@@ -2037,13 +2142,13 @@ impl Store for SqliteStore {
     fn member_by_email(&self, email: &str) -> StoreResult<Option<MemberRecord>> {
         let sql = format!("SELECT {MEMBER_COLS} FROM members WHERE email = ?1");
         Ok(self
-            .conn()?
+            .short()?
             .query_row(&sql, params![email], member_row)
             .optional()?)
     }
 
     fn members(&self) -> StoreResult<Vec<MemberRecord>> {
-        let conn = self.conn()?;
+        let conn = self.short()?;
         let sql = format!("SELECT {MEMBER_COLS} FROM members ORDER BY created_at, id");
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], member_row)?;
@@ -2052,7 +2157,7 @@ impl Store for SqliteStore {
 
     fn member_count(&self) -> StoreResult<usize> {
         let n: i64 = self
-            .conn()?
+            .short()?
             .query_row("SELECT COUNT(*) FROM members", [], |r| r.get(0))?;
         Ok(usize::try_from(n).unwrap_or(0))
     }
@@ -2123,8 +2228,9 @@ impl Store for SqliteStore {
             "SELECT {cols}, s.expires_at FROM sessions s JOIN members m ON m.id = s.member_id
              WHERE s.token_hash = ?1 AND s.expires_at > ?2"
         );
+        // Every request of a person signed in asks this first.
         Ok(self
-            .conn()?
+            .short()?
             .query_row(&sql, params![token_hash, now], |r| {
                 Ok((member_row(r)?, r.get::<_, i64>(8)?))
             })
@@ -2172,13 +2278,13 @@ impl Store for SqliteStore {
     fn invite_by_token_hash(&self, token_hash: &str) -> StoreResult<Option<InviteRecord>> {
         let sql = format!("SELECT {INVITE_COLS} FROM invites WHERE token_hash = ?1");
         Ok(self
-            .conn()?
+            .short()?
             .query_row(&sql, params![token_hash], invite_row)
             .optional()?)
     }
 
     fn pending_invites(&self, now: i64) -> StoreResult<Vec<InviteRecord>> {
-        let conn = self.conn()?;
+        let conn = self.short()?;
         let sql = format!(
             "SELECT {INVITE_COLS} FROM invites WHERE used_at IS NULL AND expires_at > ?1
              ORDER BY created_at, id"
@@ -2222,7 +2328,7 @@ impl Store for SqliteStore {
     }
 
     fn todos(&self) -> StoreResult<Vec<TodoRecord>> {
-        let conn = self.conn()?;
+        let conn = self.short()?;
         let sql = format!("SELECT {TODO_COLS} FROM todos ORDER BY created_at, id");
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], todo_row)?;
@@ -2232,7 +2338,7 @@ impl Store for SqliteStore {
     fn todo(&self, id: Uuid) -> StoreResult<Option<TodoRecord>> {
         let sql = format!("SELECT {TODO_COLS} FROM todos WHERE id = ?1");
         Ok(self
-            .conn()?
+            .short()?
             .query_row(&sql, params![id.to_string()], todo_row)
             .optional()?)
     }
@@ -2301,7 +2407,7 @@ impl Store for SqliteStore {
     }
 
     fn access_tokens(&self, member: MemberId) -> StoreResult<Vec<AccessTokenRecord>> {
-        let conn = self.conn()?;
+        let conn = self.short()?;
         let sql = format!(
             "SELECT {TOKEN_COLS} FROM access_tokens WHERE member_id = ?1 ORDER BY created_at, id"
         );
@@ -2366,7 +2472,7 @@ impl Store for SqliteStore {
              JOIN members m ON m.id = t.member_id WHERE t.token_hash = ?1"
         );
         Ok(self
-            .conn()?
+            .short()?
             .query_row(&sql, params![token_hash], |r| {
                 let member = member_row(r)?;
                 let token = AccessTokenRecord {
@@ -2395,7 +2501,7 @@ impl Store for SqliteStore {
         branch: BranchId,
         decided_after: i64,
     ) -> StoreResult<Vec<SuggestionRecord>> {
-        let conn = self.conn()?;
+        let conn = self.short()?;
         let sql = format!(
             "SELECT {SUGGESTION_COLS} FROM suggestions
              WHERE branch = ?1 AND (state = 'pending' OR decided_at > ?2)
@@ -2409,7 +2515,7 @@ impl Store for SqliteStore {
     fn suggestion(&self, id: Uuid) -> StoreResult<Option<SuggestionRecord>> {
         let sql = format!("SELECT {SUGGESTION_COLS} FROM suggestions WHERE id = ?1");
         Ok(self
-            .conn()?
+            .short()?
             .query_row(&sql, params![id.to_string()], suggestion_row)
             .optional()?)
     }
@@ -2504,7 +2610,7 @@ impl Store for SqliteStore {
             Option<String>,
         );
         let row: Option<Columns> = self
-            .conn()?
+            .short()?
             .query_row(
                 "SELECT key_ciphertext, key_nonce, key_last4, key_added_at, model
                  FROM ai_settings WHERE member_id = ?1",
@@ -2584,7 +2690,7 @@ impl Store for SqliteStore {
 
     fn setting(&self, name: &str) -> StoreResult<Option<String>> {
         Ok(self
-            .conn()?
+            .short()?
             .query_row(
                 "SELECT value FROM settings WHERE name = ?1",
                 params![name],
@@ -3254,7 +3360,179 @@ impl Store for MemoryStore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+
+    /// Runs `f` on another thread; fails when it does not end, as when it waits for a
+    /// connection that this thread holds.
+    fn ends(store: &Arc<SqliteStore>, what: &str, f: impl FnOnce(&SqliteStore) + Send + 'static) {
+        let (done, ended) = std::sync::mpsc::channel();
+        let store = store.clone();
+        std::thread::spawn(move || {
+            f(&store);
+            let _ = done.send(());
+        });
+        let waited = ended.recv_timeout(std::time::Duration::from_secs(10));
+        assert!(waited.is_ok(), "{what} waits");
+    }
+
+    #[test]
+    fn reading_does_not_wait_for_writing_nor_writing_for_a_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SqliteStore::open(&dir.path().join("infall.db")).unwrap());
+        let (ws, _) = Workspace::new();
+        store.save_workspace(&ws).unwrap();
+        store.load_workspace().unwrap();
+        let from = dir.path().join("paper.pdf");
+        std::fs::write(&from, b"%PDF-1.4").unwrap();
+        assert!(store.insert_pdf("aa", 8, &from, 0).unwrap());
+        store.set_pdf_text("aa", &["One.".to_string()]).unwrap();
+
+        // Something is being written, and not yet committed.
+        let writing = store.conn().unwrap();
+        writing.execute_batch("BEGIN IMMEDIATE").unwrap();
+        ends(&store, "a session", |s| {
+            assert!(s.session("none", 0).unwrap().is_none());
+        });
+        ends(&store, "one of the reads that answer requests", |s| {
+            let (id, me) = (Uuid::new_v4(), MemberId::new());
+            s.access_token_by_hash("none").unwrap();
+            s.access_tokens(me).unwrap();
+            s.ai_settings(me).unwrap();
+            s.comment(id).unwrap();
+            s.comment_counts().unwrap();
+            s.comment_total().unwrap();
+            s.comments(id).unwrap();
+            s.for_you(me).unwrap();
+            s.invite_by_token_hash("none").unwrap();
+            s.member(me).unwrap();
+            s.member_by_email("none").unwrap();
+            s.member_count().unwrap();
+            s.members().unwrap();
+            s.pdf_text("aa").unwrap();
+            s.pending_invites(0).unwrap();
+            s.setting("none").unwrap();
+            s.suggestion(id).unwrap();
+            s.suggestions(BranchId(id), 0).unwrap();
+            s.todo(id).unwrap();
+            s.todos().unwrap();
+        });
+        ends(&store, "a part of a PDF", |s| {
+            assert_eq!(s.pdf_file("aa").unwrap().unwrap().size, 8);
+            assert_eq!(s.pdf_chunk("aa", 0).unwrap().unwrap(), b"%PDF-1.4");
+        });
+        ends(&store, "a search", |s| {
+            let mut seen = Vec::new();
+            s.scan_pdf_text(&mut |_, _, text| {
+                seen.push(text.to_string());
+                true
+            })
+            .unwrap();
+            assert_eq!(seen, ["One."]);
+        });
+        writing.execute_batch("ROLLBACK").unwrap();
+        drop(writing);
+
+        // Someone searches.
+        let searching = store.long().unwrap();
+        ends(&store, "a session", |s| {
+            s.session("none", 0).unwrap();
+        });
+        ends(&store, "the text of a PDF", |s| {
+            assert_eq!(s.pdf_text("aa").unwrap().unwrap(), ["One."]);
+        });
+        ends(&store, "an edit", move |s| s.save_workspace(&ws).unwrap());
+        // Storing a large PDF leaves the checkpoint to a later commit, and says so to SQLite.
+        std::fs::write(&from, vec![7; LARGE_PDF as usize]).unwrap();
+        ends(&store, "storing a large PDF", move |s| {
+            assert!(s.insert_pdf("bb", LARGE_PDF, &from, 0).unwrap());
+        });
+        assert_eq!(auto_checkpoint(&store), AUTO_CHECKPOINT);
+        drop(searching);
+        store.set_setting("any", "write").unwrap();
+        let db = std::fs::metadata(dir.path().join("infall.db")).unwrap();
+        assert!(db.len() > LARGE_PDF, "the next commit made the checkpoint");
+    }
+
+    fn auto_checkpoint(store: &SqliteStore) -> i64 {
+        let conn = store.conn().unwrap();
+        conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn the_write_ahead_log_does_not_grow_while_one_search_follows_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("infall.db")).unwrap();
+        let from = dir.path().join("large.pdf");
+        std::fs::write(&from, vec![7; LARGE_PDF as usize]).unwrap();
+        store.insert_pdf("0", LARGE_PDF, &from, 0).unwrap();
+        store.set_pdf_text("0", &["One.".to_string()]).unwrap();
+        // Everything is written during some search, never between two.
+        for n in 1..8 {
+            store
+                .scan_pdf_text(&mut |_, _, _| {
+                    store
+                        .insert_pdf(&n.to_string(), LARGE_PDF, &from, 0)
+                        .unwrap()
+                })
+                .unwrap();
+        }
+        let log = std::fs::metadata(dir.path().join("infall.db-wal")).unwrap();
+        assert!(log.len() < 3 * LARGE_PDF, "{} bytes", log.len());
+    }
+
+    #[test]
+    fn a_large_pdf_is_in_the_database_once_it_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("infall.db");
+        let store = SqliteStore::open(&db).unwrap();
+        let from = dir.path().join("large.pdf");
+        std::fs::write(&from, vec![7; LARGE_PDF as usize]).unwrap();
+        assert!(store.insert_pdf("aa", LARGE_PDF, &from, 0).unwrap());
+        // Out of the write-ahead log, which would otherwise be copied by whoever writes next.
+        assert!(std::fs::metadata(&db).unwrap().len() > LARGE_PDF);
+        assert_eq!(auto_checkpoint(&store), AUTO_CHECKPOINT);
+        // The connections that read write nothing.
+        for reader in [store.short().unwrap(), store.long().unwrap()] {
+            assert!(reader.execute("DELETE FROM pdf_files", []).is_err());
+        }
+        // And none is left open: the last one to close takes the write-ahead log with it.
+        drop(store);
+        assert!(!dir.path().join("infall.db-wal").exists());
+    }
+
+    #[test]
+    fn a_workspace_that_could_not_be_read_is_not_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("infall.db");
+        let store = SqliteStore::open(&db).unwrap();
+        let (old, main) = Workspace::new();
+        store.save_workspace(&old).unwrap();
+        store.load_workspace().unwrap();
+
+        // The content is replaced, as an import does, by something this build cannot read.
+        let other = Connection::open(&db).unwrap();
+        other
+            .execute(
+                "INSERT INTO changes (branch, seq, id, author, at, op, origin)
+                 VALUES (?1, 1, ?2, ?2, 0, 'not an op', 'edit')",
+                params![main.0.to_string(), Uuid::new_v4().to_string()],
+            )
+            .unwrap();
+        store
+            .set_setting(CONTENT_EPOCH_SETTING, "replaced")
+            .unwrap();
+        assert!(store.load_workspace().is_err());
+
+        // What is in memory is still the old Workspace: it must not go over the new one.
+        assert!(store.save_workspace(&old).is_err());
+        let left: i64 = other
+            .query_row("SELECT COUNT(*) FROM changes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 1);
+    }
 
     #[test]
     fn a_file_written_by_someone_else_is_synced() {
