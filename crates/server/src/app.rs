@@ -407,9 +407,12 @@ async fn api_not_found() -> ApiError {
     ApiError::NotFound
 }
 
-/// `nosniff` and `Referrer-Policy` on everything; the CSP on HTML. The Visual frame sets
-/// its own.
+/// `nosniff` and `Referrer-Policy` on everything; the CSP on HTML; `no-store` on every answer
+/// of the API that does not say itself how long it may be kept, as a PDF does. The Visual
+/// frame sets its own.
 async fn security_headers(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let of_api = path == "/api" || path.starts_with("/api/");
     let mut res = next.run(req).await;
     if res.extensions().get::<OwnSecurityHeaders>().is_some() {
         return res;
@@ -424,6 +427,10 @@ async fn security_headers(req: Request, next: Next) -> Response {
     h.insert(REFERRER_POLICY, HeaderValue::from_static("same-origin"));
     if is_html {
         h.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
+    }
+    if of_api {
+        h.entry(CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-store"));
     }
     res
 }

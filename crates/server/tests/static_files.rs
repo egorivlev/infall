@@ -3,6 +3,7 @@ mod common;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::*;
+use serde_json::json;
 
 #[tokio::test]
 async fn unknown_api_routes_are_json_404_never_the_ui() {
@@ -46,6 +47,36 @@ async fn ui_paths_serve_index_html_and_files_serve_themselves() {
     // A missing asset falls back to the entry page: never kept.
     let missing = app.get("/assets/gone.js", None).await;
     assert_eq!(missing.headers["cache-control"], "no-cache");
+}
+
+#[tokio::test]
+async fn an_answer_of_the_api_is_never_kept_unless_it_says_so() {
+    let app = TestApp::new();
+    let admin = app.admin().await;
+    let main = app.main_branch(&admin).await;
+    let ops = format!("/api/branches/{main}/ops");
+    let edit = json!({ "ops": [create_card(&new_id(), "A")] });
+    let mut answers = vec![app.post(&ops, Some(&admin), edit).await];
+    for path in [
+        "/api/health",
+        "/api/me",
+        "/api/branches",
+        &format!("/api/branches/{main}/board"),
+        &format!("/api/branches/{main}/changes"),
+    ] {
+        answers.push(app.get(path, Some(&admin)).await);
+    }
+    assert!(answers.iter().all(|res| res.status == StatusCode::OK));
+    // Refusals too, wherever they are made: no session, no `Origin`, no such route.
+    answers.push(app.get("/api/me", None).await);
+    let bare = Request::post(ops).body(Body::empty()).unwrap();
+    answers.push(app.send(bare).await);
+    answers.push(app.get("/api/nope", None).await);
+    answers.push(app.get("/api", None).await);
+    for res in answers {
+        let kept: Vec<_> = res.headers.get_all("cache-control").iter().collect();
+        assert_eq!(kept, ["no-store"], "{} {}", res.status, res.text);
+    }
 }
 
 #[tokio::test]

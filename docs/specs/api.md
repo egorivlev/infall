@@ -173,7 +173,7 @@ Server → client:
 
 ## 8. Responses and headers
 
-`Content-Type: application/json` for API responses. For every response: `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and for HTML `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' ws: wss:; worker-src 'self'; frame-ancestors 'none'` (`worker-src 'self'` since M19: what `default-src 'self'` already allowed, said outright for the PDF reader's worker, §20). Request bodies over 1 MiB are refused; `POST /api/branches/{id}/ops` accepts up to 2 MiB (§15).
+`Content-Type: application/json` for API responses. For every response: `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and for HTML `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' ws: wss:; worker-src 'self'; frame-ancestors 'none'` (`worker-src 'self'` since M19: what `default-src 'self'` already allowed, said outright for the PDF reader's worker, §20). Every answer under `/api` that does not set a `Cache-Control` of its own (a PDF, §20; the AI sidebar's stream, §14) carries `Cache-Control: no-store`, refusals included, so that nothing between client and server keeps it (§7). Request bodies over 1 MiB are refused; `POST /api/branches/{id}/ops` accepts up to 2 MiB (§15).
 
 ## 9. M2 — History, Checkpoints, Restore, Branches
 
