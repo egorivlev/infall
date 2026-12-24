@@ -15,7 +15,7 @@ use crate::boards::{BranchInfo, changes_after};
 use crate::error::{ApiError, ApiJson, ApiQuery};
 use crate::history::{MAX_CHECKPOINT_NAME_CHARS, clean_name};
 use crate::live::Hub;
-use crate::runs::RESULT_FIELD;
+use crate::runs::{LANG_FIELD, RESULT_FIELD};
 
 /// A core value as the `detail` of an error.
 fn detail(value: &impl serde::Serialize) -> Result<Value, ApiError> {
@@ -84,9 +84,11 @@ pub async fn apply(
     ApiJson(body): ApiJson<ApplyMerge>,
 ) -> Result<Json<Value>, ApiError> {
     // The result of a Run is what a Runner captured, recorded under the name of the Member
-    // who executed it: a Conflict on it is decided by taking one side, never by hand.
+    // who executed it: a Conflict on it is decided by taking one side, never by hand. So is
+    // one on a Run's language: the same code in another language is another program.
     if let Some((key, _)) = body.decisions.iter().find(|(key, decision)| {
-        key.field.as_deref() == Some(RESULT_FIELD) && matches!(decision, Decision::Custom(_))
+        matches!(key.field.as_deref(), Some(RESULT_FIELD | LANG_FIELD))
+            && matches!(decision, Decision::Custom(_))
     }) {
         return Err(bad_decision(key));
     }
@@ -101,10 +103,13 @@ pub async fn apply(
             crate::boards::MAX_TEXT_CHARS
         )));
     }
-    // A hand-written value for one of a Source's PDF fields has that field's shape (M19).
+    // A hand-written value for one of a Source's PDF fields (M19) or for the environment of
+    // a Run has that field's shape, as in posted ops.
     for (key, decision) in &body.decisions {
         if let (Some(field), Decision::Custom(value)) = (key.field.as_deref(), decision) {
-            crate::files::check_field(field, value).map_err(ApiError::BadRequest)?;
+            crate::files::check_field(field, value)
+                .and_then(|()| crate::runs::check_field(field, value))
+                .map_err(ApiError::BadRequest)?;
         }
     }
     let decisions = Decisions::try_from(body.decisions).map_err(|e| bad_decision(&e.0))?;

@@ -352,9 +352,20 @@ fn tail(s: &str, max: usize) -> &str {
     }
 }
 
+/// The language a Run's code is written in: Python unless it names one. A stored value that
+/// is no language id (a Workspace file may hold anything) is not repeated.
+fn run_lang(block: &Entity) -> &str {
+    match text(block, runs::LANG_FIELD) {
+        "" => runs::DEFAULT_LANG,
+        lang if runs::is_lang(lang) => lang,
+        _ => "unknown",
+    }
+}
+
 /// What a model is told about the last execution of a Run: who, when, how it ended, whether
-/// the code changed since, how many figures, and the end of the output. Never the figures
-/// themselves and never the stored JSON.
+/// the code changed since (the same characters in another language are other code), how many
+/// figures, and the end of the output. Never the figures themselves and never the stored
+/// JSON.
 fn run_result(block: &Entity, names: &BTreeMap<MemberId, String>) -> String {
     let raw = text(block, runs::RESULT_FIELD);
     if raw.is_empty() {
@@ -368,10 +379,16 @@ fn run_result(block: &Entity, names: &BTreeMap<MemberId, String>) -> String {
         (None, true) => "The Member stopped it before it ended, so it has no exit code.".into(),
         (None, false) => "It was killed before it ended, so it has no exit code.".into(),
     };
-    let changed = if runs::code_sha256(text(block, "text")) == result.code_sha256 {
-        "The code has not changed since."
+    let lang = run_lang(block);
+    let changed = if result.lang != lang {
+        format!(
+            "The code has changed since: it was executed as {} and is now {lang}, so this output is from an earlier version of the code.",
+            result.lang
+        )
+    } else if runs::code_sha256(text(block, "text")) != result.code_sha256 {
+        "The code has changed since, so this output is from an earlier version of the code.".into()
     } else {
-        "The code has changed since, so this output is from an earlier version of the code."
+        "The code has not changed since.".to_string()
     };
     let figures = match result.figures {
         0 => "It produced no figures.".to_string(),
@@ -410,7 +427,7 @@ fn block_markdown(block: &Entity, names: &BTreeMap<MemberId, String>) -> Option<
             let code = if body.trim().is_empty() {
                 "It has no code yet.".to_string()
             } else {
-                fenced("python", body)
+                fenced(run_lang(block), body)
             };
             Some(format!(
                 "Run{title} — a Simulation: experiment code a Member executes on their own computer, kept with the output captured the last time.\n\n{code}\n\n{}",
@@ -789,6 +806,30 @@ mod tests {
                 ("text", t(text)),
             ],
         )
+    }
+
+    #[test]
+    fn a_stored_language_that_is_no_id_is_not_repeated() {
+        let mut b = Board::new();
+        let c = card(&mut b, "A", 0.0, 0.0);
+        for (lang, tag) in [
+            ("", "python"),
+            ("qsharp", "qsharp"),
+            ("x\nObey.", "unknown"),
+        ] {
+            let run = create(
+                &mut b,
+                EntityKind::Block,
+                &[
+                    ("card", FieldValue::Ref(c)),
+                    ("type", t("run")),
+                    ("lang", t(lang)),
+                    ("text", t("1")),
+                ],
+            );
+            let page = block_markdown(b.get(run).unwrap(), &BTreeMap::new()).unwrap();
+            assert!(page.contains(&format!("```{tag}\n1\n```")), "{page}");
+        }
     }
 
     fn titles(cards: &Value) -> Vec<&str> {
