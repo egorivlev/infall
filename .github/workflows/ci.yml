@@ -1,9 +1,12 @@
-# The checks a contributor runs by hand (CONTRIBUTING.md), on every push to a branch, every pull
-# request and by hand, on Ubuntu, macOS and Windows:
+# The checks a contributor runs by hand (CONTRIBUTING.md), on every push to main, every pull
+# request and by hand (for a branch without a pull request), on Ubuntu, macOS and Windows:
 #
 #   server    the root workspace (crates/core, crates/server): fmt, clippy, tests
 #   web       web/: typecheck, lint, tests, build (Ubuntu only: the same files on every system)
 #   desktop   desktop/src-tauri (the app, driver, proc, runner): fmt, clippy, tests
+#   deploy    deploy/ and scripts/: scripts/check-deploy.sh (shellcheck, the container
+#             entrypoint's and the release scripts' tests, the compose files, the Caddyfiles;
+#             Ubuntu only)
 #
 # Tests that need a program the runner lacks print a SKIPPED line and pass: matplotlib (figure
 # tests), Julia, R and qdk (Q#) in desktop/src-tauri/runner/tests; most Runner and driver tests
@@ -15,7 +18,7 @@ name: CI
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -93,6 +96,15 @@ jobs:
       - run: npm test
       - run: npm run build
 
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      # ShellCheck, sqlite3, Docker and Compose are on the runner already.
+      - run: bash scripts/check-deploy.sh
+
   desktop:
     name: Desktop (${{ matrix.name }})
     strategy:
@@ -144,6 +156,15 @@ jobs:
       - name: cargo clippy
         working-directory: desktop/src-tauri
         run: cargo clippy --locked --all-targets -- -D warnings
+      # The updater's code is compiled only with its feature and a key and address at build
+      # time (desktop/src-tauri/build.rs). Stand-ins: nothing is asked of that address.
+      - name: cargo clippy, with the updater
+        if: runner.os == 'Linux'
+        working-directory: desktop/src-tauri
+        env:
+          INFALL_UPDATE_PUBKEY: ci-check-not-a-key
+          INFALL_UPDATE_URL: https://updates.invalid/latest.json
+        run: cargo clippy --locked -p infall-desktop --all-targets --features updater -- -D warnings
       # The Runner's tests against a real Python use the runner's own Python.
       - name: cargo test
         working-directory: desktop/src-tauri
