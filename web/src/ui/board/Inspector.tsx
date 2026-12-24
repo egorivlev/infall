@@ -1,12 +1,14 @@
-import { useRef, useState } from 'react'
-import type { KeyboardEvent } from 'react'
-import { ops } from '../../lib'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { newId, ops } from '../../lib'
 import type { CardVM, ConnectionVM, Status } from '../../lib'
 import { pagePanel } from '../bridge'
-import { returnFocus } from './focus'
+import { ConnectionFields } from './ConnectionFields'
+import { ConnectTo } from './ConnectTo'
+import { focusCard, useLostFocus } from './focus'
 import { StatusGlyph } from './StatusGlyph'
 import { StatusMenu } from './StatusMenu'
 import { STATUS_LABEL, STATUS_TOKEN } from './status'
+import { TextField } from './TextField'
 import { useBoardActions } from './useBoardActions'
 
 type Props = {
@@ -19,64 +21,7 @@ type Props = {
   onClose: () => void
 }
 
-/** Follows the snapshot until focused; then keeps its own draft until blur, so remote updates never overwrite typing. */
-function TextField({
-  label,
-  value,
-  multiline,
-  placeholder,
-  onCommit,
-}: {
-  label: string
-  value: string
-  multiline?: boolean
-  placeholder?: string
-  onCommit: (text: string) => void
-}) {
-  const [draft, setDraft] = useState<string | null>(null)
-  const cancelledRef = useRef(false)
-  const commit = () => {
-    const text = (draft ?? value).trim()
-    setDraft(null)
-    if (cancelledRef.current) {
-      cancelledRef.current = false
-      return
-    }
-    if (draft !== null && text !== value) onCommit(text)
-  }
-  const onKeyDown = (e: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-    e.stopPropagation()
-    if (e.key === 'Escape') {
-      cancelledRef.current = true
-      returnFocus(e.currentTarget)
-      e.currentTarget.blur()
-    } else if (e.key === 'Enter' && (!multiline || e.metaKey || e.ctrlKey)) {
-      e.preventDefault()
-      returnFocus(e.currentTarget)
-      e.currentTarget.blur()
-    }
-  }
-  const common = {
-    className: 'q-input',
-    value: draft ?? value,
-    placeholder,
-    onFocus: () => setDraft(value),
-    onBlur: commit,
-    onKeyDown,
-  }
-  return (
-    <label className="q-field">
-      <span className="q-label">{label}</span>
-      {multiline ? (
-        <textarea {...common} rows={5} onChange={(e) => setDraft(e.target.value)} />
-      ) : (
-        <input {...common} onChange={(e) => setDraft(e.target.value)} />
-      )}
-    </label>
-  )
-}
-
-type Row = { id: string; other: CardVM; mark: string; kind: ConnectionVM['kind']; label: string }
+type Row = { id: string; conn: ConnectionVM; other: CardVM; mark: string }
 
 function rowsFor(card: CardVM, connections: readonly ConnectionVM[], cards: ReadonlyMap<string, CardVM>): Row[] {
   const out: Row[] = []
@@ -86,20 +31,115 @@ function rowsFor(card: CardVM, connections: readonly ConnectionVM[], cards: Read
     const other = cards.get(outgoing ? c.to : c.from)
     if (!other) continue
     const mark = c.kind === 'directed' ? (outgoing ? '→' : '←') : '—'
-    out.push({ id: c.id, other, mark, kind: c.kind, label: c.label })
+    out.push({ id: c.id, conn: c, other, mark })
   }
   return out
 }
 
+/**
+ * The Card's Connections: each a jump to its other Card and, where the Board can be edited, "Edit" with the same
+ * fields as the popover on its line, opened in place. "Connect to a Card…" makes one without the pointer.
+ */
+function Connections({ card, connections, cards, readOnly, onSelectCard }: Pick<Props, 'card' | 'connections' | 'cards' | 'readOnly' | 'onSelectCard'>) {
+  const actions = useBoardActions()
+  const rows = useMemo(() => rowsFor(card, connections, cards), [card, connections, cards])
+  const others = useMemo(() => [...cards.values()].filter((c) => c.id !== card.id), [cards, card.id])
+  const [editing, setEditing] = useState<string | null>(null)
+  // The Connection being edited is gone: should it come back (a Redo), it does not open by itself.
+  if (editing !== null && (readOnly || !rows.some((r) => r.id === editing))) setEditing(null)
+  const section = useRef<HTMLElement>(null)
+  const connectButton = useRef<HTMLButtonElement>(null)
+  // As last drawn, for a failure that is known later; null once the inspector shows another Card.
+  const shown = useRef<{ rows: Row[]; editing: string | null } | null>(null)
+  useLayoutEffect(() => {
+    shown.current = { rows, editing }
+    return () => {
+      shown.current = null
+    }
+  }, [rows, editing])
+
+  const focusEdit = (id: string | undefined) => {
+    const button = id === undefined ? null : section.current?.querySelector<HTMLElement>(`[data-edit="${CSS.escape(id)}"]`)
+    ;(button ?? connectButton.current)?.focus()
+  }
+  const connect = (to: string) => {
+    const id = newId()
+    void actions.submit([ops.createConnection({ id, from: card.id, to })])
+    setEditing(id)
+  }
+
+  return (
+    <section ref={section} className="qb-inspector__section">
+      <h3 className="q-caps">Connections</h3>
+      {rows.length === 0 ? (
+        <p className="q-hint">{readOnly ? 'No Connections.' : 'No Connections yet.'}</p>
+      ) : (
+        <ul className="qb-inspector__conns">
+          {rows.map((r, i) => (
+            <li key={r.id} className={editing === r.id ? 'is-open' : undefined}>
+              <div className="qb-inspector__row">
+                <button type="button" className="qb-inspector__conn" onClick={() => onSelectCard(r.other.id)}>
+                  <span className="qb-inspector__mark" aria-hidden="true">
+                    {r.mark}
+                  </span>
+                  <span className="qb-inspector__other">{r.other.title || 'Untitled'}</span>
+                  {(r.conn.label || r.conn.kind === 'contradicts') && (
+                    <span className="qb-inspector__kind q-mono">{r.conn.label || 'contradicts'}</span>
+                  )}
+                </button>
+                {!readOnly && (
+                  <button
+                    type="button"
+                    className="q-btn q-btn--sm q-btn--quiet"
+                    data-edit={r.id}
+                    aria-label={`Edit the Connection to ${r.other.title || 'Untitled'}`}
+                    aria-expanded={editing === r.id}
+                    onClick={() => setEditing(editing === r.id ? null : r.id)}
+                  >
+                    Edit
+                  </button>
+                )}
+              </div>
+              {editing === r.id && !readOnly && (
+                <ConnectionFields
+                  conn={r.conn}
+                  focusKind
+                  onLeave={() => {
+                    focusEdit(r.id)
+                    setEditing(null)
+                  }}
+                  onDelete={() => {
+                    focusEdit((rows[i + 1] ?? rows[i - 1])?.id)
+                    setEditing(null)
+                  }}
+                  onReopen={() => {
+                    const now = shown.current
+                    if (!now || now.editing !== null || !now.rows.some((x) => x.id === r.id)) return false
+                    setEditing(r.id)
+                    return true
+                  }}
+                  onLost={() => connectButton.current?.focus()}
+                />
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {!readOnly && <ConnectTo cards={others} onPick={connect} buttonRef={connectButton} />}
+    </section>
+  )
+}
+
 export function Inspector({ card, connections, cards, readOnly, onSelectCard, onDelete, onClose }: Props) {
   const actions = useBoardActions()
-  const rows = rowsFor(card, connections, cards)
+  const root = useRef<HTMLElement>(null)
+  useLostFocus(root, () => focusCard(card.id)) // ×, Delete Card, or the Card deleted by someone else
   const setStatus = (s: Status) => {
     if (s !== card.status) void actions.submit([ops.setStatus(card.id, s)])
   }
 
   return (
-    <aside className="qb-inspector" data-testid="inspector" aria-label="Card inspector">
+    <aside ref={root} className="qb-inspector" data-testid="inspector" aria-label="Card inspector">
       <header className="qb-inspector__head">
         <span className="q-caps">Card</span>
         <span className="qb-inspector__id q-mono" title={card.id}>
@@ -128,17 +168,19 @@ export function Inspector({ card, connections, cards, readOnly, onSelectCard, on
           <>
             <TextField
               key={`${card.id}-title`}
+              name={`title:${card.id}`}
               label="Title"
               value={card.title}
               placeholder="Untitled"
-              onCommit={(t) => void actions.submit([ops.setText(card.id, 'title', t)], { join: `new:${card.id}` })}
+              onCommit={(t, typed) => void actions.submit([ops.setText(card.id, 'title', t)], { join: `new:${card.id}` }, typed)}
             />
             <TextField
               key={`${card.id}-summary`}
+              name={`summary:${card.id}`}
               label="Summary"
               value={card.summary}
               multiline
-              onCommit={(t) => void actions.submit([ops.setText(card.id, 'summary', t)])}
+              onCommit={(t, typed) => void actions.submit([ops.setText(card.id, 'summary', t)], undefined, typed)}
             />
             <div className="q-field">
               <span className="q-label">Status</span>
@@ -147,28 +189,7 @@ export function Inspector({ card, connections, cards, readOnly, onSelectCard, on
           </>
         )}
 
-        <section className="qb-inspector__section">
-          <h3 className="q-caps">Connections</h3>
-          {rows.length === 0 ? (
-            <p className="q-hint">{readOnly ? 'No Connections.' : 'No Connections yet.'}</p>
-          ) : (
-            <ul className="qb-inspector__conns">
-              {rows.map((r) => (
-                <li key={r.id}>
-                  <button type="button" className="qb-inspector__conn" onClick={() => onSelectCard(r.other.id)}>
-                    <span className="qb-inspector__mark" aria-hidden="true">
-                      {r.mark}
-                    </span>
-                    <span className="qb-inspector__other">{r.other.title || 'Untitled'}</span>
-                    {(r.label || r.kind === 'contradicts') && (
-                      <span className="qb-inspector__kind q-mono">{r.label || 'contradicts'}</span>
-                    )}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
+        <Connections card={card} connections={connections} cards={cards} readOnly={readOnly} onSelectCard={onSelectCard} />
       </div>
 
       {!readOnly && (

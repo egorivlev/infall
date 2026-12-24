@@ -698,14 +698,19 @@ function BoardCanvas() {
   const failed = isEmpty && !previewing && snap.status === 'error'
   const empty = isEmpty && (previewing || snap.status === 'live' || snap.status === 'reconnecting')
 
-  const selectCard = useCallback(
-    (id: string) => {
-      ui.select([id])
-      const card = latest.current.cards.find((c) => c.id === id)
-      if (card) reveal(card)
-    },
-    [latest, reveal],
-  )
+  // The inspector shows the other Card then, so the button pressed is gone: focus goes along to that Card.
+  const jumpToCard = (id: string) => {
+    ui.select([id])
+    focusNode(id)
+    const card = cardsById.get(id)
+    if (card) reveal(card)
+  }
+  // A Label could not be saved after its popover was left: it opens again unless something else is selected by now.
+  const reopenConnection = (id: string) => {
+    if (!wrapRef.current || useBoardUi.getState().selected.size > 0 || !latest.current.connections.some((c) => c.id === id)) return false
+    ui.select([id])
+    return true
+  }
 
   return (
     <div
@@ -800,6 +805,7 @@ function BoardCanvas() {
           conn={selectedConn}
           from={cardsById.get(selectedConn.from)!}
           to={cardsById.get(selectedConn.to)!}
+          onReopen={() => reopenConnection(selectedConn.id)}
         />
       )}
 
@@ -810,7 +816,7 @@ function BoardCanvas() {
           connections={connections}
           cards={cardsById}
           readOnly={readOnly}
-          onSelectCard={selectCard}
+          onSelectCard={jumpToCard}
           onClose={() => ui.clearSelection()}
           onDelete={() => {
             ui.clearSelection()

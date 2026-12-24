@@ -113,8 +113,8 @@ describe('Inspector', () => {
     const { props } = renderInspector()
     const list = screen.getByRole('list')
     const items = within(list).getAllByRole('button')
-    expect(items.map((b) => b.textContent)).toEqual(['→MWPM decoderbuilds on', '—Toric code'])
-    await user.click(items[1]!)
+    expect(items.map((b) => b.textContent)).toEqual(['→MWPM decoderbuilds on', 'Edit', '—Toric code', 'Edit'])
+    await user.click(items[2]!)
     expect(props.onSelectCard).toHaveBeenCalledWith('c')
   })
 
@@ -135,6 +135,7 @@ describe('read-only', () => {
     expect(screen.queryByRole('button', { name: 'Delete Card' })).toBeNull()
     // Navigation along Connections is still allowed.
     expect(screen.getAllByRole('button', { name: /MWPM decoder|Toric code/ })).toHaveLength(2)
+    expect(screen.queryByRole('button', { name: /^(Edit|Connect to)/ })).toBeNull()
   })
 
   it('Toolbar is absent', () => {
