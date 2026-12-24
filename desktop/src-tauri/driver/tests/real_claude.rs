@@ -14,10 +14,39 @@ const INSIDE: &str = "INSIDE-7f3a91";
 const BESIDE: &str = "BESIDE-c42e08";
 const CONFIG: &str = "CONFIG-9d17b2";
 
-/// Why a run gave no answer, when it is that Claude Code is not signed in here.
+/// Why a run gave no answer, when it is that Claude Code is not signed in here, or no longer.
 fn not_signed_in(message: &str) -> bool {
     let m = message.to_lowercase();
-    m.contains("/login") || m.contains("not logged in") || m.contains("api key")
+    [
+        "/login",
+        "not logged in",
+        "api key",
+        "failed to authenticate",
+        "login reached its time limit",
+    ]
+    .iter()
+    .any(|sign| m.contains(sign))
+}
+
+#[test]
+fn a_missing_or_expired_sign_in_is_not_a_failure() {
+    for message in [
+        "Claude Code reported an error: Not logged in · Please run /login",
+        "Claude Code reported an error: Invalid API key",
+        "Claude Code reported an error: Failed to authenticate: this login reached its time limit \
+         and cannot be renewed. Run `claude auth login` to sign in again",
+        "Failed to authenticate",
+        "This login reached its time limit",
+    ] {
+        assert!(not_signed_in(message), "{message}");
+    }
+    for message in [
+        "Claude Code gave no output for 120 seconds and was stopped.",
+        "Claude Code reported an error: the folder could not be read",
+        "Claude Code reported an error: the request reached its time limit",
+    ] {
+        assert!(!not_signed_in(message), "{message}");
+    }
 }
 
 enum Answer {
