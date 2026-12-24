@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { board, branches, members, useWorkspace, workspace } from '../../lib'
 import type { Member } from '../../lib'
 import { AiSidebar } from '../ai'
+import { ToastEverywhere } from '../board/Toast'
 import { BoardView } from '../board'
 import { sidePanelsFit } from '../board/geometry'
 import { suggestionsPanel, useAiPanel, usePagePanel, useSuggestionsPanel } from '../bridge'
@@ -179,6 +180,7 @@ export function Shell({ member, route }: { member: Member; route: Route }) {
         ) : (
           content
         )}
+        <ToastEverywhere />
       </main>
       {aiOpen && <AiSidebar branch={branch} />}
       {/* Undo / Redo keys and the desktop Edit menu's bridge (docs/specs/undo.md): once, for the whole window. */}

@@ -3,7 +3,10 @@ import type { KeyboardEvent } from 'react'
 import type { BlockVM } from '../../../lib'
 import { BlockTools } from '../BlockTools'
 import { PinFoot, PinHead } from '../Pinned'
-import type { BlockHandlers, VisualResult } from '../BlockTools'
+import type { BlockHandlers, Draft, VisualResult } from '../BlockTools'
+import { keyboardTaken } from '../../board/focus'
+import { inOneLine, inTextArea } from '../../board/typedIn'
+import { UNSENT_MESSAGE, offerUnsent } from '../../board/useBoardActions'
 import { VisualFrame } from './VisualFrame'
 
 const INDENT = '  '
@@ -13,7 +16,9 @@ type EditorProps = {
   n: number
   title: string
   source: string
+  draft?: Draft
   onFinish: (result: VisualResult) => void
+  onAbandon: (draft: Draft) => void
 }
 
 /**
@@ -22,9 +27,15 @@ type EditorProps = {
  * Blocks, not the Board — and remote updates never overwrite the draft. Nothing is submitted
  * until "Done"; leaving a field does not finish (there are two fields and a Run button to go to).
  */
-function VisualEditor({ n, title, source, onFinish }: EditorProps) {
-  const [initial] = useState({ title, source }) // what the editor opened with: only real changes are reported
-  const [preview, setPreview] = useState({ source, run: 0 })
+function VisualEditor({ n, title, source, draft, onFinish, onAbandon }: EditorProps) {
+  // What the editor opened with, as its fields hold it: only what was typed is reported.
+  const [initial] = useState({ title: inOneLine(title), source: inTextArea(source) })
+  const [start] = useState(() => ({ title: draft?.title ?? title, source: draft?.source ?? source, restored: draft !== undefined }))
+  const [preview, setPreview] = useState({ source: start.source, run: 0 })
+  const abandon = useRef(onAbandon)
+  useLayoutEffect(() => {
+    abandon.current = onAbandon
+  })
   const titleRef = useRef<HTMLInputElement>(null)
   const sourceRef = useRef<HTMLTextAreaElement>(null)
   const finished = useRef(false)
@@ -36,20 +47,31 @@ function VisualEditor({ n, title, source, onFinish }: EditorProps) {
     // StrictMode runs this twice (mount, simulated unmount, mount): the cleanup's "finished" must
     // be undone by the second run, or Done and Cancel would never work. Same pattern as DraftArea.
     finished.current = false
-    titleRef.current?.focus({ preventScroll: true })
+    const name = titleRef.current
+    const code = sourceRef.current
+    if (!(start.restored && keyboardTaken(name))) name?.focus({ preventScroll: true })
     return () => {
+      if (!finished.current && name && code && (name.value !== initial.title || code.value !== initial.source)) {
+        abandon.current({
+          title: name.value === initial.title ? undefined : name.value,
+          source: code.value === initial.source ? undefined : code.value,
+        })
+      }
       finished.current = true
     }
-  }, [])
+  }, [initial, start])
 
   const finish = (commit: boolean, keyboard: boolean) => {
     if (finished.current) return
     finished.current = true
     const result: VisualResult = { commit, keyboard }
-    const nextTitle = (titleRef.current?.value ?? initial.title).replace(/\s+/g, ' ').trim()
+    const typedTitle = titleRef.current?.value ?? initial.title
+    const nextTitle = typedTitle.replace(/\s+/g, ' ').trim()
     const nextSource = sourceRef.current?.value ?? initial.source
-    if (nextTitle !== initial.title) result.title = nextTitle
+    if (typedTitle !== initial.title && nextTitle !== initial.title) result.title = nextTitle
     if (nextSource !== initial.source) result.source = nextSource
+    // Esc or Cancel in words that could not be saved: nothing else holds them.
+    if (!commit && start.restored) offerUnsent([result.title, result.source].filter(Boolean).join('\n\n'), () => UNSENT_MESSAGE)
     onFinish(result)
   }
   const run = () => setPreview((p) => ({ source: sourceRef.current?.value ?? p.source, run: p.run + 1 }))
@@ -78,7 +100,7 @@ function VisualEditor({ n, title, source, onFinish }: EditorProps) {
         <label className="q-label" htmlFor={titleId}>
           Title
         </label>
-        <input ref={titleRef} id={titleId} className="q-input" type="text" defaultValue={title} placeholder="Untitled Visual" maxLength={200} autoComplete="off" />
+        <input ref={titleRef} id={titleId} className="q-input" type="text" defaultValue={start.title} placeholder="Untitled Visual" maxLength={200} autoComplete="off" />
       </div>
       <div className="q-field">
         <label className="q-label" htmlFor={sourceId}>
@@ -88,7 +110,7 @@ function VisualEditor({ n, title, source, onFinish }: EditorProps) {
           ref={sourceRef}
           id={sourceId}
           className="qp-visual-edit__source"
-          defaultValue={source}
+          defaultValue={start.source}
           rows={14}
           wrap="off"
           spellCheck={false}
@@ -133,6 +155,7 @@ type Props = {
   editing: boolean
   canEdit: boolean
   handlers: BlockHandlers
+  draft?: Draft
 }
 
 /**
@@ -140,7 +163,7 @@ type Props = {
  * interactive for everyone, Guests included. Members also get "Edit" (or Enter on the block) and
  * the move / delete controls. Memoised like a text Block.
  */
-export const VisualBlock = memo(function VisualBlock({ block, index, last, editing, canEdit, handlers }: Props) {
+export const VisualBlock = memo(function VisualBlock({ block, index, last, editing, canEdit, handlers, draft }: Props) {
   const { id, title, text, ai } = block
   const viewRef = useRef<HTMLDivElement>(null)
   const refocus = useRef(false)
@@ -159,6 +182,8 @@ export const VisualBlock = memo(function VisualBlock({ block, index, last, editi
         n={n}
         title={title}
         source={text}
+        draft={draft}
+        onAbandon={(left) => handlers.abandon(id, left)}
         onFinish={(result) => {
           refocus.current = true
           handlers.finishVisual(id, result)

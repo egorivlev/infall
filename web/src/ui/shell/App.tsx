@@ -1,12 +1,13 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { session, useSession, useWorkspace } from '../../lib'
 import type { Role } from '../../lib'
+import { toasts } from '../board/toastStore'
 import { desktopSwitchWorkspace } from '../bridge'
 import { useAppliedPrefs } from '../settings/apply'
 import { AcceptInvite } from './AcceptInvite'
 import { AccessCard } from './AccessCard'
 import { Login } from './Login'
-import { clearSigningOut, endedAsGuest, GUEST_ACCESS_ENDED } from './sessionEnd'
+import { clearSigningOut, endedAsGuest, GUEST_ACCESS_ENDED, signingOut } from './sessionEnd'
 import { Shell } from './Shell'
 import { useDelayedFlag } from './useDelayedFlag'
 import { useRoute } from './useRoute'
@@ -36,6 +37,12 @@ export function App() {
   } else if (state.status === 'signed_out' && last.role !== null) {
     setLast({ role: null, guestEnded: endedAsGuest(last.role) })
   }
+  // Toasts can hold words a Member typed: before anything is painted, drop those that are not this Member's to see.
+  const memberId = state.status === 'signed_in' ? state.member.id : null
+  useLayoutEffect(() => {
+    if (memberId !== null) toasts.signedIn(memberId)
+    else if (state.status === 'signed_out' && signingOut()) toasts.signedOut()
+  }, [memberId, state.status])
   useEffect(() => {
     if (state.status === 'signed_in') clearSigningOut()
   }, [state.status])

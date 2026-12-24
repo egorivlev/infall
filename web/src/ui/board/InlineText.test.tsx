@@ -18,7 +18,7 @@ describe('InlineText', () => {
       </StrictMode>,
     )
     await userEvent.type(screen.getByLabelText('Card title'), 'Surface codes{Enter}')
-    expect(onCommit).toHaveBeenCalledWith('Surface codes')
+    expect(onCommit).toHaveBeenCalledWith('Surface codes', 'Surface codes')
     expect(onDone).toHaveBeenCalledTimes(1)
   })
 

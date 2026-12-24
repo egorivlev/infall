@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react'
 import type { KeyboardEvent } from 'react'
 import { STATUSES } from '../../lib'
 import type { Status } from '../../lib'
+import { useLostFocus } from './focus'
 import { StatusGlyph } from './StatusGlyph'
 import { STATUS_LABEL } from './status'
 
@@ -11,12 +12,15 @@ type Props = {
   /** 'menu': a popup that takes focus and closes on Esc. 'inline': a radio group (the inspector). */
   variant?: 'menu' | 'inline'
   onClose?: () => void
+  /** The menu went away with the focus in it and nobody took the focus: where it goes. */
+  onLostFocus?: () => void
   label?: string
 }
 
-export function StatusMenu({ value, onPick, variant = 'menu', onClose, label = 'Status' }: Props) {
+export function StatusMenu({ value, onPick, variant = 'menu', onClose, onLostFocus, label = 'Status' }: Props) {
   const ref = useRef<HTMLDivElement>(null)
   const menu = variant === 'menu'
+  useLostFocus(ref, onLostFocus)
 
   useEffect(() => {
     if (!menu) return

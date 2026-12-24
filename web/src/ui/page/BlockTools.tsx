@@ -8,11 +8,16 @@ import type { VisualTemplate } from './visuals/templates'
  */
 export type VisualResult = { commit: boolean; keyboard: boolean; title?: string; source?: string; lang?: string; env?: string }
 
+/** What a Member typed into an editor that could not be saved; `source` is a Block's text, a Visual's source or a Run's code. */
+export type Draft = Pick<VisualResult, 'title' | 'source' | 'lang' | 'env'>
+
 /** What a Block can ask of the list it is in. Stable for the life of the list. */
 export type BlockHandlers = {
   edit: (id: string) => void
   finish: (id: string, result: DraftResult) => void
   finishVisual: (id: string, result: VisualResult) => void
+  /** An editor went away without finishing: its words are offered if the Block is gone. */
+  abandon: (id: string, draft: Draft) => void
   move: (id: string, by: -1 | 1) => void
   remove: (id: string) => void
 }

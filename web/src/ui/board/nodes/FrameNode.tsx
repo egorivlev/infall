@@ -17,12 +17,19 @@ function FrameNodeImpl({ id, data, selected }: NodeProps<FrameNodeType>) {
   const level = useZoomLevel()
   const readOnly = useBoardUi((s) => s.readOnly)
   const editing = useBoardUi((s) => s.editing?.id === id && s.editing.field === 'title')
+  const draft = useBoardUi((s) => (s.editing?.id === id ? s.editing.draft : undefined))
   const actions = useBoardActions()
 
   const onResizeEnd = (_e: ResizeDragEvent, p: ResizeParams) => {
     void actions.submit([...ops.move(id, p.x, p.y), ...ops.resize(id, p.width, p.height)])
     ui.clearTransient([id])
   }
+
+  const typed = (text: string) => ({
+    field: `title:${id}`,
+    text,
+    restore: () => document.querySelector(`[data-testid="frame-${id}"]`) !== null && ui.restore(id, 'title', text),
+  })
 
   return (
     <div
@@ -33,11 +40,12 @@ function FrameNodeImpl({ id, data, selected }: NodeProps<FrameNodeType>) {
         {editing ? (
           <InlineText
             initial={frame.title}
+            draft={draft}
             confirm="enter"
             label="Frame title"
             placeholder="Untitled"
             className="qb-frame__title-edit"
-            onCommit={(t) => void actions.submit([ops.setText(id, 'title', t)], { join: `new:${id}` })}
+            onCommit={(t, raw) => void actions.submit([ops.setText(id, 'title', t)], { join: `new:${id}` }, typed(raw))}
             onDone={() => ui.stopEditing(id)}
           />
         ) : (

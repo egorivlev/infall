@@ -13,6 +13,7 @@ const h = vi.hoisted(() => ({
   reload: vi.fn(),
   lookup: vi.fn(),
   list: vi.fn(),
+  ws: {} as { status: string; kind: string; preset: null; empty?: boolean },
 }))
 
 // M7: no AI set up. The sidebar and the AI settings card have their own tests.
@@ -23,7 +24,7 @@ const noAi = vi.hoisted(() => ({
 vi.mock('../../lib', () => ({
   useForYou: () => ({ status: 'ready', items: [], unseen: 0 }),
   forYou: { reload: async () => {}, seen: async () => {}, onMention: () => () => {} },
-  useWorkspace: () => ({ status: 'ready', kind: 'team', preset: null }),
+  useWorkspace: () => h.ws,
   workspace: { load: async () => {}, current: () => ({ status: 'ready', kind: 'team', preset: null }), rename: async (n: string) => n, loadTutorial: async () => null, saveTutorial: async () => {} },
   useAi: () => noAi.snapshot,
   ai: { refresh: async () => {}, models: async () => [] },
@@ -48,7 +49,11 @@ vi.mock('../../lib', () => ({
 vi.mock('../board', () => ({ BoardView: () => <div data-testid="board" /> }))
 
 import { boardBridge } from '../bridge'
+import { useToasts, toasts } from '../board/toastStore'
+import { installDesktop } from '../../lib/testing'
+import { resetPendingMove } from './pendingMove'
 import { App } from './App'
+import { clearSigningOut, noteSigningOut } from './sessionEnd'
 import { resetThemeCache } from './theme'
 
 const ADMIN: Member = { id: 'a', name: 'Elena Varga', role: 'admin', color: '#aaa', email: 'e@lab.org' }
@@ -85,6 +90,7 @@ beforeEach(() => {
   h.list.mockReset().mockResolvedValue([])
   h.board = snapshot()
   h.people = [ADMIN, MEMBER]
+  h.ws = { status: 'ready', kind: 'team', preset: null }
 })
 afterEach(() => {
   cleanup()
@@ -311,5 +317,92 @@ describe('search', () => {
     render(<App />)
     await user.type(screen.getByRole('combobox', { name: 'Search Cards' }), 'zzz')
     expect(screen.getByText('No Cards match.')).toBeInTheDocument()
+  })
+})
+
+describe('toasts that hold typed words', () => {
+  const as = (member: Member): SessionSnapshot => ({ status: 'signed_in', member })
+  const held = () => useToasts.getState().items.map((t) => t.text)
+  /** Signed in as Mei with words held in a toast; `next` then plays the session on. */
+  const start = () => {
+    h.session = as(MEMBER)
+    const view = render(<App />)
+    act(() => void toasts.show({ message: 'x', text: 'Mei’s words' }))
+    return (session: SessionSnapshot) => {
+      h.session = session
+      view.rerender(<App />)
+    }
+  }
+  afterEach(() => {
+    clearSigningOut()
+    act(() => toasts.clear())
+  })
+
+  it('stay when the session ends and the same Member signs in again, and go for another one', () => {
+    const next = start()
+    next({ status: 'signed_out' })
+    next(as(MEMBER))
+    expect(held()).toEqual(['Mei’s words'])
+    next({ status: 'signed_out' })
+    next(as(ADMIN))
+    expect(held()).toEqual([])
+  })
+
+  it('go when the Member signs out, whoever signs in next', () => {
+    const next = start()
+    noteSigningOut()
+    next({ status: 'signed_out' })
+    expect(held()).toEqual([])
+    // Words that only surfaced after the sign-out are not kept either.
+    act(() => void toasts.show({ message: 'x', text: 'late words' }))
+    next(as(MEMBER))
+    expect(held()).toEqual([])
+  })
+})
+
+describe('a move from the desktop app on a server this window knows to be empty', () => {
+  let uninstall: (() => void) | null = null
+  afterEach(() => {
+    uninstall?.()
+    resetPendingMove()
+  })
+  const open = async (member: Member) => {
+    uninstall = installDesktop({
+      moveHandover: async () => ({ name: 'Tutorial', size: 10, sent: true }),
+      moveFile: async () => new Uint8Array(1),
+      moveDone: async () => {},
+    })
+    h.ws = { status: 'ready', kind: 'team', preset: null, empty: true }
+    h.session = { status: 'signed_in', member }
+    go('/settings')
+    render(<App />)
+    await act(async () => {})
+  }
+
+  it('an Admin is not asked to confirm that it is here', async () => {
+    await open(ADMIN)
+    expect(screen.queryByRole('button', { name: 'Confirm it is here' })).toBeNull()
+    expect(screen.queryByTestId('pending-move-bar')).toBeNull()
+  })
+
+  it('a Member reads that it was not brought in, which is true', async () => {
+    await open(MEMBER)
+    expect(screen.getByTestId('pending-move-bar')).toHaveTextContent('only an Admin of an empty Team server can bring it in')
+  })
+})
+
+describe('words that were not saved, on a screen without a Board or a Page', () => {
+  afterEach(() => act(() => toasts.clear()))
+
+  it('are shown, without the other notices', async () => {
+    h.session = { status: 'signed_in', member: MEMBER }
+    go('/settings')
+    render(<App />)
+    act(() => {
+      toasts.show({ message: 'Exported “x”.' })
+      toasts.show({ message: 'Not saved.', text: 'my words' })
+    })
+    expect(screen.getByRole('textbox', { name: 'What you typed' })).toHaveValue('my words')
+    expect(screen.getAllByTestId('toast')).toHaveLength(1)
   })
 })

@@ -253,7 +253,7 @@ function BoardCanvas() {
   useEffect(
     () => () => {
       ui.reset()
-      toasts.clear()
+      toasts.dismissNotices()
     },
     [],
   )
@@ -661,7 +661,10 @@ function BoardCanvas() {
       if (!card) return
       e.preventDefault()
       reveal(card, 0.55) // titles are edited on full Cards
-      ui.edit(card.id, 'title')
+      // An editor that opened again without the keyboard, with words that could not be saved: go into it.
+      const open = wrapRef.current?.querySelector<HTMLElement>(`.react-flow__node[data-id="${CSS.escape(card.id)}"] .qb-inline`)
+      if (open) open.focus({ preventScroll: true })
+      else ui.edit(card.id, 'title')
       return
     }
     const d = nudgeDelta(e.key, e.shiftKey)

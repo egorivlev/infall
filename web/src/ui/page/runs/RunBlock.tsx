@@ -10,7 +10,7 @@ import { initials } from '../../shell/initials'
 import { BlockTools } from '../BlockTools'
 import { MoreMenu } from '../MoreMenu'
 import type { MenuItem } from '../MoreMenu'
-import type { BlockHandlers } from '../BlockTools'
+import type { BlockHandlers, Draft } from '../BlockTools'
 import { memberName } from '../people'
 import { codeLines, figureSrc, formatDuration, formatElapsed, runtimeLine, SHOWN_PACKAGES } from './format'
 import { RunEditor } from './RunEditor'
@@ -274,6 +274,7 @@ type Props = {
   /** The open Branch: an execution belongs to the Branch it was started on. */
   branchId: string | undefined
   handlers: BlockHandlers
+  draft?: Draft
 }
 
 /**
@@ -287,7 +288,7 @@ type Props = {
  * Memoised like the other Blocks. `useRuns()` changes with every chunk of live output, so the
  * parts that are costly to render (code, figures, the stored output) are memoised below it.
  */
-export const RunBlock = memo(function RunBlock({ block, index, last, editing, canEdit, readOnly, branchId, handlers }: Props) {
+export const RunBlock = memo(function RunBlock({ block, index, last, editing, canEdit, readOnly, branchId, handlers, draft }: Props) {
   const { id, title, text } = block
   const { runner, live, last: lastOutcome } = useRuns()
   const actions = useBoardActions()
@@ -318,6 +319,8 @@ export const RunBlock = memo(function RunBlock({ block, index, last, editing, ca
           lang={block.run?.lang ?? ''}
           env={block.run?.env ?? ''}
           environments={(runner.available && runner.environments) || NO_ENVIRONMENTS}
+          draft={draft}
+          onAbandon={(left) => handlers.abandon(id, left)}
           onFinish={(result) => {
             refocus.current = true
             handlers.finishVisual(id, result) // a name and a text, like a Visual: one batch

@@ -20,6 +20,11 @@ export function clearSigningOut(): void {
   leaving = false
 }
 
+/** True from the moment "Sign out" is pressed until someone is signed in again. */
+export function signingOut(): boolean {
+  return leaving
+}
+
 /** True when the session of someone with `role` has just ended without them asking for it, and they were a Guest. */
 export function endedAsGuest(role: Role | null): boolean {
   return role === 'guest' && !leaving
