@@ -23,6 +23,7 @@ import { toBibtex } from '../page/bibtex/write'
 import { exportFile } from '../page/export/exportFile'
 import { fileName } from '../page/files'
 import { SuggestionsPanel } from '../suggestions'
+import { arrowRun } from './arrowRun'
 import { EmptyState, ErrorNote, LoadingNote } from './BoardMessage'
 import { boardScaleKey, typingIn } from './boardScaleKeys'
 import { ConnectionPopover } from './ConnectionPopover'
@@ -38,13 +39,12 @@ import {
   fitBounds,
   frameMembers,
   isCramped,
-  nudge,
   nudgeDelta,
   readingOrder,
   sidePanelsFit,
   viewToShow,
 } from './geometry'
-import type { Rect } from './geometry'
+import type { Positioned, Rect } from './geometry'
 import { Inspector } from './Inspector'
 import { freeSpot } from './place'
 import { PreviewBanner } from './PreviewBanner'
@@ -100,7 +100,12 @@ const HIDE_ATTRIBUTION = { hideAttribution: true } as const
 const NO_EDGES: ConnectionEdgeType[] = []
 /** How many frames a focus waits for a Card that is coming into view to be drawn. */
 const FOCUS_FRAMES = 30
-const TYPING = 'input, textarea, select, [contenteditable="true"], .qb-inspector, .qb-popover, .qb-status-menu, .qb-toasts'
+/** A Card or a Frame: with the Board itself, the only places the Board's keys act from. A control keeps its own keys. */
+const ON_THE_BOARD = '.react-flow__node'
+/** The one control on a Card. Tab goes on from it as from its Card. */
+const CARD_CONTROL = '.qb-card__status--btn'
+/** Controls with no use for Esc of their own: from them too it clears the selection. */
+const ESC_ALSO_FROM = `${CARD_CONTROL}, .qb-tools, .qb-hud`
 
 /**
  * The Board area: fills its positioned parent. The shell opens/closes the Board; this only reads and submits.
@@ -517,6 +522,8 @@ function BoardCanvas() {
   }, [request, cardsById, framesById, rf, readOnly, addCardAtCentre, addFrameAtCentre, canvasSize])
 
   // ---- React Flow callbacks: selection and in-progress geometry stay local ----
+  /** The pointer is dragging something, or resizing a Frame. */
+  const pointerHas = useRef(false)
   const onNodesChange = useCallback((changes: NodeChangeset<BoardNode>) => {
     const geo = new Map<string, Transient>()
     let sel: Set<string> | null = null
@@ -526,13 +533,19 @@ function BoardCanvas() {
         if (c.selected) sel.add(c.id)
         else sel.delete(c.id)
       } else if (c.type === 'position' && c.position) {
+        // After a drop at the edge React Flow may go on panning, and moving what was dropped: that is no drag.
+        if (c.dragging && !pointerHas.current) continue
         geo.set(c.id, { ...geo.get(c.id), x: c.position.x, y: c.position.y })
-      } else if (c.type === 'dimensions' && c.resizing && c.dimensions) {
-        geo.set(c.id, { ...geo.get(c.id), w: c.dimensions.width, h: c.dimensions.height })
+      } else if (c.type === 'dimensions' && c.resizing !== undefined) {
+        pointerHas.current = c.resizing
+        if (c.resizing && c.dimensions) geo.set(c.id, { ...geo.get(c.id), w: c.dimensions.width, h: c.dimensions.height })
       }
     }
     if (sel) ui.select(sel)
-    if (geo.size) ui.setTransient(geo)
+    if (geo.size) {
+      arrowRun.end() // the pointer has them now, and goes on from where the arrows put them
+      ui.setTransient(geo)
+    }
   }, [])
 
   const onEdgesChange = useCallback((changes: EdgeChangeset<ConnectionEdgeType>) => {
@@ -546,24 +559,39 @@ function BoardCanvas() {
     if (sel) ui.select(sel)
   }, [])
 
-  // On drop: one batch for everything that moved.
-  const onNodeDragStop = useCallback<OnNodeDrag<BoardNode>>(
-    (_e, _node, dragged) => {
+  // At the end of a drag or of a run of arrow presses: one batch for everything that moved and is still there.
+  const sendMoved = useCallback(
+    (items: readonly Positioned[]) => {
       const s = latest.current
-      const t = useBoardUi.getState().transient
-      const ids = dragged.map((n) => n.id)
       const batch: Op[] = []
-      for (const id of ids) {
-        const p = t.get(id)
+      for (const { id, x, y } of items) {
         const vm: CardVM | FrameVM | undefined = s.cards.find((c) => c.id === id) ?? s.frames.find((f) => f.id === id)
-        if (!vm || p?.x === undefined || p.y === undefined) continue
-        if (Math.round(p.x) !== vm.x || Math.round(p.y) !== vm.y) batch.push(...ops.move(id, p.x, p.y))
+        if (vm && (Math.round(x) !== vm.x || Math.round(y) !== vm.y)) batch.push(...ops.move(id, x, y))
       }
       if (batch.length) void actions.submit(batch)
-      ui.clearTransient(ids)
     },
     [latest, actions],
   )
+  const onNodeDragStop = useCallback<OnNodeDrag<BoardNode>>(
+    (_e, _node, dragged) => {
+      pointerHas.current = false
+      const t = useBoardUi.getState().transient
+      const ids = dragged.map((n) => n.id)
+      sendMoved(
+        ids.flatMap((id) => {
+          const p = t.get(id)
+          return p?.x === undefined || p.y === undefined ? [] : [{ id, x: p.x, y: p.y }]
+        }),
+      )
+      ui.clearTransient(ids)
+    },
+    [sendMoved],
+  )
+  const onNodeDragStart = useCallback(() => {
+    pointerHas.current = true
+  }, [])
+  // Leaving the Board sends what the arrow keys did (arrowRun.ts) before the shell closes it.
+  useLayoutEffect(() => () => arrowRun.end(), [])
 
   const onConnectEnd = useCallback<OnConnectEnd>(
     (event, state) => {
@@ -611,7 +639,11 @@ function BoardCanvas() {
   }
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.target instanceof Element && e.target.closest(TYPING)) return
+    // Keys from a dialog arrive here too: it is drawn elsewhere, but React hands them up to the Board.
+    const target = e.target instanceof Element ? e.target : null
+    if (!target) return
+    const here = target === e.currentTarget || target.matches(ON_THE_BOARD)
+    if (!here && !(e.key === 'Escape' && target.closest(ESC_ALSO_FROM)) && !(e.key === 'Tab' && target.matches(CARD_CONTROL))) return
     const s = latest.current
     const sel = useBoardUi.getState().selected
     const mod = e.metaKey || e.ctrlKey
@@ -628,7 +660,7 @@ function BoardCanvas() {
     }
     if (e.key === 'Tab' && !mod && !e.altKey) {
       const order = readingOrder(s.cards, s.frames)
-      const focusedId = e.target instanceof Element ? e.target.closest('.react-flow__node-card')?.getAttribute('data-id') : null
+      const focusedId = target.closest('.react-flow__node-card')?.getAttribute('data-id')
       const current = focusedId ?? (sel.size === 1 ? [...sel][0] : undefined)
       const i = current ? order.indexOf(current) : -1
       const nextId = order[i + (e.shiftKey ? -1 : 1)]
@@ -672,7 +704,9 @@ function BoardCanvas() {
       const items = [...s.cards, ...s.frames].filter((it) => sel.has(it.id))
       if (!items.length) return
       e.preventDefault()
-      void actions.submit(nudge(items, d).flatMap((p) => ops.move(p.id, p.x, p.y)))
+      // While the pointer drags or resizes something, where it lets go is what counts: the arrows do nothing.
+      if (pointerHas.current) return
+      arrowRun.press(items, d, sendMoved)
     }
   }
 
@@ -733,6 +767,7 @@ function BoardCanvas() {
         edgeTypes={edgeTypes}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
+        onNodeDragStart={onNodeDragStart}
         onNodeDragStop={onNodeDragStop}
         onConnectEnd={onConnectEnd}
         onPaneClick={onPaneClick}

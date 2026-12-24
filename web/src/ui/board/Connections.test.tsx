@@ -109,6 +109,14 @@ const onCard = async (id: string) => {
 const connected = (...list: Parameters<typeof ops.createConnection>[0][]) => server.commit(list.map((c) => ops.createConnection(c)), OTHER.id)
 
 describe('making a Connection', () => {
+  it('is within reach of the keyboard from the selected Card', async () => {
+    await onCard('b')
+    await keys('{Enter}') // the title editor; Tab leaves it for the controls around the Board
+    for (let i = 0; i < 30 && document.activeElement !== connectButton(); i++) await user.tab()
+    expect(connectButton()).toHaveFocus()
+    expect(inspector().getByRole('textbox', { name: 'Title' })).toHaveValue('Bosons')
+    expect(server.requests.filter((r) => r.path.endsWith('/ops'))).toEqual([])
+  })
 
   it('search by title, arrows, Enter: a Related Connection, one step, open for editing with focus on its kind', async () => {
     await onCard('a')

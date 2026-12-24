@@ -1,5 +1,5 @@
 // M4: opening a Card's Page from the Board, and what the Board does while the panel is open.
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const fake = await vi.hoisted(async () => (await import('../page/testkit')).createFakePageLib())
@@ -179,7 +179,7 @@ describe('the Page panel beside the Board', () => {
     act(() => pagePanel.open('a'))
   }
 
-  it('is mounted in the Board area, after the Board, and the Board stays usable', () => {
+  it('is mounted in the Board area, after the Board, and the Board stays usable', async () => {
     openA()
     const area = document.querySelector('.qb-area__canvas')!
     expect(area).toContainElement(panel())
@@ -188,7 +188,8 @@ describe('the Page panel beside the Board', () => {
     // The Board still answers: select another Card, nudge it.
     act(() => ui.select(['c']))
     fireEvent.keyDown(board(), { key: 'ArrowRight' })
-    expect(submit).toHaveBeenCalledTimes(1)
+    fireEvent.keyUp(board(), { key: 'ArrowRight' })
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1), { timeout: 3000 })
     expect(panel()).toBeInTheDocument()
   })
 

@@ -2,6 +2,7 @@
 // Each call is one gesture, so one step of Undo (docs/specs/undo.md decision 3).
 import { ApiError, board, ops, undo } from '../../lib'
 import type { GestureOptions, Kind, Op } from '../../lib'
+import { arrowRun } from './arrowRun'
 import { toasts } from './toastStore'
 import { showUndoNote } from './undoActions'
 
@@ -107,6 +108,7 @@ const MAX_BATCH = 200 // the sync layer's limit per submit
  */
 async function submit(batch: Op[], step?: GestureOptions, typed?: Typed): Promise<boolean> {
   if (batch.length === 0) return true
+  arrowRun.end() // what the arrow keys did came before this, in the requests and in the steps
   const ticket = ++tickets
   if (typed) newest.set(typed.field, ticket)
   try {
