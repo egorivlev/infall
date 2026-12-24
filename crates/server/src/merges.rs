@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::app::Shared;
+use crate::app::{Shared, write_content};
 use crate::auth::MemberOrAdmin;
 use crate::boards::{BranchInfo, changes_after};
 use crate::error::{ApiError, ApiJson, ApiQuery};
@@ -119,47 +119,50 @@ pub async fn apply(
         .map(|name| clean_name(name, "Checkpoint", MAX_CHECKPOINT_NAME_CHARS))
         .transpose()?;
     let plan = body.plan;
-    let target = plan.target.branch;
 
-    // As in `post_ops`: the write lock is held through persisting and broadcasting. The
-    // core recomputes the plan here and refuses any difference as stale.
-    let mut ws = st.workspace.write().await;
-    let mut next = ws.clone();
-    let head = next
-        .apply_merge(&plan, &decisions, who.id(), st.clock.now(), name.as_deref())
-        .map_err(refused)?;
     // Persisted even when no Change was appended: the Merge is remembered as the new
     // base between the two Branches, and a Checkpoint may have been made.
-    let next = crate::app::persist(&st, next).await?;
-    *ws = next;
-    let changes = ws
-        .branch(target)
-        .and_then(|b| changes_after(b, plan.target.seq))
-        .map(<[Change]>::to_vec)
-        .unwrap_or_default();
-    let checkpoint = match &name {
-        Some(name) => Some(
-            ws.checkpoints(target)
-                .into_iter()
-                .find(|c| &c.name == name)
-                .cloned()
-                .ok_or_else(|| ApiError::internal("the new Checkpoint is missing"))?,
-        ),
-        None => None,
-    };
-    if !changes.is_empty() {
-        Hub::broadcast_changes(&st, target, head.seq, &changes);
-    }
-    if let Some(checkpoint) = &checkpoint {
-        Hub::broadcast_checkpoint(&st, target, checkpoint);
-    }
-    let all: Vec<BranchInfo> = ws.branches().map(|b| BranchInfo::of(&ws, b)).collect();
-    Hub::broadcast_branches(&st, &all);
-    drop(ws);
+    write_content(
+        &st,
+        move |ws, now| {
+            // The core recomputes the plan here and refuses any difference as stale.
+            let head = ws
+                .apply_merge(&plan, &decisions, who.id(), now, name.as_deref())
+                .map_err(refused)?;
+            Ok((plan.target, head, name))
+        },
+        |st, ws, (before, head, name)| {
+            let target = before.branch;
+            let changes = ws
+                .branch(target)
+                .and_then(|b| changes_after(b, before.seq))
+                .map(<[Change]>::to_vec)
+                .unwrap_or_default();
+            let checkpoint = match &name {
+                Some(name) => Some(
+                    ws.checkpoints(target)
+                        .into_iter()
+                        .find(|c| &c.name == name)
+                        .cloned()
+                        .ok_or_else(|| ApiError::internal("the new Checkpoint is missing"))?,
+                ),
+                None => None,
+            };
+            if !changes.is_empty() {
+                Hub::broadcast_changes(st, target, head.seq, &changes);
+            }
+            if let Some(checkpoint) = &checkpoint {
+                Hub::broadcast_checkpoint(st, target, checkpoint);
+            }
+            let all: Vec<BranchInfo> = ws.branches().map(|b| BranchInfo::of(ws, b)).collect();
+            Hub::broadcast_branches(st, &all);
 
-    let mut out = json!({ "seq": head.seq, "changes": changes });
-    if let Some(checkpoint) = checkpoint {
-        out["checkpoint"] = json!(checkpoint);
-    }
-    Ok(Json(out))
+            let mut out = json!({ "seq": head.seq, "changes": changes });
+            if let Some(checkpoint) = checkpoint {
+                out["checkpoint"] = json!(checkpoint);
+            }
+            Ok(Json(out))
+        },
+    )
+    .await
 }

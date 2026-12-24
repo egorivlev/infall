@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::app::{Shared, blocking};
+use crate::app::{Shared, blocking, in_order};
 use crate::auth::MemberOrAdmin;
 use crate::error::{ApiError, ApiJson};
 use crate::live::Hub;
@@ -153,7 +153,7 @@ pub async fn patch_todo(
     let id = parse_id(&id)?;
     // Held from the read to the broadcast, so the rules are checked against what is
     // then changed.
-    let _order = st.hub.todo_order.lock().await;
+    let _order = in_order(&st, &st.hub.todo_order).await?;
     let mut todo = blocking(&st, move |s| s.todo(id))
         .await?
         .ok_or(ApiError::NotFound)?;
@@ -201,7 +201,7 @@ pub async fn delete_todo(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_id(&id)?;
-    let _order = st.hub.todo_order.lock().await;
+    let _order = in_order(&st, &st.hub.todo_order).await?;
     let todo = blocking(&st, move |s| s.todo(id))
         .await?
         .ok_or(ApiError::NotFound)?;

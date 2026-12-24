@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::app::{Shared, blocking};
+use crate::app::{Shared, blocking, in_order};
 use crate::auth::MemberOrAdmin;
 use crate::error::{ApiError, ApiJson};
 use crate::live::Hub;
@@ -328,7 +328,7 @@ pub async fn edit(
         Some(raw) => Some(clean_mentions(&st, raw).await?),
         None => None,
     };
-    let _order = st.hub.comment_order.lock().await;
+    let _order = in_order(&st, &st.hub.comment_order).await?;
     let mut comment = blocking(&st, move |s| s.comment(id))
         .await?
         .ok_or(ApiError::NotFound)?;
@@ -368,7 +368,7 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_id(&id)?;
-    let _order = st.hub.comment_order.lock().await;
+    let _order = in_order(&st, &st.hub.comment_order).await?;
     let comment = blocking(&st, move |s| s.comment(id))
         .await?
         .ok_or(ApiError::NotFound)?;
@@ -399,7 +399,7 @@ pub async fn set_resolved(
     ApiJson(body): ApiJson<Resolved>,
 ) -> Result<Json<Value>, ApiError> {
     let card = parse_id(&card)?;
-    let _order = st.hub.comment_order.lock().await;
+    let _order = in_order(&st, &st.hub.comment_order).await?;
     let (was, comments) = blocking(&st, move |s| s.comments(card)).await?;
     if comments.is_empty() {
         return Err(ApiError::NotFound);

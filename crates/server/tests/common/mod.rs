@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod gated;
 pub mod openrouter;
 
 use std::sync::Arc;

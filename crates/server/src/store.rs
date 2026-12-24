@@ -503,6 +503,14 @@ pub type StoreResult<T> = Result<T, StoreError>;
 /// Accounts, sessions, invites, To-dos, access tokens, Suggestions, AI settings and the
 /// Workspace (its Research Content).
 pub trait Store: Send + Sync + 'static {
+    /// Returns once a write that is under way is over. What only reads sees what was
+    /// committed before such a write and does not wait for it. A read that decides what is
+    /// written next calls this first: the write may be one whose client is gone, which holds
+    /// none of the `Hub`'s order locks any more, and must not be undone by the next.
+    fn settled(&self) -> StoreResult<()> {
+        Ok(())
+    }
+
     fn load_workspace(&self) -> StoreResult<Option<Workspace>>;
     /// Makes `ws` the stored Workspace, atomically. The SQLite store writes only what
     /// differs from what it holds: for the usual `ws` — the stored one with Changes,
@@ -1777,6 +1785,10 @@ fn claim_member_on(conn: &Connection, m: &MemberRecord) -> StoreResult<()> {
 }
 
 impl Store for SqliteStore {
+    fn settled(&self) -> StoreResult<()> {
+        self.conn().map(drop)
+    }
+
     fn remove_setting(&self, name: &str) -> StoreResult<()> {
         self.conn()?
             .execute("DELETE FROM settings WHERE name = ?1", params![name])?;
@@ -1994,8 +2006,11 @@ impl Store for SqliteStore {
         let ws = content::load(&conn);
         let epoch = setting_on(&conn, CONTENT_EPOCH_SETTING);
         conn.execute_batch("COMMIT")?;
+        // Remembered only with the Workspace it belongs to: after a read that failed, the
+        // caller still has the one from before, which must not be written over this one.
+        let ws = ws?;
         *self.epoch()? = epoch?;
-        ws
+        Ok(ws)
     }
 
     fn save_workspace(&self, ws: &Workspace) -> StoreResult<()> {

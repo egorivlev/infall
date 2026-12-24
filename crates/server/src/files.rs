@@ -289,25 +289,21 @@ where
     B: AsRef<[u8]>,
 {
     let scratch = crate::transfer::scratch_file(st, "pdf")?;
-    let result = async {
-        let got = receive(stream, &scratch, st.config.max_pdf_bytes, idle)
-            .await
-            .map_err(&fault)?;
-        let (hash, size, at) = (got.hash.clone(), got.size, st.clock.now());
-        let from = scratch.clone();
-        let new = blocking(st, move |s| s.insert_pdf(&hash, size, &from, at)).await?;
-        if new {
-            tracing::info!(size = got.size, "pdf stored");
-        }
-        Ok(Stored {
-            hash: got.hash,
-            size: got.size,
-            pages: None,
-        })
+    let got = receive(stream, scratch.path(), st.config.max_pdf_bytes, idle)
+        .await
+        .map_err(&fault)?;
+    let (hash, size, at) = (got.hash.clone(), got.size, st.clock.now());
+    // The store's thread keeps the file for as long as it reads it, whether or not this
+    // request is still there.
+    let new = blocking(st, move |s| s.insert_pdf(&hash, size, scratch.path(), at)).await?;
+    if new {
+        tracing::info!(size = got.size, "pdf stored");
     }
-    .await;
-    let _ = tokio::fs::remove_file(&scratch).await;
-    result
+    Ok(Stored {
+        hash: got.hash,
+        size: got.size,
+        pages: None,
+    })
 }
 
 /// `PUT /api/files/pdf`: the body is the PDF. Answers its hash and size; storing the same

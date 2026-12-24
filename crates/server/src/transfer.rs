@@ -15,7 +15,7 @@ use futures_util::StreamExt;
 use infall_core::{BranchId, MemberId, Workspace};
 use serde_json::{Value, json};
 
-use crate::app::{AppState, Shared, blocking};
+use crate::app::{AppState, Shared, blocking, to_its_end};
 use crate::auth::{Admin, normalize_email};
 use crate::error::ApiError;
 use crate::live::Hub;
@@ -58,9 +58,26 @@ pub async fn is_empty(st: &Shared) -> Result<bool, ApiError> {
     Ok(todos == 0 && comments == 0)
 }
 
+/// The path of a private scratch file. The file, and whatever SQLite kept beside it, is
+/// removed when this is dropped: when the work on it is over, and also when the client goes
+/// away before that.
+pub(crate) struct Scratch(PathBuf);
+
+impl Scratch {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        remove_scratch(&self.0);
+    }
+}
+
 /// Where this server makes its private scratch files: beside its database, or in the
 /// system's temporary folder for a database that is not a file.
-pub(crate) fn scratch_file(st: &AppState, what: &str) -> Result<PathBuf, ApiError> {
+pub(crate) fn scratch_file(st: &AppState, what: &str) -> Result<Scratch, ApiError> {
     let db = &st.config.db;
     let name = db.to_string_lossy();
     let base = if name.is_empty() || name == ":memory:" || name.starts_with("file:") {
@@ -68,7 +85,9 @@ pub(crate) fn scratch_file(st: &AppState, what: &str) -> Result<PathBuf, ApiErro
     } else {
         db.clone()
     };
-    scratch_path(&base, what).map_err(ApiError::internal)
+    scratch_path(&base, what)
+        .map(Scratch)
+        .map_err(ApiError::internal)
 }
 
 /// Why bringing a file in did not happen.
@@ -158,8 +177,14 @@ fn too_large_file(size: Option<u64>, limit: u64) -> ApiError {
 }
 
 /// Writes the request body to `to` (a new private file) as it arrives, refusing more than
-/// `limit` bytes. Nothing of it is kept in memory beyond the part on its way to the disk.
-async fn receive(headers: &HeaderMap, body: Body, to: &Path, limit: u64) -> Result<(), ApiError> {
+/// `limit` bytes. Nothing of it is kept in memory beyond the part on its way to the disk,
+/// where it is only once the file this returns is flushed and synced.
+async fn receive(
+    headers: &HeaderMap,
+    body: Body,
+    to: &Path,
+    limit: u64,
+) -> Result<tokio::fs::File, ApiError> {
     use tokio::io::AsyncWriteExt;
     let declared = headers
         .get(CONTENT_LENGTH)
@@ -183,9 +208,7 @@ async fn receive(headers: &HeaderMap, body: Body, to: &Path, limit: u64) -> Resu
         }
         file.write_all(&chunk).await.map_err(ApiError::internal)?;
     }
-    file.flush().await.map_err(ApiError::internal)?;
-    file.sync_all().await.map_err(ApiError::internal)?;
-    Ok(())
+    Ok(file)
 }
 
 /// `POST /api/workspace/import`: an Admin of an empty Team Workspace brings in a Workspace
@@ -193,7 +216,8 @@ async fn receive(headers: &HeaderMap, body: Body, to: &Path, limit: u64) -> Resu
 /// Workspace's file: its Member's work becomes the Admin's (decision 2). A Team Workspace's:
 /// who exported it becomes the Admin, every other Member arrives as a name that cannot sign
 /// in (decision 7). One transaction: on any failure nothing changes. Then everyone connected
-/// catches up with the new Workspace.
+/// catches up with the new Workspace. A client that goes away before the whole file was read
+/// ends it with nothing changed; one that goes away later does not.
 pub async fn import(
     State(st): State<Shared>,
     Admin(who): Admin,
@@ -205,27 +229,30 @@ pub async fn import(
         return Err(ApiError::NotEmpty);
     }
     let scratch = scratch_file(&st, "upload")?;
-    let result = import_from(&st, &headers, body, &scratch, who.id()).await;
-    let _ = tokio::task::spawn_blocking(move || remove_scratch(&scratch)).await;
-    result
+    let file = receive(&headers, body, scratch.path(), st.config.max_import_bytes).await?;
+    // Nothing is awaited between the end of the body and this task, so from there on the
+    // import no longer needs its client.
+    to_its_end(&st, import_from(st.clone(), file, scratch, who.id())).await
 }
 
+/// Brings in the Workspace file that was written whole to `file`, which is at `scratch`.
 async fn import_from(
-    st: &Shared,
-    headers: &HeaderMap,
-    body: Body,
-    scratch: &Path,
+    st: Shared,
+    mut file: tokio::fs::File,
+    scratch: Scratch,
     admin: MemberId,
 ) -> Result<Json<Value>, ApiError> {
-    receive(headers, body, scratch, st.config.max_import_bytes).await?;
+    use tokio::io::AsyncWriteExt;
+    file.flush().await.map_err(ApiError::internal)?;
+    file.sync_all().await.map_err(ApiError::internal)?;
+    drop(file);
     // The write lock is held from the check to the new Workspace being in memory, so no
     // edit falls in between.
     let mut ws = st.workspace.write().await;
     let team_main = main_of(&ws);
     let store = st.store.clone();
-    let scratch = scratch.to_path_buf();
     let (facts, fresh) = tokio::task::spawn_blocking(move || {
-        let facts = bring_in(&*store, &scratch, admin, team_main)?;
+        let facts = bring_in(&*store, scratch.path(), admin, team_main)?;
         let fresh = store
             .load_workspace()
             .map_err(BringError::Store)?
@@ -235,9 +262,10 @@ async fn import_from(
     .await
     .map_err(|e| ApiError::internal(format!("import task failed: {e}")))??;
     *ws = fresh;
+    // Before the lock goes, so that no edit's frame is ahead of it.
+    Hub::broadcast_resync(&st);
     drop(ws);
-    Hub::broadcast_resync(st);
-    let members = blocking(st, |s| s.members()).await?;
+    let members = blocking(&st, |s| s.members()).await?;
     tracing::info!(admin = %admin.0, you_were = %facts.owner_name, "workspace file brought in");
     Ok(Json(json!({
         "members": member_list(&members),
@@ -272,30 +300,26 @@ pub async fn export(State(st): State<Shared>, Admin(who): Admin) -> Result<Respo
     let db = st.config.db.clone();
     let dest = scratch_file(&st, "download")?;
     let by = who.id();
-    {
-        let (db, dest) = (db.clone(), dest.clone());
-        tokio::task::spawn_blocking(move || {
-            export_file(&db, &dest, Some(by), ExportOptions::default())
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("export task failed: {e}")))?
-        .map_err(ApiError::internal)?;
-    }
+    let dest = tokio::task::spawn_blocking(move || {
+        export_file(&db, dest.path(), Some(by), ExportOptions::default()).map(|()| dest)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("export task failed: {e}")))?
+    .map_err(ApiError::internal)?;
     tracing::info!(by = %by.0, "workspace file exported");
-    let file = tokio::fs::File::open(&dest)
+    let file = tokio::fs::File::open(dest.path())
         .await
         .map_err(ApiError::internal)?;
     let len = file.metadata().await.map_err(ApiError::internal)?.len();
     // An open file stays readable once its name is gone (unix); elsewhere it goes at the end.
-    #[cfg(unix)]
-    let _ = std::fs::remove_file(&dest);
+    let dest = (!cfg!(unix)).then_some(dest);
     let stream = futures_util::stream::unfold(Some((file, dest)), |state| async move {
         let (mut file, dest) = state?;
         let mut buf = vec![0u8; 64 * 1024];
         match file.read(&mut buf).await {
             Ok(0) => {
                 drop(file);
-                let _ = std::fs::remove_file(&dest);
+                drop(dest);
                 None
             }
             Ok(n) => {
@@ -307,7 +331,7 @@ pub async fn export(State(st): State<Shared>, Admin(who): Admin) -> Result<Respo
             }
             Err(e) => {
                 drop(file);
-                let _ = std::fs::remove_file(&dest);
+                drop(dest);
                 Some((Err(e), None))
             }
         }

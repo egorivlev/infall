@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::app::{Shared, blocking};
+use crate::app::{Shared, blocking, in_order, to_its_end};
 use crate::auth::{
     Admin, MemberOrAdmin, check_new_password, hash_password, hashing, new_token, normalize_email,
     start_session, token_hash,
@@ -182,24 +182,34 @@ pub async fn delete_member(
     if id == who.id() {
         return Err(ApiError::Forbidden("An Admin cannot remove themself."));
     }
-    // Their own To-dos go with the account, in the same store transaction.
-    let order = st.hub.todo_order.lock().await;
-    let (removed, todos_changed) = blocking(&st, move |s| {
-        let before = s.todos()?.len();
-        let removed = s.delete_member(id)?;
-        Ok((removed, s.todos()?.len() != before))
+    // To its end, so that whoever is removed is also disconnected when the Admin's client
+    // goes away meanwhile.
+    let own = st.clone();
+    to_its_end(&st, async move {
+        let st = own;
+        // Their own To-dos go with the account, in the same store transaction.
+        let _order = in_order(&st, &st.hub.todo_order).await?;
+        let (removed, before) = blocking(&st, move |s| {
+            let before = s.todos()?.len();
+            Ok((s.delete_member(id)?, before))
+        })
+        .await?;
+        if !removed {
+            return Err(ApiError::NotFound);
+        }
+        Hub::disconnect_member(&st, id);
+        tracing::info!(member = %id.0, by = %who.id().0, "member removed");
+        // They are removed, whether or not the others can be sent the To-dos that are left.
+        match blocking(&st, |s| s.todos()).await {
+            Ok(todos) if todos.len() != before => Hub::broadcast_todos(&st, &todos),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("the To-dos could not be sent after a Member was removed: {e}");
+            }
+        }
+        Ok(Json(json!({})))
     })
-    .await?;
-    if !removed {
-        return Err(ApiError::NotFound);
-    }
-    if todos_changed {
-        crate::todos::broadcast(&st).await?;
-    }
-    drop(order);
-    Hub::disconnect_member(&st, id);
-    tracing::info!(member = %id.0, by = %who.id().0, "member removed");
-    Ok(Json(json!({})))
+    .await
 }
 
 // ---------------------------------------------------------------- invites
