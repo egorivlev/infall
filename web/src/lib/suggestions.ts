@@ -453,7 +453,7 @@ export function createSuggestions(boardSync: BoardSync) {
     confirmed = confirmed.some((x) => x.id === s.id) ? confirmed.map((x) => (x.id === s.id ? s : x)) : [...confirmed, s]
   }
 
-  function open(): { id: string; token: number } {
+  function open(): NonNullable<ReturnType<BoardSync['internal']['target']>> {
     const at = boardSync.internal.target()
     if (!at) throw new ApiError(400, 'board_not_open', 'The Board is not open.')
     return at
@@ -543,8 +543,8 @@ export function createSuggestions(boardSync: BoardSync) {
         // The Changes are ordinary edits: the Board takes them from here or from the socket, whichever comes first.
         // Accepting is one step of Undo (decision 4): taking it back removes what it added.
         (answer) => {
-          boardSync.internal.confirm(at.token, answer.seq, answer.changes)
-          undoFor(boardSync).internal.record(at.token, toSend, answer.changes, answer.seq)
+          const there = boardSync.internal.confirm(at.token, answer.seq, answer.changes, at.asked)
+          if (there) undoFor(boardSync).internal.record(at.token, toSend, answer.changes, answer.seq)
         },
       )
       return made

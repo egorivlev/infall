@@ -269,6 +269,176 @@ describe('the list ends', () => {
   })
 })
 
+/** The connection drops and is made again, as the server does it: `subscribed`, then the Changes after what we have. */
+async function reconnect(branch = 'main') {
+  const b = server.find(branch)
+  ws.drop()
+  timers.fireNext()
+  ws = FakeSocket.last()
+  ws.open()
+  const sub = ws.sent.at(-1)
+  if (sub?.type !== 'subscribe') throw new Error('no subscribe')
+  ws.receive({ type: 'subscribed', branch: b.info.id, seq: b.log.length })
+  if (sub.after < b.log.length) ws.receive(server.frameFor(b.log.slice(sub.after), branch))
+  await settle()
+}
+
+describe('a recovery that fails', () => {
+  it('keeps the steps, and what it brings in the end is checked', async () => {
+    await gesture([ops.setStatus('c', 'reading')])
+    await gesture([ops.setText('a', 'title', 'Axion')])
+    server.failChanges = true
+    server.failBoard = 1
+    server.commit([ops.setText('a', 'title', 'Ana’s')], ANA.id) // its frame never arrives
+    theirs(ops.move('b', 1, 1))
+    await settle()
+    expect(sync.store.getState().snapshot.status).toBe('reconnecting')
+    expect(u.current().undo).toBe('Rename Card Axions → Axion')
+    server.failChanges = false
+    timers.fireNext()
+    await settle()
+    expect(sync.store.getState().snapshot.status).toBe('live')
+    expect(await u.undo()).toEqual({ done: false, note: 'Not undone — Ana changed this since.' })
+    expect((await u.undo())?.note).toBe('Undid Status: Chirality → Reading.')
+  })
+  it('Undo and Redo go on working meanwhile', async () => {
+    await gesture(ops.move('a', 40, 40))
+    server.failChanges = true
+    server.failBoard = 100
+    server.commit([ops.setText('b', 'title', 'Ana’s')], ANA.id)
+    theirs(ops.move('b', 1, 1))
+    await settle()
+    expect((await u.undo())?.note).toBe('Undid Move 1 Card.')
+    expect(field('a', 'x')).toEqual({ Float: 0 })
+    expect((await u.redo())?.note).toBe('Redid Move 1 Card.')
+    server.failChanges = false
+    timers.fireNext()
+    await settle()
+    expect(sync.internal.entities()).toEqual(server.entities)
+    expect(u.current().undo).toBe('Move 1 Card')
+  })
+  it('an old Board answer that arrives late takes nothing from the lists', async () => {
+    await gesture([ops.setStatus('a', 'reading')])
+    let release!: () => void
+    const wait = new Promise<void>((r) => (release = r))
+    const inner = server.fetch
+    vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+      const res = await inner(path, init)
+      if (path.endsWith('/board')) await wait
+      return res
+    })
+    server.failChanges = true
+    const first = server.external(ops.move('b', 1, 1), ANA.id)
+    const second = server.external(ops.move('b', 2, 2), ANA.id)
+    ws.receive(second)
+    await settle()
+    ws.receive(first)
+    ws.receive(second)
+    theirs(ops.move('b', 3, 3))
+    release()
+    await settle()
+    expect(u.current().undo).toBe('Status: Axions → Reading')
+    expect((await u.undo())?.done).toBe(true)
+  })
+})
+
+describe('a server put back from a backup', () => {
+  it('ends the lists of every Branch: their Changes may no longer exist', async () => {
+    server.fork('try', { branch: 'main-id', seq: 4 })
+    await openLive('try')
+    await gesture([ops.setStatus('b', 'understood')])
+    await openLive('main')
+    await gesture([ops.setStatus('a', 'reading')])
+    await gesture([ops.setText('a', 'title', 'Axion')])
+    await u.undo()
+    expect(u.current()).toEqual({ undo: 'Status: Axions → Reading', redo: 'Rename Card Axions → Axion' })
+    server.putBack(4)
+    await reconnect()
+    expect(u.current()).toEqual({ undo: null, redo: null })
+    expect(await u.undo()).toEqual({ done: false, note: NOTHING_TO_UNDO })
+    expect(await u.redo()).toEqual({ done: false, note: NOTHING_TO_REDO })
+    // from here on it works as ever, past the old number too
+    for (const x of [10, 20, 30, 40, 50]) await gesture(ops.move('a', x, 0))
+    expect((await u.undo())?.note).toBe('Undid Move 1 Card.')
+    expect(field('a', 'x')).toEqual({ Float: 40 })
+    await openLive('try')
+    expect(u.current().undo).toBeNull()
+  })
+  it('ends them too when it has as many Changes again, but other ones', async () => {
+    await gesture([ops.setStatus('a', 'reading')])
+    server.putBack(4)
+    server.commit([ops.setStatus('a', 'dead_end')], ANA.id)
+    await reconnect()
+    expect(field('a', 'status')).toEqual(server.entities.a!.fields.status)
+    expect(u.current().undo).toBeNull()
+  })
+  it('is noticed on coming back to a Branch that has fewer Changes than were seen there', async () => {
+    server.fork('try', { branch: 'main-id', seq: 4 })
+    await openLive('try')
+    await gesture([ops.setStatus('b', 'understood')])
+    await gesture([ops.setStatus('c', 'understood')])
+    expect(u.current().undo).toBe('Status: Chirality → Understood')
+    await openLive('main') // which lost nothing
+    server.putBack(1, 'try')
+    await openLive('try')
+    expect(u.current().undo).toBeNull()
+    // the number it knows of this Branch is the server's now: what Ana does next is checked
+    await gesture([ops.setText('a', 'title', 'Axion')])
+    ws.receive(server.external([ops.setText('a', 'title', 'Ana’s')], ANA.id, 'try'))
+    expect(await u.undo()).toEqual({ done: false, note: 'Not undone — Ana changed this since.' })
+  })
+  it('is not one whose Board is merely slower than a later answer', async () => {
+    server.fork('try', { branch: 'main-id', seq: 4 })
+    await gesture([ops.setStatus('a', 'reading')])
+    await openLive('try')
+    server.commit(ops.move('b', 1, 1), ANA.id, 'main-id')
+    // Back on main and away and back at once: the first visit's request for Changes is answered late, with more than
+    // the second visit's Board, and is here before it.
+    let changes!: () => void
+    let board!: () => void
+    const inner = server.fetch
+    let hold = false
+    vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+      if (path.includes('main-id/changes')) await new Promise<void>((r) => (changes = r))
+      const res = await inner(path, init)
+      if (hold && path.endsWith('main-id/board')) await new Promise<void>((r) => (board = r))
+      return res
+    })
+    await sync.open('main')
+    await sync.open('try')
+    hold = true
+    const again = sync.open('main')
+    await settle()
+    const frame = server.external(ops.move('b', 2, 2), ANA.id)
+    changes()
+    await settle()
+    board()
+    await again
+    ws = FakeSocket.last()
+    ws.open()
+    ws.receive({ type: 'subscribed', branch: 'main-id', seq: server.seq })
+    ws.receive(frame)
+    changes()
+    await settle()
+    expect(sync.internal.entities()).toEqual(server.entities)
+    expect(u.current().undo).toBe('Status: Axions → Reading')
+    expect((await u.undo())?.done).toBe(true)
+  })
+  it('an Undo pressed before it is noticed has nothing left to undo', async () => {
+    await gesture([ops.setStatus('a', 'reading')])
+    let release!: () => void
+    server.gate = new Promise<void>((r) => (release = r))
+    void gesture([ops.setText('a', 'title', 'Axion')])
+    const pressed = u.undo() // waits for that edit to be answered
+    server.putBack(4)
+    await reconnect()
+    release()
+    server.gate = null
+    expect(await pressed).toEqual({ done: false, note: NOTHING_TO_UNDO })
+    expect(field('a', 'title')).toEqual({ Text: 'Axion' }) // the edit itself was still sent
+  })
+})
+
 describe('accepting a Suggestion', () => {
   it('is a step, and Undo removes what it added', async () => {
     u.internal.dispose()

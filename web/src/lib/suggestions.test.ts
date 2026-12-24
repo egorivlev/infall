@@ -446,6 +446,15 @@ describe('accept', () => {
     expect(states()).toEqual(['s3:accepted'])
     expect(item('s3')).not.toHaveProperty('existingSource')
   })
+  it('gives the Board the server’s when the answer shows that the server lost Changes', async () => {
+    const s = server.suggest({ connection: { from: 'a', to: 'b', kind: 'related' } })
+    await openLive()
+    server.putBack(2) // Card c is lost
+    await suggestions.accept(s.id) // Change 3 again
+    await settle()
+    expect(sync.internal.entities()).toEqual(server.entities)
+    expect(sync.internal.target()?.seq).toBe(3)
+  })
   it('an existing Source: posts only the Attachment', async () => {
     server.commit([ops.createSource({ id: 'known', url: 'https://arxiv.org/abs/2007.14384' }), ops.attach({ id: 'att', card: 'b', source: 'known' })], OTHER.id)
     server.suggest({ card: 'a', source: WANG })

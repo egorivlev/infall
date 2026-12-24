@@ -563,6 +563,17 @@ describe('merge.apply', () => {
     expect(board().branch).toMatchObject({ checkpoints: 1 })
   })
 
+  it('gives it the server’s Board when the answer shows that the server lost Changes', async () => {
+    server.commit([card('x', 'Lost')], OTHER.id)
+    await sync.open('main') // 8 Changes, loaded whole; the socket never connects
+    server.putBack(7)
+    decideAll()
+    await merge.apply() // 7 + 4: past our 8, and it seems to overlap
+    await settle()
+    expect(board().seq).toBe(11)
+    expect(sync.internal.entities()).toEqual(server.entities)
+  })
+
   it('leaves the open Board alone when it shows another Branch', async () => {
     await sync.open('try')
     const ws = FakeSocket.last()

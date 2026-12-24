@@ -14,6 +14,7 @@ import { UndoButtons } from '../board/UndoButtons'
 import { useBoardActions } from '../board/useBoardActions'
 import { formatTime } from '../shell/dates'
 import { initials } from '../shell/initials'
+import { SYNC_STATES } from '../shell/syncStates'
 import { Blocks } from './Blocks'
 import { Comments } from './comments/Comments'
 import { DraftArea } from './DraftArea'
@@ -266,9 +267,9 @@ export function PagePanel({ cardId, full, onClose }: Props) {
     ? 'Read-only'
     : editor
       ? `Read-only while ${firstName(editor.member?.name)} edits`
-      : board.pending > 0
+      : board.status === 'live' && board.pending > 0
         ? 'Syncing…'
-        : 'Synced'
+        : SYNC_STATES[board.status].word
   const label = card ? `Page of ${card.title || 'Untitled'}` : waiting ? 'Page' : 'Page of a removed Card'
 
   if (reading) {

@@ -116,6 +116,18 @@ describe('Page panel: frame', () => {
     expect(head.getByText('Syncing…')).toBeInTheDocument()
   })
 
+  it.each([
+    ['reconnecting', 'Reconnecting…'],
+    ['error', 'Offline'],
+  ] as const)('does not say "Synced" while the Board is %s', (status, word) => {
+    open()
+    act(() => boardStore.setState({ status, pending: 1 }))
+    const head = within(panel().querySelector('header')!)
+    expect(head.getByText(word)).toBeInTheDocument()
+    expect(head.queryByText('Synced')).toBeNull()
+    expect(head.queryByText('Syncing…')).toBeNull()
+  })
+
   it('leaves the Frame out when the Card sits in none', () => {
     act(() => boardStore.setState({ frames: [] }))
     open()

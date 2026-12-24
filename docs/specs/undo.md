@@ -65,7 +65,7 @@ The decisions above stand. The code on `main` (`web/src/lib/undo*.ts`, `web/src/
 
 - **Keys**: Ctrl+Y redoes on Windows and Linux only, not on a Mac; no key acts with Alt, or with Cmd and Ctrl together. Besides text fields (decision 6), the keys are also left alone inside a modal dialog such as Import BibTeX.
 - **Joining** (decisions 3 and 6): a Card, Frame or block just added and the text typed into it right after are one step ("Add Card Axions"); an empty block added and removed again leaves no step.
-- **When a list is cleared** (decision 4, more cases): also when the Board had to be fetched again (Changes it never saw cannot be checked), when the catch-up fetch on returning to a Branch fails, and every list when the signed-in Member changes.
+- **When a list is cleared** (decision 4, more cases): also when the Board had to be fetched again (Changes it never saw cannot be checked), when the catch-up fetch on returning to a Branch fails, every list when the signed-in Member changes or when the server was put back from a backup, and a Branch's list when that Branch has fewer Changes than this window saw there.
 - **Your own Changes from outside the list** (another window, a Run's result) count as someone else's for decision 5: "Not undone — you changed this since."
 - **A refused Undo** keeps its step: "Could not undo … — the Board was updated meanwhile. Try again."
 - **The Edit menu** (decision 11): the page owns the keys on every platform; the menu shows the app's own item, named for the step, only while the main window has focus and the page names a step, and the system's own item otherwise (macOS, Windows). Linux has an **Edit** menu of its own whose two items have no keys and are greyed out when there is nothing to do.

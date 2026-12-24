@@ -167,7 +167,12 @@ Server → client:
 ```
 
 - After `subscribe`, the server sends `subscribed`, then one `changes` frame with everything after `after` if there is any, then `presence`.
-- Every successful `POST …/ops` is broadcast to every subscriber of that Branch **including the sender**, in order. A client applies a `changes` frame only when `seq - changes.length` equals its own seq; otherwise it refetches the Board.
+- Every successful `POST …/ops` is broadcast to every subscriber of that Branch **including the sender**, in order. A client applies the Changes of a `changes` frame that come after its own seq, when the frame begins at or below it (`seq - changes.length`), and ignores a frame that brings nothing new. When the frame begins above its own seq, it asks for the Changes in between (`GET …/changes?after=`); it fetches the whole Board only when these cannot be had or Changes do not apply.
+- What clients rely on, to tell a late answer from a server that lost Changes (the web client's rule is in [CONTRACT.md](../../web/src/lib/CONTRACT.md), "Never behind while it says Synced"):
+  - **A head is never older than the question.** `seq` in `subscribed`, in `GET …/changes` and in `GET …/board` (without `at`) is the Branch's head at a moment after the request arrived; nothing between client and server may answer these from a cache. A write that makes Changes (`POST …/ops`, a Restore, a Merge, an accepted Suggestion) answers with exactly the Changes it made, and with the head right after them.
+  - **A Change keeps its id and its place** in its Branch, and an id is never used for another Change.
+  - **Changes are only added.** A head falls, or another Change stands in the place of a known one, only when the server was put back from a backup. The server was restarted then, so every connection has been dropped.
+  - `subscribe` with an `after` past the head is answered with `subscribed` and no `changes` frame; the lower `seq` is how the client learns of it. `GET …/board` does not name its last Change, so a client that has seen no Change since it fetched the Board cannot tell a server that was put back and has reached the same head again.
 - `presence` is re-sent to a Branch's subscribers whenever its set changes. A Member connected twice appears once.
 - The server pings every 30 s and drops a connection that misses two.
 

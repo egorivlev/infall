@@ -100,6 +100,7 @@ export function createGraph(boardSync: BoardSync, options: GraphOptions = {}) {
   let gen = 0
   let fetching: Promise<void> | null = null
   let again = false
+  let stale = false // the server lost Changes: the graph shown is neither added to nor kept beside a fetched one
   let stop: (() => void)[] = []
 
   function publish(next: GraphSnapshot) {
@@ -114,8 +115,10 @@ export function createGraph(boardSync: BoardSync, options: GraphOptions = {}) {
 
   async function fetchOnce(g: number): Promise<void> {
     const sent = store.getState().snapshot.graph
+    const known = stale
     const got = await request<GraphResponse>('GET', `/api/graph?gap_ms=${gapMs}`)
-    if (g !== gen) return
+    if (g !== gen || known !== stale) return // asked before the loss: the loop asks again
+    stale = false
     // A Branch that gained Changes here while the request was on its way keeps them.
     const now = store.getState().snapshot.graph
     let graph = got
@@ -169,13 +172,19 @@ export function createGraph(boardSync: BoardSync, options: GraphOptions = {}) {
   function onSync(e: SyncEvent) {
     const graph = store.getState().snapshot.graph
     if (!opened || !graph) return
+    if (e.type === 'rewound') {
+      stale = true
+      text.clear() // the same row can now stand for other Changes
+      void refresh().catch(() => {})
+      return
+    }
     if (e.type === 'checkpoint') {
       void refresh().catch(() => {}) // the Activity it falls in is split: its times come from the server
       return
     }
     const t = boardSync.internal.target()
     if (!t) return
-    const next = e.changes.length > 0 ? extendGraph(graph, t.id, e.seq - e.changes.length, e.changes, gapMs) : null
+    const next = !stale && e.changes.length > 0 ? extendGraph(graph, t.id, e.seq - e.changes.length, e.changes, gapMs) : null
     if (next) setGraph(next)
     else void refresh().catch(() => {})
   }
@@ -230,6 +239,7 @@ export function createGraph(boardSync: BoardSync, options: GraphOptions = {}) {
     stop = []
     fetching = null
     again = false
+    stale = false
     text.clear()
     publish(IDLE)
   }

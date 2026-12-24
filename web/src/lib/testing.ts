@@ -715,6 +715,17 @@ export class FakeServer {
     return changes
   }
 
+  /**
+   * Plays a server put back from a backup made when the Branch had `seq` Changes: the later ones, and the Checkpoints
+   * on them, are gone. Its sockets are the test's to drop. New Changes get new ids, as on a real server.
+   */
+  putBack(seq: number, key?: string): void {
+    const b = this.find(key)
+    b.entities = this.boardAt(b, seq)
+    b.log = b.log.slice(0, seq)
+    b.checkpoints = b.checkpoints.filter((c) => c.moment.seq <= seq)
+  }
+
   /** Forks a Branch as the server would; returns it. Its id is `<name>-id`. */
   fork(name: string, from: Moment, author = this.actor.id): FakeBranch {
     const source = this.find(from.branch)
@@ -1618,9 +1629,10 @@ export class FakeServer {
       const r = applyOps(b.entities, body.ops)
       if (!r.ok) return this.respond(fail(409, 'rejected', r.rejection.message, r.rejection))
       const changes = this.commit(body.ops, this.actor.id, id)
+      const seq = b.log.length // the head after them, whatever is added while the answer waits
       this.lastPostFrame = this.frameFor(changes, id)
       if (this.responseGate) await this.responseGate
-      return this.json(200, { seq: b.log.length, changes })
+      return this.json(200, { seq, changes })
     }
     if (guest) return this.respond(forbidden)
     if (what === 'checkpoints' && method === 'GET') return this.json(200, { checkpoints: b.checkpoints })
