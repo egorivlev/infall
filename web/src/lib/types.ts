@@ -384,8 +384,12 @@ export type InfallDesktop = {
   saveFile?: (file: { suggestedName: string; text: string }) => Promise<boolean>
   /** M18: the system's save dialog, then the bytes written as they are; false when cancelled. Absent in an older app. */
   saveBinaryFile?: (file: { suggestedName: string; bytes: Uint8Array }) => Promise<boolean>
-  /** M18 (team-move.md, Contract C): the pending move to this origin — its Workspace name and file size — or null. Only on that origin. */
-  moveHandover?: () => Promise<{ name: string; size: number } | null>
+  /**
+   * M18 (team-move.md, Contract C): the pending move to this origin — its Workspace name and file size — or null. Only
+   * on that origin. `sent`: the file was handed to a page that never told the outcome (absent in older apps). Rejects
+   * with a sentence when the app could not make the file again; the move stays pending.
+   */
+  moveHandover?: () => Promise<{ name: string; size: number; sent?: boolean } | null>
   /** M18: the pending move's Workspace file. */
   moveFile?: () => Promise<Uint8Array>
   /**

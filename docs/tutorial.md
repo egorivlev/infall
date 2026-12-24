@@ -96,6 +96,8 @@ Close the Page with **✕** at its top right, or Esc. **⤢** beside it opens th
 
 Click a Connection to change it later; **Delete Connection** is in the same box. The Connections of a Card are also listed in its panel and at the bottom of its Page.
 
+Without the mouse: in the Card's panel, under **Connections**, press **Connect to a Card…**, type part of the other Card's title and press Enter; **Edit** beside a Connection changes its kind and label or deletes it.
+
 ## 4. A Frame
 
 1. Press **+ Frame**. Type `Error correction` and press Enter.
@@ -113,7 +115,7 @@ Anyone can give anyone a To-do. Only its owner can tick it; the owner and whoeve
 
 ## 6. Suggestions
 
-Open **Suggestions** in the left rail. On a new Board it says "No Suggestions": a Suggestion is a Source or a Connection proposed by an AI, and none has been asked yet. Nothing a Suggestion proposes is on the Board until a Member presses **Accept**.
+Open **Suggestions** in the left rail. On a new Board it says "No Suggestions": a Suggestion is something an AI proposes: a Source, a Connection, a new Card, text for a Card's Page, a Visual, or a group of new Cards. No AI has been asked yet. Nothing a Suggestion proposes is on the Board until a Member presses **Accept**.
 
 Come back here after part 9. When there is one:
 
@@ -183,7 +185,7 @@ Then ask:
 5. Type a question, or press one of the starters such as "What should connect to this Card?". Enter sends; ⇧Enter makes a new line; **Stop** ends an answer early.
 6. Under a finished answer, press **Pin to Page · Surface code**. The answer is copied into that Card's Page as a block marked **AI-generated**, with the model, who pinned it and when, and "Not reviewed by a Member." until someone presses **Mark reviewed**.
 
-The AI can read Cards, Pages, Sources and Connections, and it can propose a Source or a Connection. It cannot change, delete or accept anything. When an answer ends with "proposed a Suggestion", press **Open Suggestions** and go back to part 6.
+The AI can read Cards, Pages, Sources and Connections, and it can propose a Source, a Connection, a new Card, text for a Card's Page, a Visual, or a group of new Cards. It cannot change, delete or accept anything. When an answer ends with "proposed a Suggestion", press **Open Suggestions** and go back to part 6.
 
 The same page, **AI access**, also makes access tokens, which let an AI app outside Infall read the Board and propose Suggestions as you. That is not needed for the sidebar.
 

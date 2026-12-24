@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::app::Shared;
+use crate::app::{Shared, write_content};
 use crate::auth::{MemberOrAdmin, SignedIn};
 use crate::error::{ApiError, ApiJson, ApiQuery};
 use crate::live::Hub;
@@ -301,26 +301,27 @@ pub async fn post_ops(
         .map(BranchId)
         .map_err(|_| ApiError::NotFound)?;
 
-    // The write lock is held through persisting and broadcasting, so Changes reach disk,
-    // memory and subscribers in the same order.
-    let mut ws = st.workspace.write().await;
-    let before = ws.head(branch).map_err(|_| ApiError::NotFound)?;
-    let ops = ops.on_board(&ws, before)?;
-    let mut next = ws.clone();
-    let at = st.clock.now();
-    let head = next
-        .record_all(branch, who.id(), at, ops)
-        .map_err(rejected)?;
-    let next = crate::app::persist(&st, next).await?;
-    *ws = next;
-    let changes = ws
-        .branch(branch)
-        .and_then(|b| changes_after(b, before.seq))
-        .map(<[Change]>::to_vec)
-        .unwrap_or_default();
-    Hub::broadcast_changes(&st, branch, head.seq, &changes);
-    drop(ws);
-    Ok(Json(json!({ "seq": head.seq, "changes": changes })))
+    write_content(
+        &st,
+        move |ws, now| {
+            let before = ws.head(branch).map_err(|_| ApiError::NotFound)?;
+            let ops = ops.on_board(ws, before)?;
+            let head = ws
+                .record_all(branch, who.id(), now, ops)
+                .map_err(rejected)?;
+            Ok((before, head))
+        },
+        move |st, ws, (before, head)| {
+            let changes = ws
+                .branch(branch)
+                .and_then(|b| changes_after(b, before.seq))
+                .map(<[Change]>::to_vec)
+                .unwrap_or_default();
+            Hub::broadcast_changes(st, branch, head.seq, &changes);
+            Ok(Json(json!({ "seq": head.seq, "changes": changes })))
+        },
+    )
+    .await
 }
 
 /// A core refusal as `409 rejected`, with the core `ApplyError` as `detail`.

@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::app::{Shared, blocking};
-use crate::auth::MemberOrAdmin;
+use crate::app::{Shared, blocking, in_order, to_its_end};
+use crate::auth::{MemberOrAdmin, SignedIn};
 use crate::boards::{CheckedOps, changes_after, rejected};
 use crate::error::{ApiError, ApiJson, ApiQuery};
 use crate::live::Hub;
@@ -981,7 +981,7 @@ pub async fn propose(
         Ok(d) => d,
         Err(sentence) => return Ok(Err(sentence)),
     };
-    let _order = st.hub.suggestion_order.lock().await;
+    let _order = in_order(st, &st.hub.suggestion_order).await?;
     let waiting = pending(st, branch).await?;
     if let Some(existing) = waiting
         .iter()
@@ -1084,10 +1084,21 @@ pub async fn accept(
     }
     // The same checks as `post_ops`: these ops are built by the client.
     let ops = CheckedOps::new(body.ops, who.id())?;
+    to_its_end(&st, accept_checked(st.clone(), who, id, sent, ops)).await
+}
 
-    // As in `post_ops`: the write lock is held through persisting and broadcasting.
+/// The part of `accept` that runs to its end: `ops` (`sent` of them) have passed the checks
+/// that need no Workspace. As in `write_content`, the write lock is held through persisting
+/// and broadcasting, and memory follows the save at once.
+async fn accept_checked(
+    st: Shared,
+    who: SignedIn,
+    id: Uuid,
+    sent: usize,
+    ops: CheckedOps,
+) -> Result<Json<Value>, ApiError> {
     let mut ws = st.workspace.write().await;
-    let _order = st.hub.suggestion_order.lock().await;
+    let _order = in_order(&st, &st.hub.suggestion_order).await?;
     let mut suggestion = blocking(&st, move |s| s.suggestion(id))
         .await?
         .filter(|s| visible_to(s, who.id()))
@@ -1141,7 +1152,10 @@ pub async fn accept(
         .map(<[Change]>::to_vec)
         .unwrap_or_default();
     Hub::broadcast_changes(&st, branch, head.seq, &changes);
-    broadcast(&st, branch, told(&suggestion)).await?;
+    // It is accepted, whether or not the others can be sent the list that says so.
+    if let Err(e) = broadcast(&st, branch, told(&suggestion)).await {
+        tracing::warn!("the Suggestions could not be sent after one was accepted: {e}");
+    }
     drop(ws);
     Ok(Json(
         json!({ "suggestion": suggestion, "seq": head.seq, "changes": changes }),
@@ -1167,7 +1181,7 @@ async fn decide(
     to: SuggestionState,
     by: Option<MemberId>,
 ) -> Result<Json<Value>, ApiError> {
-    let _order = st.hub.suggestion_order.lock().await;
+    let _order = in_order(st, &st.hub.suggestion_order).await?;
     let id = seen_by(st, raw_id, who).await?.id;
     let decided = by.map(|by| (by, st.clock.now()));
     let moved = blocking(st, move |s| s.decide_suggestion(id, from, to, decided)).await?;
@@ -1221,7 +1235,7 @@ pub async fn share(
     MemberOrAdmin(who): MemberOrAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _order = st.hub.suggestion_order.lock().await;
+    let _order = in_order(&st, &st.hub.suggestion_order).await?;
     let found = seen_by(&st, &id, who.id()).await?;
     if !found.held {
         return Err(ApiError::NotFound);

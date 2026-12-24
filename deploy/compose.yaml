@@ -22,6 +22,8 @@ services:
       # Empty: the entrypoint makes one in the data volume on first start (data/secret-key).
       INFALL_SECRET_KEY: ${INFALL_SECRET_KEY:-}
       INFALL_UPGRADE_KEEP: ${INFALL_UPGRADE_KEEP:-3}
+      # The server "restore" must find stopped before it replaces this data.
+      INFALL_SERVER_HOST: server
       RUST_LOG: ${RUST_LOG:-info}
       NO_COLOR: "1"
     volumes:
@@ -74,6 +76,7 @@ services:
       INFALL_BACKUP_TIME: ${INFALL_BACKUP_TIME:-03:30}
       INFALL_BACKUP_DATABASE: ${INFALL_BACKUP_DATABASE:-no}
       INFALL_UPGRADE_KEEP: ${INFALL_UPGRADE_KEEP:-3}
+      INFALL_SERVER_HOST: server
       NO_COLOR: "1"
     volumes:
       - data:/data

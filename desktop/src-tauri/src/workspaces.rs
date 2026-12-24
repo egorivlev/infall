@@ -5,17 +5,22 @@
 //!
 //! Every change reads the file, changes it and writes it back whole (to a temporary file
 //! first, then moved into place); the caller makes sure two changes do not overlap. A file
-//! damaged by hand loses only the entries that no longer make sense; a file that is not
-//! JSON at all is kept aside as `workspaces.json.damaged` before it is written over.
+//! that cannot be read (held by another program, not allowed) is an error, and nothing is
+//! written. A damaged one is copied aside (`workspaces.json.damaged`, never over an earlier
+//! one) before it is written over: the entries that still make sense stay, and the Local
+//! Workspaces whose folders are there are listed again ([`Registry::repair`]).
 
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::address::parse_server_address;
+use crate::moving::{self, Made};
 
 const FILE: &str = "workspaces.json";
 /// What an earlier version of the app kept: one server address.
@@ -26,6 +31,12 @@ const MIGRATED_ID: &str = "earlier-server";
 const LOCAL_DIR: &str = "workspaces";
 const DB_FILE: &str = "workspace.sqlite";
 const MAX_NAME_CHARS: usize = 80;
+/// A list that cannot be read (another program holds it for a moment) is tried this many
+/// times, this far apart.
+const READ_TRIES: u32 = 10;
+const READ_AGAIN_EVERY: Duration = Duration::from_millis(50);
+/// What a Local Workspace is called whose entry in the list was lost.
+const RECOVERED_NAME: &str = "Recovered workspace";
 
 /// The Presets a Local Workspace can be made from: id (Contract A) and the name a new
 /// Workspace gets when none is given.
@@ -93,8 +104,16 @@ pub struct PendingMove {
     /// The file's name in [`Registry::moves_dir`]; never a path, so nothing written into
     /// the list by hand can point the bridge at another file.
     pub file: String,
-    /// When it was written (unix ms).
+    /// When the move was asked for (unix ms).
     pub at: i64,
+    /// What the Workspace's database was like when the file was written (`moving::state_of`).
+    /// Without one (an earlier version's), the file is written again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// The server's page took the file and has not said what became of it: the server may
+    /// have the Workspace, so the one here is not changed until that is known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sent: bool,
 }
 
 /// What `moveHandover` tells the page.
@@ -102,9 +121,13 @@ pub struct PendingMove {
 pub struct Handover {
     pub name: String,
     pub size: u64,
+    /// Its file was already given to a page that has not said what became of it
+    /// ([`PendingMove::sent`]): the server may have the Workspace.
+    pub sent: bool,
 }
 
-/// A pending move is dropped, with its file, a week after it was made.
+/// A pending move is dropped, with its file, a week after it was made; not one whose file was
+/// sent and not answered for.
 pub const MOVE_KEEPS_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// In the data directory: the Workspace files of pending moves (owner-only).
 const MOVES_DIR: &str = "moves";
@@ -123,6 +146,9 @@ pub struct Listed {
     pub last_backup: Option<i64>,
     /// Local only (docs/specs/team-move.md, Contract C).
     pub moved_to: Option<String>,
+    /// Local only: the origin of the Team server a move of it is waiting for, if one is
+    /// (`start_view` fills it in: the list keeps it with the move).
+    pub move_waiting: Option<String>,
     /// Local only: the PDFs kept with it (docs/specs/pdf-sources.md, decision 6), when the
     /// server crate can say; `null` otherwise, and then Export… offers no choice about them.
     pub files: Option<FilesSummary>,
@@ -146,6 +172,7 @@ impl Entry {
             last_opened: self.last_opened,
             last_backup: self.last_backup,
             moved_to: self.moved_to.clone(),
+            move_waiting: None,
             files: None,
         }
     }
@@ -195,7 +222,8 @@ impl Stored {
         let mut dropped = Vec::new();
         self.pending_moves.retain(|m| {
             let (local, team) = (move_from(workspaces, m), move_to(workspaces, m));
-            let fresh = now.is_none_or(|now| now.saturating_sub(m.at) < MOVE_KEEPS_MS);
+            let young = |now: i64| now.saturating_sub(m.at) < MOVE_KEEPS_MS;
+            let fresh = m.sent || now.is_none_or(young);
             let keep = local && team && fresh;
             if !keep {
                 dropped.push(m.file.clone());
@@ -220,6 +248,22 @@ fn move_to(workspaces: &[Entry], m: &PendingMove) -> bool {
         .any(|e| e.kind == Kind::Team && e.address.as_deref() == Some(m.origin.as_str()))
 }
 
+/// See [`Registry::not_sent`].
+fn not_sent(stored: &Stored, id: &str, to: Option<&str>) -> Result<(), String> {
+    let mut moves = stored.pending_moves.iter();
+    let sent = moves.find(|m| m.sent && (m.id == id || to == Some(m.origin.as_str())));
+    let Some(sent) = sent else {
+        return Ok(());
+    };
+    let entry = stored.workspaces.iter().find(|e| e.id == sent.id);
+    Err(format!(
+        "“{}” was sent to {}, and it is not known whether it arrived. Open the team workspace \
+         there to find out, or cancel the move to go on working in this copy.",
+        entry.map_or("The workspace", |e| e.name.as_str()),
+        host_name(&sent.origin)
+    ))
+}
+
 pub struct Registry {
     config: PathBuf,
     data: PathBuf,
@@ -228,6 +272,8 @@ pub struct Registry {
     /// `rename`), in the order they are looked in. A Workspace whose folder could not be
     /// moved from one is used from there.
     legacy: Vec<PathBuf>,
+    /// What the start screen says once: the list was damaged, and what became of it.
+    notice: Mutex<Option<String>>,
 }
 
 impl Registry {
@@ -243,19 +289,20 @@ impl Registry {
             config,
             data,
             legacy,
+            notice: Mutex::new(None),
         }
     }
 
     /// Every Workspace, the one opened most recently first; those never opened last.
-    pub fn list(&self) -> Vec<Entry> {
-        let mut list = self.load().workspaces;
+    pub fn list(&self) -> Result<Vec<Entry>, String> {
+        let mut list = self.load()?.workspaces;
         // Stable: equals keep the file's order, where the newest is first.
         list.sort_by_key(|e| std::cmp::Reverse(e.last_opened.map_or(i64::MIN, |t| t)));
-        list
+        Ok(list)
     }
 
-    pub fn get(&self, id: &str) -> Option<Entry> {
-        self.load().workspaces.into_iter().find(|e| e.id == id)
+    pub fn get(&self, id: &str) -> Result<Entry, String> {
+        find(&mut self.load()?, id).cloned()
     }
 
     /// Makes a Local Workspace: its entry and its (empty) directory. Without a name it is
@@ -388,7 +435,10 @@ impl Registry {
     /// fails, it stays in the list. The caller makes sure it is not open.
     pub fn remove(&self, id: &str) -> Result<(), String> {
         self.update(|stored| {
-            let entry = find(stored, id)?;
+            let entry = find(stored, id)?.clone();
+            if entry.kind == Kind::Team {
+                not_sent(stored, id, entry.address.as_deref())?;
+            }
             if entry.kind == Kind::Local {
                 // Both copies, when an earlier version's was left behind by the move to the
                 // local folder (`datadir`): removed is removed.
@@ -432,14 +482,17 @@ impl Registry {
 
     /// Remembers that the Local Workspace `id` is being moved to the Team Workspace at
     /// `origin` (which must already be remembered), its file `file` (from
-    /// [`Registry::new_move_file`]) written at `at`. An earlier pending move to that origin,
-    /// or of that Workspace, is replaced and its file deleted.
+    /// [`Registry::new_move_file`]) written at `at`, of the Workspace's database as `state`
+    /// says it was (`moving::Made`). An earlier pending move to that origin, or of that
+    /// Workspace, is replaced and its file deleted; not one that was sent and not answered for
+    /// ([`Registry::not_sent`]).
     pub fn add_pending_move(
         &self,
         id: &str,
         origin: &str,
         file: &str,
         at: i64,
+        state: Option<String>,
     ) -> Result<(), String> {
         const NOT_KEPT: &str = "The move could not be prepared on this computer.";
         if !valid_move_file(file) {
@@ -450,6 +503,7 @@ impl Registry {
             if entry.kind != Kind::Local {
                 return Err("Only a workspace on this computer can be moved.".to_owned());
             }
+            not_sent(stored, id, Some(origin))?;
             let mut dropped = Vec::new();
             stored.pending_moves.retain(|m| {
                 let replaced = m.origin == origin || m.id == id;
@@ -463,6 +517,8 @@ impl Registry {
                 origin: origin.to_owned(),
                 file: file.to_owned(),
                 at,
+                state,
+                sent: false,
             });
             // Kept only when both Workspaces are in the list.
             dropped.extend(stored.drop_stale_moves(None));
@@ -480,8 +536,8 @@ impl Registry {
     pub fn prune_moves(&self, now: i64) {
         // Not even read when there is nothing to drop: no write of the list either.
         let stale = {
-            let mut stored = self.load();
-            !stored.drop_stale_moves(Some(now)).is_empty()
+            let stored = self.load();
+            stored.is_ok_and(|mut stored| !stored.drop_stale_moves(Some(now)).is_empty())
         };
         if stale && let Ok(dropped) = self.update(|stored| Ok(stored.drop_stale_moves(Some(now)))) {
             self.delete_move_files(&dropped);
@@ -492,12 +548,11 @@ impl Registry {
     /// cut short left behind (the app quit while the file was written). Run when the app
     /// starts, before anything can be writing there.
     pub fn sweep_moves(&self) {
-        let named: Vec<String> = self
-            .load()
-            .pending_moves
-            .into_iter()
-            .map(|m| m.file)
-            .collect();
+        // A list that cannot be read may name any of them.
+        let Ok(stored) = self.load() else {
+            return;
+        };
+        let named: Vec<String> = stored.pending_moves.into_iter().map(|m| m.file).collect();
         for entry in fs::read_dir(self.moves_dir())
             .into_iter()
             .flatten()
@@ -512,12 +567,10 @@ impl Registry {
     }
 
     /// The pending move to `origin`, if there is one (stale ones are dropped first).
-    pub fn pending_move(&self, origin: &str, now: i64) -> Option<PendingMove> {
+    pub fn pending_move(&self, origin: &str, now: i64) -> Result<Option<PendingMove>, String> {
         self.prune_moves(now);
-        self.load()
-            .pending_moves
-            .into_iter()
-            .find(|m| m.origin == origin)
+        let mut moves = self.load()?.pending_moves.into_iter();
+        Ok(moves.find(|m| m.origin == origin))
     }
 
     /// The path of a pending move's file.
@@ -526,22 +579,101 @@ impl Registry {
         self.moves_dir().join(&pending.file)
     }
 
-    /// What `moveHandover` answers for the page of `origin`: the name of the Workspace being
-    /// moved there and the size of its file. `None` when nothing is being moved there, or
-    /// its file is gone (the move is then dropped).
-    pub fn handover(&self, origin: &str, now: i64) -> Option<Handover> {
-        let pending = self.pending_move(origin, now)?;
+    /// Whether a pending move's file is there and holds the Local Workspace as it is now.
+    pub fn up_to_date(&self, pending: &PendingMove) -> bool {
+        pending.state.is_some()
+            && pending.state == moving::state_of(&self.db_path(&pending.id))
+            && self.move_file_path(pending).is_file()
+    }
+
+    /// Gives the pending move `pending` the file `made` in place of its own, which is deleted.
+    /// When the move is not there any more, or is another by now, `made` is deleted instead.
+    pub fn replace_move_file(&self, pending: &PendingMove, made: &Made) -> Result<(), String> {
+        let old = self.update(|stored| {
+            let mut moves = stored.pending_moves.iter_mut();
+            Ok(match moves.find(|m| m.file == pending.file) {
+                Some(m) => {
+                    m.state = made.state.clone();
+                    std::mem::replace(&mut m.file, made.file.clone())
+                }
+                None => made.file.clone(),
+            })
+        });
+        let deleted = old.as_ref().unwrap_or(&made.file);
+        self.delete_move_files(std::slice::from_ref(deleted));
+        old.map(|_| ())
+    }
+
+    /// What there is to hand over to the page of `origin`: the name of the Workspace being
+    /// moved there and the size of its file. `None` when nothing is being moved there, or its
+    /// file is gone (the move is then dropped; `moving::hand_over` makes the file again
+    /// first). A move that was sent is told also without its file, with the size of the
+    /// database, which is about the same.
+    pub fn handover(&self, origin: &str, now: i64) -> Result<Option<Handover>, String> {
+        let Some(pending) = self.pending_move(origin, now)? else {
+            return Ok(None);
+        };
         let name = self.get(&pending.id)?.name;
-        match fs::metadata(self.move_file_path(&pending)) {
-            Ok(meta) if meta.is_file() => Some(Handover {
-                name,
-                size: meta.len(),
-            }),
-            _ => {
+        let sent = pending.sent;
+        let file_at = |path: PathBuf| fs::metadata(path).ok().filter(|m| m.is_file());
+        let size = match file_at(self.move_file_path(&pending)) {
+            Some(file) => file.len(),
+            None if sent => file_at(self.db_path(&pending.id)).map_or(0, |db| db.len()),
+            None => {
                 self.forget_move(origin);
-                None
+                return Ok(None);
             }
+        };
+        Ok(Some(Handover { name, size, sent }))
+    }
+
+    /// The path of the file the page of `origin` takes (`moveFile`); `None` when nothing is
+    /// being moved there. From its beginning on (`first`), the Workspace counts as sent, until
+    /// `moveDone`. (`moving::give` makes the file again first when it has to be.)
+    pub fn give_move_file(
+        &self,
+        origin: &str,
+        now: i64,
+        first: bool,
+    ) -> Result<Option<PathBuf>, String> {
+        let Some(pending) = self.pending_move(origin, now)? else {
+            return Ok(None);
+        };
+        if first && !pending.sent {
+            self.set_sent(origin, true)?;
         }
+        Ok(Some(self.move_file_path(&pending)))
+    }
+
+    /// Notes whether the file of the pending move to `origin` was sent and not answered for.
+    fn set_sent(&self, origin: &str, sent: bool) -> Result<(), String> {
+        self.update(|stored| {
+            let mut moves = stored.pending_moves.iter_mut();
+            if let Some(m) = moves.find(|m| m.origin == origin) {
+                m.sent = sent;
+            }
+            Ok(())
+        })
+    }
+
+    /// Refuses, with a sentence, what must wait while the Local Workspace `id` was sent to a
+    /// Team server and it is not known whether it arrived: changing it here (what is changed
+    /// would be missing there), and replacing its move, also by one of another Workspace to
+    /// the same server (`to`).
+    pub fn not_sent(&self, id: &str, to: Option<&str>) -> Result<(), String> {
+        not_sent(&self.load()?, id, to)
+    }
+
+    /// The Workspace `id` as it is now, to open it; refused as [`Registry::not_sent`] says.
+    pub fn to_open(&self, id: &str) -> Result<Entry, String> {
+        self.not_sent(id, None)?;
+        self.get(id)
+    }
+
+    /// The origin of the Team server a move of the Local Workspace `id` is waiting for.
+    pub fn move_waiting(&self, id: &str) -> Result<Option<String>, String> {
+        let mut moves = self.load()?.pending_moves.into_iter();
+        Ok(moves.find(|m| m.id == id).map(|m| m.origin))
     }
 
     /// The server of `origin` has the Workspace (`moveDone({ ok: true })`): the Local
@@ -576,13 +708,15 @@ impl Registry {
         cancel: bool,
         now: i64,
     ) -> Result<bool, String> {
-        if self.pending_move(origin, now).is_none() {
+        if self.pending_move(origin, now)?.is_none() {
             return Ok(false);
         }
         if ok {
             self.finish_move(origin)?;
         } else if cancel {
             self.cancel_move(origin)?;
+        } else {
+            self.set_sent(origin, false)?;
         }
         Ok(true)
     }
@@ -591,13 +725,24 @@ impl Registry {
     /// the pending move is forgotten with its file, and the Local Workspace stays as it was
     /// (not marked as moved). Nothing happens when nothing is being moved there.
     pub fn cancel_move(&self, origin: &str) -> Result<(), String> {
+        self.drop_moves(|m| m.origin == origin)
+    }
+
+    /// The Member cancels the move of the Local Workspace `id` on the start screen: as
+    /// [`Registry::cancel_move`].
+    pub fn cancel_move_of(&self, id: &str) -> Result<(), String> {
+        self.drop_moves(|m| m.id == id)
+    }
+
+    fn drop_moves(&self, which: impl Fn(&PendingMove) -> bool) -> Result<(), String> {
         let dropped = self.update(|stored| {
             let mut dropped = Vec::new();
             stored.pending_moves.retain(|m| {
-                if m.origin == origin {
+                let drop = which(m);
+                if drop {
                     dropped.push(m.file.clone());
                 }
-                m.origin != origin
+                !drop
             });
             Ok(dropped)
         })?;
@@ -635,14 +780,11 @@ impl Registry {
 
     /// The Workspace asked for by [`Registry::set_open_next`], if any. Asked once: it is
     /// forgotten here, so that a Workspace that fails to open cannot do so at every start.
-    pub fn take_open_next(&self) -> Option<Entry> {
-        let mut next = None;
-        let _ = self.update(|stored| {
+    pub fn take_open_next(&self) -> Result<Option<Entry>, String> {
+        self.update(|stored| {
             let id = stored.open_next.take();
-            next = id.and_then(|id| stored.workspaces.iter().find(|e| e.id == id).cloned());
-            Ok(())
-        });
-        next
+            Ok(id.and_then(|id| stored.workspaces.iter().find(|e| e.id == id).cloned()))
+        })
     }
 
     /// The port a Local Workspace's server asks for. An entry without one (made by an
@@ -696,20 +838,133 @@ impl Registry {
         dirs
     }
 
-    fn load(&self) -> Stored {
-        match self.read() {
-            Read::Missing => self.migrate(),
-            Read::Damaged => Stored::default(),
-            Read::Parsed(stored) => stored,
+    /// What there is to say about a list that was damaged; said once.
+    pub fn take_notice(&self) -> Option<String> {
+        self.notice.lock().unwrap().take()
+    }
+
+    fn load(&self) -> Result<Stored, String> {
+        let mut tries = 1;
+        loop {
+            match self.read() {
+                Read::Missing => return Ok(self.migrate()),
+                Read::Parsed(stored) => return Ok(stored),
+                Read::Damaged { found, kept } => return self.repair(&found, kept),
+                Read::Unreadable(_) if tries < READ_TRIES => {
+                    tries += 1;
+                    std::thread::sleep(READ_AGAIN_EVERY);
+                }
+                Read::Unreadable(error) => {
+                    let path = self.config.join(FILE);
+                    eprintln!("Infall: {} could not be read: {error}", path.display());
+                    return Err(format!(
+                        "The list of your workspaces could not be read. Nothing was changed. \
+                         Another program may be using the file, or you may not be allowed to \
+                         open it: {}",
+                        path.display()
+                    ));
+                }
+            }
         }
     }
 
     fn read(&self) -> Read {
-        match fs::read_to_string(self.config.join(FILE)) {
-            Ok(text) => parse(&text),
+        match fs::read(self.config.join(FILE)) {
+            Ok(found) => parse(found),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Read::Missing,
-            Err(_) => Read::Damaged,
+            Err(e) => Read::Unreadable(e),
         }
+    }
+
+    /// Makes a list again from a damaged one (`found`, of which `kept` still made sense): the
+    /// Local Workspaces whose folders are there and that it no longer names are added, under
+    /// a plain name (a Workspace's folder does not say its name). The damaged file is copied
+    /// aside first; when that fails, or a folder cannot be looked in, nothing is changed.
+    fn repair(&self, found: &[u8], mut kept: Stored) -> Result<Stored, String> {
+        let failed = |error: io::Error| {
+            eprintln!("Infall: the damaged list was not repaired: {error}");
+            format!(
+                "The list of your workspaces is damaged and could not be repaired. Nothing \
+                 was changed. The list is here: {}",
+                self.config.join(FILE).display()
+            )
+        };
+        let lost = self.unlisted(&kept.workspaces).map_err(failed)?;
+        let aside = self.keep_aside(found).map_err(failed)?;
+        let recovered = lost.len();
+        for (id, changed) in lost {
+            kept.workspaces.push(Entry {
+                id,
+                kind: Kind::Local,
+                name: unique_name(&kept.workspaces, RECOVERED_NAME),
+                preset: None,
+                address: None,
+                last_opened: changed,
+                port: None,
+                last_backup: None,
+                moved_to: None,
+                outdated_said: None,
+            });
+        }
+        self.save(&kept).map_err(failed)?;
+        *self.notice.lock().unwrap() = Some(damaged_notice(recovered, &aside));
+        Ok(kept)
+    }
+
+    /// The Local Workspaces that have a folder with a database and are not in `list`: their
+    /// ids, and when each database last changed (unix ms). The last changed is first.
+    fn unlisted(&self, list: &[Entry]) -> io::Result<Vec<(String, Option<i64>)>> {
+        let mut lost: Vec<(String, Option<i64>)> = Vec::new();
+        for root in std::iter::once(&self.data).chain(&self.legacy) {
+            let folders = match fs::read_dir(root.join(LOCAL_DIR)) {
+                Ok(folders) => folders,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for folder in folders {
+                let folder = folder?;
+                let Ok(id) = folder.file_name().into_string() else {
+                    continue;
+                };
+                let known = list.iter().any(|e| e.id == id) || lost.iter().any(|l| l.0 == id);
+                if known || !valid_id(&id) {
+                    continue;
+                }
+                let Ok(database) = fs::metadata(folder.path().join(DB_FILE)) else {
+                    continue;
+                };
+                if database.is_file() {
+                    let changed = database.modified().ok();
+                    let changed = changed.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+                    lost.push((id, changed.map(|t| t.as_millis() as i64)));
+                }
+            }
+        }
+        lost.sort_by_key(|(_, changed)| std::cmp::Reverse(*changed));
+        Ok(lost)
+    }
+
+    /// Keeps a copy of a damaged list beside it, under the first name that is free: an
+    /// earlier one is never written over. The same bytes are kept once.
+    fn keep_aside(&self, found: &[u8]) -> io::Result<PathBuf> {
+        for name in aside_names() {
+            let path = self.config.join(name);
+            match fs::File::create_new(&path) {
+                Ok(mut file) => {
+                    let written = file.write_all(found).and_then(|()| file.sync_all());
+                    if let Err(error) = written {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(error);
+                    }
+                    return Ok(path);
+                }
+                Err(_) if fs::read(&path).is_ok_and(|kept| kept == found) => return Ok(path),
+                Err(_) if fs::symlink_metadata(&path).is_ok() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::ErrorKind::AlreadyExists.into())
     }
 
     /// The address an earlier version saved becomes a Team Workspace, kept straight away
@@ -743,16 +998,7 @@ impl Registry {
         &self,
         change: impl FnOnce(&mut Stored) -> Result<T, String>,
     ) -> Result<T, String> {
-        let mut stored = match self.read() {
-            Read::Missing => self.migrate(),
-            Read::Damaged => {
-                // Kept for whoever damaged it; the list starts again.
-                let path = self.config.join(FILE);
-                let _ = fs::rename(&path, path.with_extension("json.damaged"));
-                Stored::default()
-            }
-            Read::Parsed(stored) => stored,
-        };
+        let mut stored = self.load()?;
         let result = change(&mut stored)?;
         self.save(&stored)
             .map_err(|_| "The list of workspaces could not be saved on this computer.")?;
@@ -773,24 +1019,96 @@ impl Registry {
 
 enum Read {
     Missing,
-    Damaged,
+    /// It is there and could not be read: what it says is not known.
+    Unreadable(io::Error),
+    /// Not a list, or one with entries that make no sense: its bytes, and what does.
+    Damaged {
+        found: Vec<u8>,
+        kept: Stored,
+    },
     Parsed(Stored),
 }
 
-/// Reads what makes sense and drops the rest, entry by entry.
-fn parse(text: &str) -> Read {
-    let Ok(value) = serde_json::from_str::<Value>(text) else {
-        return Read::Damaged;
+/// The names a damaged list is kept under, in the order they are tried.
+fn aside_names() -> impl Iterator<Item = String> {
+    (1..=100).map(|n| match n {
+        1 => format!("{FILE}.damaged"),
+        n => format!("{FILE}.damaged-{n}"),
+    })
+}
+
+/// What the start screen says when the list was damaged: `recovered` Local Workspaces were
+/// listed again from their folders, and the damaged list is at `aside`.
+fn damaged_notice(recovered: usize, aside: &Path) -> String {
+    let again = match recovered {
+        0 => String::new(),
+        1 => format!(
+            " One workspace on this computer is listed again as “{RECOVERED_NAME}”: its name was \
+             lost, what is in it was not."
+        ),
+        n => format!(
+            " {n} workspaces on this computer are listed again as “{RECOVERED_NAME}”: their \
+             names were lost, what is in them was not."
+        ),
     };
-    let Some(object) = value.as_object() else {
-        return Read::Damaged;
-    };
+    format!(
+        "The list of your workspaces was damaged.{again} If a team workspace is missing, \
+         connect to its server again. The damaged list is kept here: {}",
+        aside.display()
+    )
+}
+
+fn parse(found: Vec<u8>) -> Read {
+    let value = serde_json::from_slice::<Value>(&found).ok();
+    match value.as_ref().and_then(Value::as_object).map(from_object) {
+        Some((stored, true)) => Read::Parsed(stored),
+        Some((kept, false)) => Read::Damaged { found, kept },
+        None => {
+            let kept = salvage(&String::from_utf8_lossy(&found));
+            Read::Damaged { found, kept }
+        }
+    }
+}
+
+/// The entries that are still whole in a text that is not a list (cut short, say).
+fn salvage(text: &str) -> Stored {
+    let (mut workspaces, mut moves) = (Vec::new(), Vec::new());
+    let mut rest = text;
+    while let Some(at) = rest.find('{') {
+        rest = &rest[at..];
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        let value = values.next().and_then(Result::ok);
+        let end = values.byte_offset();
+        let known = value.is_some_and(|value| {
+            if serde_json::from_value::<Entry>(value.clone()).is_ok() {
+                workspaces.push(value);
+                true
+            } else if serde_json::from_value::<PendingMove>(value.clone()).is_ok() {
+                moves.push(value);
+                true
+            } else {
+                false
+            }
+        });
+        // Not an entry: there may be one inside it.
+        rest = &rest[if known { end } else { 1 }..];
+    }
+    let list = serde_json::json!({ "workspaces": workspaces, "pendingMoves": moves });
+    from_object(list.as_object().expect("an object")).0
+}
+
+/// Reads what makes sense and drops the rest, entry by entry; and whether every Workspace in
+/// it made sense.
+fn from_object(object: &serde_json::Map<String, Value>) -> (Stored, bool) {
     let mut stored = Stored::default();
-    let items = object.get("workspaces").and_then(Value::as_array);
-    for item in items.into_iter().flatten() {
+    let items = object.get("workspaces");
+    // No list at all is an empty one; something else in its place is not.
+    let mut whole = items.is_none_or(Value::is_array);
+    for item in items.and_then(Value::as_array).into_iter().flatten() {
         let entry = serde_json::from_value::<Entry>(item.clone())
             .ok()
             .and_then(valid);
+        whole &= entry.is_some();
         if let Some(mut entry) = entry
             && !stored.workspaces.iter().any(|e| e.id == entry.id)
         {
@@ -829,7 +1147,7 @@ fn parse(text: &str) -> Read {
         }
     }
     // Those dropped here leave their files, which are cleared away at the next start.
-    Read::Parsed(stored)
+    (stored, whole)
 }
 
 /// The name of a move's file: what [`Registry::new_move_file`] makes, and nothing else.
@@ -1033,7 +1351,7 @@ mod tests {
         fs::rename(old.join(LOCAL_DIR).join(&moved.id), &new_dir).unwrap();
 
         let r = Registry::with_legacy(d.config.clone(), d.data.clone(), vec![old.clone()]);
-        assert_eq!(r.list().len(), 2, "the list is the same list");
+        assert_eq!(r.list().unwrap().len(), 2, "the list is the same list");
         assert_eq!(
             r.local_dir(&stayed.id),
             old.join(LOCAL_DIR).join(&stayed.id)
@@ -1061,8 +1379,8 @@ mod tests {
     #[test]
     fn an_empty_start() {
         let d = dirs();
-        assert!(registry(&d).list().is_empty());
-        assert!(registry(&d).take_open_next().is_none());
+        assert!(registry(&d).list().unwrap().is_empty());
+        assert!(registry(&d).take_open_next().unwrap().is_none());
     }
 
     #[test]
@@ -1094,7 +1412,7 @@ mod tests {
         assert!(r.create_local("blank", Some("   ")).is_err());
         assert!(r.create_local("blank", Some(&"x".repeat(81))).is_err());
         assert!(r.create_local("blank", Some("a\nb")).is_err());
-        assert_eq!(r.list().len(), 4);
+        assert_eq!(r.list().unwrap().len(), 4);
     }
 
     #[test]
@@ -1106,7 +1424,7 @@ mod tests {
         let c = r.create_local("blank", None).unwrap();
         r.opened(&a.id, 2000).unwrap();
         r.opened(&b.id, 1000).unwrap();
-        let ids: Vec<_> = r.list().into_iter().map(|e| e.id).collect();
+        let ids: Vec<_> = r.list().unwrap().into_iter().map(|e| e.id).collect();
         assert_eq!(ids, [a.id.clone(), b.id, c.id]);
         assert_eq!(r.get(&a.id).unwrap().last_opened, Some(2000));
     }
@@ -1128,7 +1446,7 @@ mod tests {
         // The start screen does not see the port.
         assert_eq!(
             serde_json::to_value(entry.listed()).unwrap(),
-            serde_json::json!({"id":"x","kind":"local","name":"Tutorial","preset":"tutorial","address":null,"lastOpened":5,"lastBackup":7,"movedTo":null,"files":null})
+            serde_json::json!({"id":"x","kind":"local","name":"Tutorial","preset":"tutorial","address":null,"lastOpened":5,"lastBackup":7,"movedTo":null,"moveWaiting":null,"files":null})
         );
         // With the PDFs the server crate counted (start_view fills it in).
         let mut listed = entry.listed();
@@ -1240,7 +1558,7 @@ mod tests {
         assert_eq!(again.id, a.id);
         let local = r.remember_team("http://localhost:8787").unwrap();
         assert_eq!(local.name, "localhost:8787");
-        assert_eq!(r.list().len(), 2);
+        assert_eq!(r.list().unwrap().len(), 2);
         assert!(r.remember_team("http://evil.example").is_err());
     }
 
@@ -1278,7 +1596,7 @@ mod tests {
             Some(1_795_532_645_000)
         );
         assert_eq!(again.get(&team.id).unwrap().last_backup, None);
-        let listed: Vec<_> = again.list().iter().map(Entry::listed).collect();
+        let listed: Vec<_> = again.list().unwrap().iter().map(Entry::listed).collect();
         let local_listed = listed.iter().find(|l| l.id == local.id).unwrap();
         assert_eq!(local_listed.last_backup, Some(1_795_532_645_000));
         // Every other field survives the round trip too.
@@ -1301,7 +1619,7 @@ mod tests {
         let r = registry(&d);
         assert_eq!(r.get("a").unwrap().last_backup, None);
         assert_eq!(r.get("b").unwrap().last_backup, None);
-        assert!(r.get("c").is_none());
+        assert!(r.get("c").is_err());
     }
 
     #[test]
@@ -1340,8 +1658,8 @@ mod tests {
         assert!(a.port.is_some());
         assert_ne!(a.port, b.port);
         assert_eq!(fs::read_to_string(r.db_path(&a.id)).unwrap(), "imported");
-        assert_eq!(r.list()[0].id, e.id);
-        assert_eq!(r.list().len(), 5);
+        assert_eq!(r.list().unwrap()[0].id, e.id);
+        assert_eq!(r.list().unwrap().len(), 5);
         // The import was given a path inside the new Workspace's own directory.
         let mut given = None;
         let f = r
@@ -1378,7 +1696,7 @@ mod tests {
             Err("This is not a Workspace file.".to_owned())
         });
         assert_eq!(failed, Err("This is not a Workspace file.".to_owned()));
-        assert!(r.list().is_empty());
+        assert!(r.list().unwrap().is_empty());
         assert!(!dir.unwrap().exists());
         // And the name is free for the next try.
         assert_eq!(
@@ -1429,12 +1747,12 @@ mod tests {
         assert!(!backups.exists());
         assert!(!db.parent().unwrap().exists());
         assert!(!key.exists());
-        assert!(r.get(&a.id).is_none());
+        assert!(r.get(&a.id).is_err());
         assert!(r.db_path(&b.id).parent().unwrap().is_dir());
         // A directory already gone is no reason to keep the entry.
         fs::remove_dir_all(r.db_path(&b.id).parent().unwrap()).unwrap();
         r.remove(&b.id).unwrap();
-        assert!(r.list().is_empty());
+        assert!(r.list().unwrap().is_empty());
     }
 
     #[test]
@@ -1444,7 +1762,7 @@ mod tests {
         let local = r.create_local("blank", None).unwrap();
         let team = r.remember_team("https://infall.example.org").unwrap();
         r.remove(&team.id).unwrap();
-        assert_eq!(r.list().len(), 1);
+        assert_eq!(r.list().unwrap().len(), 1);
         assert!(r.db_path(&local.id).parent().unwrap().is_dir());
     }
 
@@ -1457,15 +1775,15 @@ mod tests {
         // Another Registry on the same directories: what the restarted app sees.
         let after_restart = registry(&d);
         assert_eq!(
-            after_restart.take_open_next().map(|e| e.id),
+            after_restart.take_open_next().unwrap().map(|e| e.id),
             Some(a.id.clone())
         );
-        assert!(after_restart.take_open_next().is_none());
+        assert!(after_restart.take_open_next().unwrap().is_none());
         assert!(r.set_open_next("missing").is_err());
         // Removing the Workspace forgets it as the next one too.
         r.set_open_next(&a.id).unwrap();
         r.remove(&a.id).unwrap();
-        assert!(r.take_open_next().is_none());
+        assert!(r.take_open_next().unwrap().is_none());
     }
 
     #[test]
@@ -1477,7 +1795,7 @@ mod tests {
             r#"{"server":"https://infall.example.org"}"#,
         )
         .unwrap();
-        let list = registry(&d).list();
+        let list = registry(&d).list().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].kind, Kind::Team);
         assert_eq!(
@@ -1488,9 +1806,9 @@ mod tests {
         // Kept: the same id every time, and removing it does not bring it back.
         assert!(d.config.join("workspaces.json").exists());
         let id = list[0].id.clone();
-        assert_eq!(registry(&d).list()[0].id, id);
+        assert_eq!(registry(&d).list().unwrap()[0].id, id);
         registry(&d).remove(&id).unwrap();
-        assert!(registry(&d).list().is_empty());
+        assert!(registry(&d).list().unwrap().is_empty());
     }
 
     #[test]
@@ -1499,7 +1817,7 @@ mod tests {
         fs::create_dir_all(&d.config).unwrap();
         for text in ["", "nope", r#"{"server":"http://evil.example"}"#] {
             fs::write(d.config.join("config.json"), text).unwrap();
-            assert!(registry(&d).list().is_empty(), "{text}");
+            assert!(registry(&d).list().unwrap().is_empty(), "{text}");
         }
     }
 
@@ -1526,7 +1844,7 @@ mod tests {
         }"#;
         fs::write(d.config.join("workspaces.json"), text).unwrap();
         let r = registry(&d);
-        let list = r.list();
+        let list = r.list().unwrap();
         let ids: Vec<_> = list.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["good", "team", "odd-preset"]);
         assert_eq!(list[0].name, "Kept");
@@ -1538,33 +1856,303 @@ mod tests {
         assert_eq!(list[2].preset, None);
         assert_eq!(list[2].address, None);
         assert_eq!(list[2].last_opened, None);
-        assert!(r.take_open_next().is_none());
+        assert!(r.take_open_next().unwrap().is_none());
     }
 
     #[test]
     fn a_file_that_is_not_json_is_kept_aside_and_started_over() {
-        let d = dirs();
-        fs::create_dir_all(&d.config).unwrap();
         for text in ["", "not json", "[1,2]", "{\"workspaces\": [", "null"] {
+            let d = dirs();
+            fs::create_dir_all(&d.config).unwrap();
             fs::write(d.config.join("workspaces.json"), text).unwrap();
             let r = registry(&d);
-            assert!(r.list().is_empty(), "{text:?}");
+            assert!(r.list().unwrap().is_empty(), "{text:?}");
             r.create_local("blank", None).unwrap();
-            assert_eq!(r.list().len(), 1, "{text:?}");
+            assert_eq!(r.list().unwrap().len(), 1, "{text:?}");
             assert_eq!(
                 fs::read_to_string(d.config.join("workspaces.json.damaged")).unwrap(),
                 text
             );
         }
         // Valid JSON without a list is an empty list, not damage.
+        let d = dirs();
+        fs::create_dir_all(&d.config).unwrap();
         fs::write(d.config.join("workspaces.json"), "{}").unwrap();
-        assert!(registry(&d).list().is_empty());
+        assert!(registry(&d).list().unwrap().is_empty());
+    }
+
+    // ---- a list that cannot be read, or is damaged --------------------------------------
+
+    /// What is in the config folder, by name.
+    fn config_files(d: &Dirs) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&d.config)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A Local Workspace's folder as the app leaves it, with a database in it.
+    fn folder(root: &Path, id: &str) -> PathBuf {
+        let dir = root.join(LOCAL_DIR).join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(DB_FILE), "db").unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_is_an_error_and_nothing_is_written() {
+        let d = dirs();
+        let r = registry(&d);
+        let (local, move_) = moving(&r, b"data");
+        let list = d.config.join(FILE);
+        let text = fs::read(&list).unwrap();
+        // Something at its place that cannot be read as a file, on every system.
+        let aside = d.config.join("the real list");
+        fs::rename(&list, &aside).unwrap();
+        fs::create_dir(&list).unwrap();
+        let before = config_files(&d);
+
+        let said = r.list().unwrap_err();
+        assert!(said.starts_with("The list of your workspaces could not be read."));
+        assert!(said.contains(&list.display().to_string()), "{said}");
+        // Everything that would read it, and everything that would write it.
+        assert_eq!(r.get(&local.id).unwrap_err(), said);
+        assert_eq!(r.take_open_next().unwrap_err(), said);
+        assert_eq!(r.create_local("blank", None).unwrap_err(), said);
+        assert_eq!(r.remove(&local.id).unwrap_err(), said);
+        assert_eq!(r.opened(&local.id, 5).unwrap_err(), said);
+        assert_eq!(r.move_done(SERVER, true, false, T0).unwrap_err(), said);
+        r.prune_moves(T0 + 2 * MOVE_KEEPS_MS);
+        r.sweep_moves();
+        assert_eq!(config_files(&d), before);
+        assert!(r.local_dir(&local.id).is_dir());
+        assert!(r.move_file_path(&move_).is_file(), "a move's file stays");
+        assert_eq!(r.take_notice(), None);
+
+        // Once it can be read, all of it is there.
+        fs::remove_dir(&list).unwrap();
+        fs::rename(&aside, &list).unwrap();
+        assert_eq!(fs::read(&list).unwrap(), text);
+        assert_eq!(r.get(&local.id).unwrap(), local);
+        assert_eq!(waiting(&r, SERVER, T0), Some(move_));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_list_this_user_may_not_read_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dirs();
+        let r = registry(&d);
+        r.create_local("blank", Some("Thesis")).unwrap();
+        let list = d.config.join(FILE);
+        let mode = |m| fs::set_permissions(&list, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        if fs::read(&list).is_ok() {
+            println!("SKIPPED: this user may read everything");
+            return;
+        }
+        assert!(r.take_open_next().is_err());
+        assert!(r.create_local("blank", None).is_err());
+        assert_eq!(config_files(&d), [FILE]);
+        mode(0o600);
+        assert_eq!(r.list().unwrap()[0].name, "Thesis");
+    }
+
+    /// Makes the list unreadable, as another program that holds it does, until the answer is
+    /// called. The list is never missing meanwhile.
+    #[cfg(unix)]
+    fn hold(list: PathBuf) -> impl FnOnce() + Send {
+        let aside = list.with_file_name("aside");
+        fs::rename(&list, &aside).unwrap();
+        std::os::unix::fs::symlink(&list, &list).unwrap();
+        move || fs::rename(&aside, &list).unwrap()
+    }
+    #[cfg(windows)]
+    fn hold(list: PathBuf) -> impl FnOnce() + Send {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(list);
+        let held = held.unwrap();
+        move || drop(held)
+    }
+
+    #[test]
+    fn a_list_held_for_a_moment_is_read_all_the_same() {
+        let d = dirs();
+        let r = registry(&d);
+        let a = r.create_local("blank", None).unwrap();
+        let list = d.config.join(FILE);
+        let release = hold(list.clone());
+        assert!(fs::read(&list).is_err());
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(READ_AGAIN_EVERY * 3);
+            release();
+        });
+        assert_eq!(r.list().unwrap()[0].id, a.id);
+        held.join().unwrap();
+        assert_eq!(config_files(&d), [FILE]);
+    }
+
+    #[test]
+    fn a_damaged_list_lists_the_folders_that_are_there_and_says_where_it_is() {
+        for text in [
+            &b""[..],
+            b"\0\0\0\0\0\0\0\0",
+            b"not json",
+            b"[1,2]",
+            b"\xff\xfe{}",
+            b"{\"workspaces\": 5}",
+        ] {
+            let d = dirs();
+            folder(&d.data, "aaa");
+            folder(&d.data, "bbb");
+            // Not Workspaces: no database, a name no id has, a file.
+            fs::create_dir_all(d.data.join(LOCAL_DIR).join("empty")).unwrap();
+            folder(&d.data, "Not An Id");
+            fs::write(d.data.join(LOCAL_DIR).join("file"), "").unwrap();
+            // One whose folder an earlier version's data folder still has.
+            let old = d._tmp.path().join("old");
+            folder(&old, "ccc");
+            fs::create_dir_all(&d.config).unwrap();
+            fs::write(d.config.join(FILE), text).unwrap();
+
+            let r = Registry::with_legacy(d.config.clone(), d.data.clone(), vec![old]);
+            // What every start asks first.
+            assert_eq!(r.take_open_next(), Ok(None));
+            let mut list = r.list().unwrap();
+            list.sort_by(|a, b| a.id.cmp(&b.id));
+            let ids: Vec<_> = list.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, ["aaa", "bbb", "ccc"], "{text:?}");
+            let mut names: Vec<_> = list.iter().map(|e| e.name.as_str()).collect();
+            names.sort();
+            assert_eq!(
+                names,
+                [
+                    "Recovered workspace",
+                    "Recovered workspace 2",
+                    "Recovered workspace 3"
+                ]
+            );
+            assert!(list.iter().all(|e| e.kind == Kind::Local && !e.read_only()));
+            // When its database last changed: what tells three plain names apart.
+            assert!(
+                list.iter()
+                    .all(|e| e.last_opened.is_some_and(|t| t > T0 / 2))
+            );
+            assert_eq!(fs::read_to_string(r.db_path("ccc")).unwrap(), "db");
+
+            // The damaged file is kept, and the person is told, once.
+            let kept = d.config.join("workspaces.json.damaged");
+            assert_eq!(fs::read(&kept).unwrap(), text);
+            let notice = r.take_notice().unwrap();
+            assert!(notice.contains("3 workspaces on this computer"), "{notice}");
+            assert!(notice.contains(&kept.display().to_string()), "{notice}");
+            assert_eq!(r.take_notice(), None);
+            // Another run of the app finds an ordinary list.
+            let again = registry(&d);
+            assert_eq!(again.list().unwrap().len(), 3);
+            assert_eq!(again.take_notice(), None);
+        }
+    }
+
+    #[test]
+    fn a_list_cut_short_keeps_the_entries_that_are_whole() {
+        let d = dirs();
+        let r = registry(&d);
+        r.remember_team(SERVER).unwrap();
+        let cut = r.create_local("blank", Some("Cut")).unwrap();
+        let (moved, _) = moving(&r, b"data");
+        r.finish_move(SERVER).unwrap();
+        let whole = r.create_local("tutorial", Some("Whole")).unwrap();
+        for e in [&cut, &moved, &whole] {
+            fs::write(r.db_path(&e.id), "db").unwrap();
+        }
+        // Newest first in the file: Whole, Thesis (moved), Cut, the Team Workspace.
+        let list = d.config.join(FILE);
+        let text = fs::read_to_string(&list).unwrap();
+        let at = text.find("\"Cut\"").unwrap();
+        fs::write(&list, &text[..at]).unwrap();
+
+        let found = r.list().unwrap();
+        assert_eq!(r.get(&whole.id).unwrap(), whole);
+        // Moved to a Team server stays moved: its copy here is not made writable.
+        assert_eq!(r.get(&moved.id).unwrap().name, "Thesis");
+        assert!(r.get(&moved.id).unwrap().read_only());
+        assert_eq!(r.get(&cut.id).unwrap().name, "Recovered workspace");
+        assert_eq!(found.len(), 3);
+        let notice = r.take_notice().unwrap();
+        assert!(
+            notice.contains("One workspace on this computer"),
+            "{notice}"
+        );
+        assert_eq!(
+            fs::read_to_string(d.config.join("workspaces.json.damaged")).unwrap(),
+            text[..at]
+        );
+    }
+
+    #[test]
+    fn an_entry_that_makes_no_sense_does_not_hide_its_workspace() {
+        let d = dirs();
+        folder(&d.data, "nameless");
+        fs::create_dir_all(&d.config).unwrap();
+        let text = r#"{"workspaces":[
+            {"id":"nameless","kind":"local","name":"  ","preset":"blank","address":null,"lastOpened":null},
+            {"id":"good","kind":"local","name":"Kept","preset":"blank","address":null,"lastOpened":3}
+        ]}"#;
+        fs::write(d.config.join(FILE), text).unwrap();
+        let r = registry(&d);
+        assert_eq!(r.list().unwrap().len(), 2);
+        assert_eq!(r.get("good").unwrap().name, "Kept");
+        assert_eq!(r.get("nameless").unwrap().name, "Recovered workspace");
+        assert_eq!(
+            fs::read_to_string(d.config.join("workspaces.json.damaged")).unwrap(),
+            text
+        );
+    }
+
+    #[test]
+    fn a_damaged_list_never_takes_an_earlier_ones_place() {
+        let d = dirs();
+        fs::create_dir_all(&d.config).unwrap();
+        let list = d.config.join(FILE);
+        for text in ["first", "second", "third", "second"] {
+            fs::write(&list, text).unwrap();
+            assert_eq!(registry(&d).take_open_next(), Ok(None));
+        }
+        let kept = |name: &str| fs::read_to_string(d.config.join(name)).unwrap();
+        assert_eq!(kept("workspaces.json.damaged"), "first");
+        assert_eq!(kept("workspaces.json.damaged-2"), "second");
+        assert_eq!(kept("workspaces.json.damaged-3"), "third");
+        // The same damage again is not kept twice.
+        assert_eq!(config_files(&d).len(), 4);
+    }
+
+    #[test]
+    fn a_damaged_list_that_cannot_be_kept_aside_stays_where_it_is() {
+        let d = dirs();
+        fs::create_dir_all(&d.config).unwrap();
+        let list = d.config.join(FILE);
+        fs::write(&list, "damaged").unwrap();
+        // Every name it could be kept under is taken by something that is not a file.
+        for name in aside_names() {
+            fs::create_dir(d.config.join(name)).unwrap();
+        }
+        let r = registry(&d);
+        assert!(r.list().is_err());
+        assert!(r.create_local("blank", None).is_err());
+        assert_eq!(fs::read_to_string(&list).unwrap(), "damaged");
     }
 
     // ---- moves (docs/specs/team-move.md) ----------------------------------------------
 
     const T0: i64 = 1_795_600_000_000;
     const SERVER: &str = "https://team.example.org";
+
+    fn waiting(r: &Registry, origin: &str, now: i64) -> Option<PendingMove> {
+        r.pending_move(origin, now).unwrap()
+    }
 
     /// A Local Workspace, a remembered Team Workspace, and a pending move between them with
     /// a file of `bytes`.
@@ -1573,8 +2161,9 @@ mod tests {
         r.remember_team(SERVER).unwrap();
         let (file, path) = r.new_move_file().unwrap();
         fs::write(&path, bytes).unwrap();
-        r.add_pending_move(&local.id, SERVER, &file, T0).unwrap();
-        let pending = r.pending_move(SERVER, T0).unwrap();
+        r.add_pending_move(&local.id, SERVER, &file, T0, None)
+            .unwrap();
+        let pending = waiting(r, SERVER, T0).unwrap();
         (local, pending)
     }
 
@@ -1596,14 +2185,24 @@ mod tests {
         }
         // Its name and size, for the page of that server; for any other, nothing.
         assert_eq!(
-            r.handover(SERVER, T0 + 1),
+            r.handover(SERVER, T0 + 1).unwrap(),
             Some(Handover {
                 name: "Thesis".to_owned(),
-                size: 10
+                size: 10,
+                sent: false
             })
         );
+        // As the bridge script reads it.
+        let told = serde_json::to_value(r.handover(SERVER, T0).unwrap()).unwrap();
+        assert_eq!(
+            told,
+            serde_json::json!({"name":"Thesis","size":10,"sent":false})
+        );
         r.rename(&local.id, "Thesis, final").unwrap();
-        assert_eq!(r.handover(SERVER, T0).unwrap().name, "Thesis, final");
+        assert_eq!(
+            r.handover(SERVER, T0).unwrap().unwrap().name,
+            "Thesis, final"
+        );
         for other in [
             "https://evil.example",
             "https://team.example.org:8443",
@@ -1611,11 +2210,11 @@ mod tests {
             "https://team.example.org.evil.example",
             "",
         ] {
-            assert_eq!(r.handover(other, T0), None, "{other}");
-            assert!(r.pending_move(other, T0).is_none(), "{other}");
+            assert_eq!(r.handover(other, T0).unwrap(), None, "{other}");
+            assert!(waiting(&r, other, T0).is_none(), "{other}");
         }
         // Read back by another run of the app.
-        assert_eq!(registry(&d).pending_move(SERVER, T0), Some(pending));
+        assert_eq!(waiting(&registry(&d), SERVER, T0), Some(pending));
         // The start screen is not told about it, and the Workspace is not moved yet.
         assert_eq!(r.get(&local.id).unwrap().moved_to, None);
         assert!(!r.get(&local.id).unwrap().read_only());
@@ -1629,8 +2228,8 @@ mod tests {
         let path = r.move_file_path(&pending);
         r.finish_move(SERVER).unwrap();
         assert!(!path.exists());
-        assert!(r.pending_move(SERVER, T0).is_none());
-        assert_eq!(r.handover(SERVER, T0), None);
+        assert!(waiting(&r, SERVER, T0).is_none());
+        assert_eq!(r.handover(SERVER, T0).unwrap(), None);
         let moved = registry(&d).get(&local.id).unwrap();
         assert_eq!(moved.moved_to.as_deref(), Some(SERVER));
         assert!(moved.read_only());
@@ -1655,9 +2254,17 @@ mod tests {
         // A moved Workspace cannot have a move pending.
         let (file, path) = r.new_move_file().unwrap();
         fs::write(&path, "x").unwrap();
-        assert!(r.add_pending_move(&local.id, SERVER, &file, T0).is_err());
+        assert!(
+            r.add_pending_move(&local.id, SERVER, &file, T0, None)
+                .is_err()
+        );
         // A Team Workspace is not opened read-only, whatever the file says.
-        let team = r.list().into_iter().find(|e| e.kind == Kind::Team).unwrap();
+        let team = r
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == Kind::Team)
+            .unwrap();
         assert!(!team.read_only());
     }
 
@@ -1667,8 +2274,8 @@ mod tests {
         let d = dirs();
         let r = registry(&d);
         let (_, pending) = moving(&r, b"data");
-        assert!(r.handover(SERVER, T0).is_some());
-        assert!(r.handover(SERVER, T0).is_some());
+        assert!(r.handover(SERVER, T0).unwrap().is_some());
+        assert!(r.handover(SERVER, T0).unwrap().is_some());
         assert!(r.move_file_path(&pending).exists());
     }
 
@@ -1683,20 +2290,21 @@ mod tests {
         // From another server: nothing is touched.
         r.cancel_move("https://evil.example").unwrap();
         assert!(path.exists());
-        assert_eq!(r.pending_move(SERVER, T0), Some(pending));
+        assert_eq!(waiting(&r, SERVER, T0), Some(pending));
         r.cancel_move(SERVER).unwrap();
         assert!(!path.exists());
-        assert!(r.pending_move(SERVER, T0).is_none());
-        assert_eq!(r.handover(SERVER, T0), None);
-        assert!(registry(&d).pending_move(SERVER, T0).is_none());
+        assert!(waiting(&r, SERVER, T0).is_none());
+        assert_eq!(r.handover(SERVER, T0).unwrap(), None);
+        assert!(waiting(&registry(&d), SERVER, T0).is_none());
         // The Local Workspace is as it was, and can be moved again.
         let kept = registry(&d).get(&local.id).unwrap();
         assert_eq!(kept, local);
         assert!(!kept.read_only());
         let (file, path) = r.new_move_file().unwrap();
         fs::write(&path, "again").unwrap();
-        r.add_pending_move(&local.id, SERVER, &file, T0).unwrap();
-        assert_eq!(r.handover(SERVER, T0).unwrap().size, 5);
+        r.add_pending_move(&local.id, SERVER, &file, T0, None)
+            .unwrap();
+        assert_eq!(r.handover(SERVER, T0).unwrap().unwrap().size, 5);
         // Cancelling twice, or when nothing is pending, does nothing.
         r.cancel_move(SERVER).unwrap();
         r.cancel_move(SERVER).unwrap();
@@ -1713,7 +2321,7 @@ mod tests {
         let path = r.move_file_path(&pending);
         assert_eq!(r.move_done(SERVER, false, false, T0), Ok(true));
         assert!(path.exists());
-        assert!(r.pending_move(SERVER, T0).is_some());
+        assert!(waiting(&r, SERVER, T0).is_some());
         // Cancel from another server is refused, and touches nothing.
         assert_eq!(
             r.move_done("https://evil.example", false, true, T0),
@@ -1724,11 +2332,11 @@ mod tests {
             Ok(false)
         );
         assert!(path.exists());
-        assert!(r.pending_move(SERVER, T0).is_some());
+        assert!(waiting(&r, SERVER, T0).is_some());
         // Cancel: the move and its file go, the Workspace is not moved.
         assert_eq!(r.move_done(SERVER, false, true, T0), Ok(true));
         assert!(!path.exists());
-        assert!(r.pending_move(SERVER, T0).is_none());
+        assert!(waiting(&r, SERVER, T0).is_none());
         assert_eq!(r.get(&local.id).unwrap().moved_to, None);
         // Nothing pending any more: refused.
         assert_eq!(r.move_done(SERVER, false, true, T0), Ok(false));
@@ -1742,7 +2350,7 @@ mod tests {
         let path = r.move_file_path(&pending);
         assert_eq!(r.move_done(SERVER, true, true, T0), Ok(true));
         assert!(!path.exists());
-        assert!(r.pending_move(SERVER, T0).is_none());
+        assert!(waiting(&r, SERVER, T0).is_none());
         assert_eq!(
             registry(&d).get(&local.id).unwrap().moved_to.as_deref(),
             Some(SERVER)
@@ -1757,12 +2365,12 @@ mod tests {
         let path = r.move_file_path(&pending);
         r.prune_moves(T0 + MOVE_KEEPS_MS - 1);
         assert!(path.exists());
-        assert!(r.pending_move(SERVER, T0 + MOVE_KEEPS_MS - 1).is_some());
+        assert!(waiting(&r, SERVER, T0 + MOVE_KEEPS_MS - 1).is_some());
         // A clock set back keeps it.
-        assert!(r.pending_move(SERVER, T0 - 5 * MOVE_KEEPS_MS).is_some());
-        assert_eq!(r.handover(SERVER, T0 + MOVE_KEEPS_MS), None);
+        assert!(waiting(&r, SERVER, T0 - 5 * MOVE_KEEPS_MS).is_some());
+        assert_eq!(r.handover(SERVER, T0 + MOVE_KEEPS_MS).unwrap(), None);
         assert!(!path.exists());
-        assert!(registry(&d).pending_move(SERVER, T0).is_none());
+        assert!(waiting(&registry(&d), SERVER, T0).is_none());
     }
 
     #[test]
@@ -1771,19 +2379,25 @@ mod tests {
         let r = registry(&d);
         // Forgetting the Team Workspace.
         let (local, pending) = moving(&r, b"data");
-        let team = r.list().into_iter().find(|e| e.kind == Kind::Team).unwrap();
+        let team = r
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == Kind::Team)
+            .unwrap();
         r.remove(&team.id).unwrap();
         assert!(!r.move_file_path(&pending).exists());
-        assert!(r.pending_move(SERVER, T0).is_none());
-        assert!(r.get(&local.id).is_some());
+        assert!(waiting(&r, SERVER, T0).is_none());
+        assert!(r.get(&local.id).is_ok());
         // Removing the Local Workspace.
         r.remember_team(SERVER).unwrap();
         let (file, path) = r.new_move_file().unwrap();
         fs::write(&path, "x").unwrap();
-        r.add_pending_move(&local.id, SERVER, &file, T0).unwrap();
+        r.add_pending_move(&local.id, SERVER, &file, T0, None)
+            .unwrap();
         r.remove(&local.id).unwrap();
         assert!(!path.exists());
-        assert!(r.pending_move(SERVER, T0).is_none());
+        assert!(waiting(&r, SERVER, T0).is_none());
     }
 
     #[test]
@@ -1794,50 +2408,57 @@ mod tests {
         // The same Workspace again: one file, the new one.
         let (file, path) = r.new_move_file().unwrap();
         fs::write(&path, "two").unwrap();
-        r.add_pending_move(&local.id, SERVER, &file, T0 + 5)
+        r.add_pending_move(&local.id, SERVER, &file, T0 + 5, None)
             .unwrap();
         assert!(!r.move_file_path(&first).exists());
-        assert_eq!(r.pending_move(SERVER, T0).unwrap().file, file);
-        assert_eq!(r.handover(SERVER, T0).unwrap().size, 3);
+        assert_eq!(waiting(&r, SERVER, T0).unwrap().file, file);
+        assert_eq!(r.handover(SERVER, T0).unwrap().unwrap().size, 3);
         // The same Workspace to another server: the move there replaces this one, and its
         // file goes.
         const OTHER: &str = "https://other.example.org";
         r.remember_team(OTHER).unwrap();
         let (moved_file, moved_path) = r.new_move_file().unwrap();
         fs::write(&moved_path, "elsewhere").unwrap();
-        r.add_pending_move(&local.id, OTHER, &moved_file, T0 + 6)
+        r.add_pending_move(&local.id, OTHER, &moved_file, T0 + 6, None)
             .unwrap();
         assert!(!path.exists());
-        assert!(r.pending_move(SERVER, T0).is_none());
-        assert_eq!(r.handover(SERVER, T0), None);
-        assert_eq!(r.pending_move(OTHER, T0).unwrap().file, moved_file);
-        assert_eq!(r.handover(OTHER, T0).unwrap().size, 9);
-        assert_eq!(registry(&d).load().pending_moves.len(), 1);
+        assert!(waiting(&r, SERVER, T0).is_none());
+        assert_eq!(r.handover(SERVER, T0).unwrap(), None);
+        assert_eq!(waiting(&r, OTHER, T0).unwrap().file, moved_file);
+        assert_eq!(r.handover(OTHER, T0).unwrap().unwrap().size, 9);
+        assert_eq!(registry(&d).load().unwrap().pending_moves.len(), 1);
         // And back again.
         let (file, path) = r.new_move_file().unwrap();
         fs::write(&path, "two").unwrap();
-        r.add_pending_move(&local.id, SERVER, &file, T0 + 7)
+        r.add_pending_move(&local.id, SERVER, &file, T0 + 7, None)
             .unwrap();
         assert!(!moved_path.exists());
-        assert!(r.pending_move(OTHER, T0).is_none());
-        assert_eq!(registry(&d).load().pending_moves.len(), 1);
+        assert!(waiting(&r, OTHER, T0).is_none());
+        assert_eq!(registry(&d).load().unwrap().pending_moves.len(), 1);
         // Another Workspace to the same server takes its place.
         let other = r.create_local("blank", Some("Other")).unwrap();
         let (file2, path2) = r.new_move_file().unwrap();
         fs::write(&path2, "three").unwrap();
-        r.add_pending_move(&other.id, SERVER, &file2, T0).unwrap();
+        r.add_pending_move(&other.id, SERVER, &file2, T0, None)
+            .unwrap();
         assert!(!path.exists());
-        assert_eq!(r.handover(SERVER, T0).unwrap().name, "Other");
+        assert_eq!(r.handover(SERVER, T0).unwrap().unwrap().name, "Other");
         // Not to a server that is not remembered, not of a Team Workspace, not a path.
         let (file3, path3) = r.new_move_file().unwrap();
         fs::write(&path3, "x").unwrap();
         assert!(
-            r.add_pending_move(&other.id, "https://unknown.example", &file3, T0)
+            r.add_pending_move(&other.id, "https://unknown.example", &file3, T0, None)
                 .is_err()
         );
         let team = r.remember_team(SERVER).unwrap();
-        assert!(r.add_pending_move(&team.id, SERVER, &file3, T0).is_err());
-        assert!(r.add_pending_move("missing", SERVER, &file3, T0).is_err());
+        assert!(
+            r.add_pending_move(&team.id, SERVER, &file3, T0, None)
+                .is_err()
+        );
+        assert!(
+            r.add_pending_move("missing", SERVER, &file3, T0, None)
+                .is_err()
+        );
         for bad in [
             "../workspaces.json",
             "/etc/passwd",
@@ -1846,12 +2467,13 @@ mod tests {
             "a/b.infall",
         ] {
             assert!(
-                r.add_pending_move(&other.id, SERVER, bad, T0).is_err(),
+                r.add_pending_move(&other.id, SERVER, bad, T0, None)
+                    .is_err(),
                 "{bad}"
             );
         }
         // The move that was there is still there.
-        assert_eq!(r.pending_move(SERVER, T0).unwrap().file, file2);
+        assert_eq!(waiting(&r, SERVER, T0).unwrap().file, file2);
     }
 
     #[test]
@@ -1897,7 +2519,7 @@ mod tests {
         );
         fs::write(d.config.join("workspaces.json"), text).unwrap();
         let r = registry(&d);
-        let pending = r.pending_move(SERVER, 6).unwrap();
+        let pending = waiting(&r, SERVER, 6).unwrap();
         assert_eq!(pending.file, file);
         assert_eq!(pending.at, 5);
         assert_eq!(r.move_file_path(&pending), r.moves_dir().join(file));

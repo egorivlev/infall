@@ -998,6 +998,10 @@ mod tests {
         // Pieces of 3 MB of bytes: their text stays under what one piece may carry.
         assert!(js.contains("var SAVE_CHUNK_BYTES = 3145728;"));
         assert!((3_145_728usize).div_ceil(3) * 4 <= crate::transfer::MAX_SAVE_CHUNK_TEXT);
+        // `moveHandover` passes on every field of the app's answer (`Handover`).
+        assert!(js.contains(
+            "return { name: handover.name, size: handover.size, sent: handover.sent === true };"
+        ));
         // `moveDone` sends booleans only, and `cancel` only with `ok: false`.
         assert!(js.contains("var ok = !!(result && result.ok === true);"));
         assert!(js.contains("var cancel = !ok && !!(result && result.cancel === true);"));

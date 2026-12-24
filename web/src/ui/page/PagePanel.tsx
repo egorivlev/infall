@@ -1,6 +1,6 @@
 import './page.css'
 import './port.css'
-import { Suspense, lazy, memo, useCallback, useEffect, useRef, useState } from 'react'
+import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent, RefObject } from 'react'
 import { ops, useBoard, useHistory, useMembers, usePage } from '../../lib'
 import type { CardVM, PageVM, Status } from '../../lib'
@@ -11,9 +11,10 @@ import { StatusMenu } from '../board/StatusMenu'
 import { STATUS_LABEL, STATUS_TOKEN } from '../board/status'
 import { Toast } from '../board/Toast'
 import { UndoButtons } from '../board/UndoButtons'
-import { useBoardActions } from '../board/useBoardActions'
+import { UNSENT_MESSAGE, lockedMessage, offerUnsent, useBoardActions } from '../board/useBoardActions'
 import { formatTime } from '../shell/dates'
 import { initials } from '../shell/initials'
+import { SYNC_STATES } from '../shell/syncStates'
 import { Blocks } from './Blocks'
 import { Comments } from './comments/Comments'
 import { DraftArea } from './DraftArea'
@@ -98,12 +99,38 @@ function StatusPicker({ card, readOnly }: { card: CardVM; readOnly: boolean }) {
   )
 }
 
-function Title({ card, canEdit, headingRef }: { card: CardVM; canEdit: boolean; headingRef: RefObject<HTMLHeadingElement | null> }) {
+type TitleProps = { card: CardVM; canEdit: boolean; locked: string; headingRef: RefObject<HTMLHeadingElement | null> }
+
+function Title({ card, canEdit, locked, headingRef }: TitleProps) {
   const actions = useBoardActions()
-  const [editing, setEditing] = useState(false)
+  // Open editor, or null. `draft` is what could not be saved.
+  const [editing, setEditing] = useState<{ draft?: string } | null>(null)
+  const latest = useRef({ editing, canEdit, locked, title: card.title })
+  const mounted = useRef(true)
+  useLayoutEffect(() => {
+    latest.current = { editing, canEdit, locked, title: card.title }
+  })
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
+  const restore = (draft: string) => {
+    if (!mounted.current || !latest.current.canEdit || latest.current.editing) return false
+    setEditing({ draft })
+    return true
+  }
+  // The editor went away unfinished: the Page turned read-only under it, or the Card is gone.
+  const abandon = (typed: string) =>
+    offerUnsent(typed, () => {
+      const now = latest.current
+      if (!now.canEdit) return typed.replace(/\s*\n\s*/g, ' ').trim() === now.title ? null : now.locked
+      return document.querySelector(`[data-title="${CSS.escape(card.id)}"]`) ? null : UNSENT_MESSAGE
+    })
   const buttonRef = useRef<HTMLButtonElement>(null)
   const refocus = useRef(false)
-  if (editing && !canEdit) setEditing(false) // the Page turned read-only under the editor
+  if (editing && !canEdit) setEditing(null) // the Page turned read-only under the editor
 
   useEffect(() => {
     if (editing || !refocus.current) return
@@ -114,10 +141,12 @@ function Title({ card, canEdit, headingRef }: { card: CardVM; canEdit: boolean; 
   const shown = card.title || 'Untitled'
   const empty = card.title ? '' : ' is-empty'
   return (
-    <h1 className="qp-title" ref={headingRef} tabIndex={-1}>
+    <h1 className="qp-title" data-title={card.id} ref={headingRef} tabIndex={-1}>
       {editing && canEdit ? (
         <DraftArea
           initial={card.title}
+          draft={editing.draft}
+          onAbandon={abandon}
           label="Title"
           confirm="enter"
           selectAll
@@ -125,14 +154,17 @@ function Title({ card, canEdit, headingRef }: { card: CardVM; canEdit: boolean; 
           placeholder="Untitled"
           onFinish={(r) => {
             refocus.current = r.keyboard
-            setEditing(false)
+            setEditing(null)
             const text = r.text.replace(/\s*\n\s*/g, ' ').trim()
             // A Card just added and named here: one step with adding it.
-            if (r.commit && text !== card.title) void actions.submit([ops.setText(card.id, 'title', text)], { join: `new:${card.id}` })
+            if (r.commit && r.typed && text !== card.title) {
+              const typed = { field: `title:${card.id}`, text: r.text, restore: () => restore(r.text) }
+              void actions.submit([ops.setText(card.id, 'title', text)], { join: `new:${card.id}` }, typed)
+            }
           }}
         />
       ) : canEdit ? (
-        <button ref={buttonRef} type="button" className={`qp-title__text qp-title__btn${empty}`} title="Edit the title" onClick={() => setEditing(true)}>
+        <button ref={buttonRef} type="button" className={`qp-title__text qp-title__btn${empty}`} title="Edit the title" onClick={() => setEditing({})}>
           {shown}
         </button>
       ) : (
@@ -260,15 +292,16 @@ export function PagePanel({ cardId, full, onClose }: Props) {
     close()
   }
 
+  const locked = lockedMessage(editor && !readOnly ? firstName(editor.member?.name) : undefined)
   const frame = card ? board.frames.find((f) => containsPoint(f, centre(card))) : undefined
   const waiting = card === null && (board.status === 'idle' || board.status === 'loading')
   const sync = readOnly
     ? 'Read-only'
     : editor
       ? `Read-only while ${firstName(editor.member?.name)} edits`
-      : board.pending > 0
+      : board.status === 'live' && board.pending > 0
         ? 'Syncing…'
-        : 'Synced'
+        : SYNC_STATES[board.status].word
   const label = card ? `Page of ${card.title || 'Untitled'}` : waiting ? 'Page' : 'Page of a removed Card'
 
   if (reading) {
@@ -332,14 +365,14 @@ export function PagePanel({ cardId, full, onClose }: Props) {
         {card ? (
           <div className="qp-col">
             <div className="qp-top">
-              <Title card={card} canEdit={canEdit} headingRef={headingRef} />
+              <Title key={card.id} card={card} canEdit={canEdit} locked={locked} headingRef={headingRef} />
               <p className="qp-meta">
                 {count(vm.blocks.length, 'block')} · {count(vm.sources.length, 'Source')} · {count(vm.connections.length, 'Connection')}
                 {simulations(vm.blocks)}
               </p>
             </div>
-            <Blocks cardId={cardId} blocks={vm.blocks} canEdit={canEdit} readOnly={readOnly || previewing} branchId={board.branch?.id} />
-            <Sources cardId={cardId} cardTitle={card.title} sources={vm.sources} canEdit={canEdit} />
+            <Blocks cardId={cardId} blocks={vm.blocks} canEdit={canEdit} readOnly={readOnly || previewing} branchId={board.branch?.id} locked={locked} />
+            <Sources cardId={cardId} cardTitle={card.title} sources={vm.sources} canEdit={canEdit} locked={locked} />
             {!readOnly && <PageTodos card={card} branchId={board.branch?.id} />}
             {/* M18: the Card's thread; outside versioning like To-dos, and never shown to Guests. */}
             <Comments card={cardId} />

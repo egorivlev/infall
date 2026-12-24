@@ -3,6 +3,7 @@
 import { create } from 'zustand'
 import { undo } from '../../lib'
 import type { UndoResult } from '../../lib'
+import { arrowRun } from './arrowRun'
 import { toasts, useToasts } from './toastStore'
 
 export type UndoDirection = 'undo' | 'redo'
@@ -71,6 +72,7 @@ export function showUndoNote(r: UndoResult | null): void {
 
 /** Undo or Redo the open Branch's step, and say what was done. */
 export async function runUndo(direction: UndoDirection): Promise<void> {
+  arrowRun.end() // it is the latest gesture, sent or not
   // A delete's "Undo" offer is the same step: once Undo or Redo runs, it has said what it had to say.
   for (const t of useToasts.getState().items) if (t.action?.label === 'Undo') toasts.dismiss(t.id)
   showUndoNote(await (direction === 'undo' ? undo.undo() : undo.redo()))

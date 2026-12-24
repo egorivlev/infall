@@ -1,7 +1,10 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
 import { isEnvName, isLangId, KNOWN_LANGUAGES, PYTHON, takesEnv } from '../../../lib'
-import type { VisualResult } from '../BlockTools'
+import { keyboardTaken } from '../../board/focus'
+import { inOneLine, inTextArea } from '../../board/typedIn'
+import { UNSENT_MESSAGE, offerUnsent } from '../../board/useBoardActions'
+import type { Draft, VisualResult } from '../BlockTools'
 import { editorHint } from './format'
 import { indentSelection } from './indent'
 
@@ -17,6 +20,9 @@ type Props = {
   /** The environments this device's Runner knows by name: offered, never required. */
   environments: readonly string[]
   onFinish: (result: VisualResult) => void
+  /** What could not be saved: the editor starts with it. */
+  draft?: Draft
+  onAbandon: (draft: Draft) => void
 }
 
 const OTHER = 'other'
@@ -29,13 +35,21 @@ export const ENV_NAME_ERROR = 'An environment name is one line of at most 60 cha
  * is submitted until "Done" (⌘/Ctrl+Enter); leaving a field does not finish. Esc discards the draft. The captured
  * output is not touched: after a change its record line says the result is of other code.
  */
-export function RunEditor({ n, title, code, lang, env, environments, onFinish }: Props) {
-  const startLang = lang === '' ? PYTHON : lang
+export function RunEditor({ n, title, code, lang, env, environments, onFinish, draft, onAbandon }: Props) {
+  // What the editor opened with, as its fields hold it: only what was typed or chosen is reported.
+  const [initial] = useState({ title: inOneLine(title), code: inTextArea(code), lang: lang === '' ? PYTHON : lang, env })
+  const [start] = useState(() => ({
+    title: draft?.title ?? title,
+    code: draft?.source ?? code,
+    lang: draft?.lang ?? initial.lang,
+    env: draft?.env ?? env,
+    restored: draft !== undefined,
+  }))
+  const startLang = start.lang
   const known = KNOWN_LANGUAGES.some((l) => l.id === startLang)
-  const [initial] = useState({ title, code, lang: startLang, env })
   const [choice, setChoice] = useState(known ? startLang : OTHER)
   const [otherText, setOtherText] = useState(known ? '' : startLang)
-  const [envText, setEnvText] = useState(env)
+  const [envText, setEnvText] = useState(start.env)
   const [errors, setErrors] = useState<{ lang?: string; env?: string }>({})
   const nameRef = useRef<HTMLInputElement>(null)
   const codeRef = useRef<HTMLTextAreaElement>(null)
@@ -52,16 +66,34 @@ export function RunEditor({ n, title, code, lang, env, environments, onFinish }:
   const envHintId = useId()
   const envErrId = useId()
   const listId = useId()
+  const abandon = useRef(onAbandon)
+  // The language id and the environment are typed too.
+  const asked = useRef({ other: otherText, env: envText })
+  useLayoutEffect(() => {
+    abandon.current = onAbandon
+    asked.current = { other: choice === OTHER ? otherText.trim() : '', env: envText }
+  })
 
   useLayoutEffect(() => {
     // StrictMode runs this twice (mount, simulated unmount, mount): the cleanup's "finished" must
     // be undone by the second run, or Done and Cancel would never work. Same pattern as DraftArea.
     finished.current = false
-    nameRef.current?.focus({ preventScroll: true })
+    const name = nameRef.current
+    const text = codeRef.current
+    if (!(start.restored && keyboardTaken(name))) name?.focus({ preventScroll: true })
     return () => {
+      if (!finished.current && name && text) {
+        const { other, env: environment } = asked.current
+        const left: Draft = {}
+        if (name.value !== initial.title) left.title = name.value
+        if (text.value !== initial.code) left.source = text.value
+        if (environment !== initial.env) left.env = environment
+        if (other !== '' && other !== initial.lang) left.lang = other
+        if (Object.keys(left).length > 0) abandon.current(left)
+      }
       finished.current = true
     }
-  }, [])
+  }, [initial, start])
 
   const nextLang = choice === OTHER ? otherText.trim() : choice
   const asksEnv = takesEnv(nextLang)
@@ -80,14 +112,17 @@ export function RunEditor({ n, title, code, lang, env, environments, onFinish }:
     }
     finished.current = true
     const result: VisualResult = { commit, keyboard }
-    const nextTitle = (nameRef.current?.value ?? initial.title).replace(/\s+/g, ' ').trim()
+    const typedTitle = nameRef.current?.value ?? initial.title
+    const nextTitle = typedTitle.replace(/\s+/g, ' ').trim()
     const nextCode = codeRef.current?.value ?? initial.code
     // A language that takes no environment drops the one asked for before: it would mean nothing.
     const nextEnv = asksEnv ? envText.trim() : ''
-    if (nextTitle !== initial.title) result.title = nextTitle
+    if (typedTitle !== initial.title && nextTitle !== initial.title) result.title = nextTitle
     if (nextCode !== initial.code) result.source = nextCode
     if (nextLang !== initial.lang) result.lang = nextLang
-    if (nextEnv !== initial.env) result.env = nextEnv
+    if (nextEnv !== initial.env && (envText !== initial.env || nextLang !== initial.lang)) result.env = nextEnv
+    // Esc or Cancel in words that could not be saved: nothing else holds them.
+    if (!commit && start.restored) offerUnsent([result.title, result.source, result.env, result.lang].filter(Boolean).join('\n\n'), () => UNSENT_MESSAGE)
     onFinish(result)
   }
 
@@ -113,7 +148,7 @@ export function RunEditor({ n, title, code, lang, env, environments, onFinish }:
         <label className="q-label" htmlFor={nameId}>
           Name
         </label>
-        <input ref={nameRef} id={nameId} className="q-input qp-run-edit__name" type="text" defaultValue={title} placeholder="Untitled Run" maxLength={200} autoComplete="off" autoCapitalize="off" autoCorrect="off" spellCheck={false} />
+        <input ref={nameRef} id={nameId} className="q-input qp-run-edit__name" type="text" defaultValue={start.title} placeholder="Untitled Run" maxLength={200} autoComplete="off" autoCapitalize="off" autoCorrect="off" spellCheck={false} />
       </div>
       <div className="qp-run-edit__row">
         <div className="q-field qp-run-edit__lang">
@@ -222,7 +257,7 @@ export function RunEditor({ n, title, code, lang, env, environments, onFinish }:
           ref={codeRef}
           id={codeId}
           className="qp-run-edit__code"
-          defaultValue={code}
+          defaultValue={start.code}
           rows={14}
           wrap="off"
           spellCheck={false}

@@ -2,13 +2,16 @@
 import { create } from 'zustand'
 
 export type ToastAction = { label: string; run: () => void }
-export type ToastItem = { id: number; message: string; title?: string; action?: ToastAction }
+/** `text`: words a Member typed that were not saved. Such a toast stays until the Member dismisses it. */
+export type ToastItem = { id: number; message: string; title?: string; action?: ToastAction; text?: string }
 
 type ToastState = { items: ToastItem[] }
 
 const MAX = 3
 let next = 0
 const timers = new Map<number, ReturnType<typeof setTimeout>>()
+/** The Member whose words the toasts may hold; null after "Sign out", undefined before the first sign-in. */
+let owner: string | null | undefined
 
 export const useToasts = create<ToastState>(() => ({ items: [] }))
 
@@ -16,12 +19,16 @@ export const toasts = {
   show(t: Omit<ToastItem, 'id'>, ms = 6000): number {
     const id = ++next
     const items = [...useToasts.getState().items, { ...t, id }]
-    for (const dropped of items.slice(0, Math.max(0, items.length - MAX))) clearTimer(dropped.id)
-    useToasts.setState({ items: items.slice(-MAX) })
-    timers.set(
-      id,
-      setTimeout(() => toasts.dismiss(id), ms),
-    )
+    // Only the oldest notices give way: a toast holding typed text is never pushed out.
+    const notices = items.filter((i) => i.text === undefined)
+    const dropped = new Set(notices.slice(0, Math.max(0, notices.length - MAX)).map((i) => i.id))
+    for (const gone of dropped) clearTimer(gone)
+    useToasts.setState({ items: items.filter((i) => !dropped.has(i.id)) })
+    if (t.text === undefined)
+      timers.set(
+        id,
+        setTimeout(() => toasts.dismiss(id), ms),
+      )
     return id
   },
   dismiss(id: number) {
@@ -29,9 +36,23 @@ export const toasts = {
     const items = useToasts.getState().items
     if (items.some((t) => t.id === id)) useToasts.setState({ items: items.filter((t) => t.id !== id) })
   },
+  /** Drops the notices and keeps the toasts that hold typed text: the only copy of it may be there. */
+  dismissNotices() {
+    for (const t of useToasts.getState().items) if (t.text === undefined) toasts.dismiss(t.id)
+  },
   clear() {
     for (const id of timers.keys()) clearTimer(id)
     useToasts.setState({ items: [] })
+  },
+  /** A Member is signed in. Toasts left by anyone else, or from before a "Sign out", are never shown to them. */
+  signedIn(member: string) {
+    if (owner !== undefined && owner !== member) toasts.clear()
+    owner = member
+  },
+  /** The Member pressed "Sign out": nothing of theirs stays. A session that merely ends does not come here. */
+  signedOut() {
+    toasts.clear()
+    owner = null
   },
 }
 
@@ -40,3 +61,6 @@ function clearTimer(id: number) {
   if (h !== undefined) clearTimeout(h)
   timers.delete(id)
 }
+
+/** How many toast areas of a Board or a Page are on screen; with none, the shell shows the typed words itself. */
+export const useToastAreas = create<{ count: number }>(() => ({ count: 0 }))

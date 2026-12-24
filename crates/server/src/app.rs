@@ -65,6 +65,8 @@ pub struct AppState {
     pub lookup_rate: RateLimit,
     /// PDFs fetched from arXiv per Member (M19, api.md §20).
     pub pdf_fetch_rate: RateLimit,
+    /// Searches in the text of PDFs, one at a time per person.
+    pub searching: files::SearchTurns,
     /// The OpenRouter path of the AI sidebar: its HTTP client, turn limit and model list.
     pub ai: AiState,
     pub clock: Clock,
@@ -76,6 +78,9 @@ pub struct AppState {
     /// Flips to `true` when the server is shutting down; live connections close.
     /// Held here so that it outlives every connection.
     pub shutdown: Arc<watch::Sender<bool>>,
+    /// How many writes and store calls are under way (`UnderWay`). One whose client has gone
+    /// has no connection, so stopping the server waits for these as well.
+    pub under_way: Arc<watch::Sender<usize>>,
     /// Set when this is a Local Workspace run by the desktop app; `None` for a Team
     /// Workspace.
     pub local: Option<crate::local::LocalMode>,
@@ -83,21 +88,100 @@ pub struct AppState {
 
 pub type Shared = Arc<AppState>;
 
+/// Counted in `AppState::under_way` until it is dropped.
+struct UnderWay(Arc<watch::Sender<usize>>);
+
+impl UnderWay {
+    fn new(st: &AppState) -> UnderWay {
+        st.under_way.send_modify(|n| *n += 1);
+        UnderWay(st.under_way.clone())
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
 /// Runs a blocking store call off the async threads.
 pub async fn blocking<T: Send + 'static>(
     st: &Shared,
     f: impl FnOnce(&dyn Store) -> StoreResult<T> + Send + 'static,
 ) -> Result<T, ApiError> {
     let store = st.store.clone();
-    tokio::task::spawn_blocking(move || f(&*store))
-        .await
-        .map_err(|e| ApiError::internal(format!("store task failed: {e}")))?
-        .map_err(ApiError::from)
+    let under_way = UnderWay::new(st);
+    tokio::task::spawn_blocking(move || {
+        let _under_way = under_way;
+        f(&*store)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("store task failed: {e}")))?
+    .map_err(ApiError::from)
+}
+
+/// Takes one of the `Hub`'s order locks for a change that is decided by what is stored: also
+/// waits for a write that is under way without the lock, because its client is gone
+/// (`Store::settled`).
+pub async fn in_order<'a>(
+    st: &Shared,
+    order: &'a tokio::sync::Mutex<()>,
+) -> Result<tokio::sync::MutexGuard<'a, ()>, ApiError> {
+    let guard = order.lock().await;
+    blocking(st, |s| s.settled()).await?;
+    Ok(guard)
+}
+
+/// Runs `write` to its end, whatever becomes of the request that asked for it.
+///
+/// The future of a handler is dropped when its client goes away, at whatever `await` it is
+/// in; a save already handed to a blocking thread is finished all the same. A write that
+/// ended there would be in the database but neither in memory nor sent to the subscribers,
+/// and the next save would take it out of the database again. So everything from taking the
+/// Workspace write lock to the broadcast runs in a task of its own, which the handler only
+/// waits for, and stopping the server too. A panic in it is `500 internal`, and lets go of
+/// the lock.
+pub async fn to_its_end<T: Send + 'static>(
+    st: &Shared,
+    write: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    let under_way = UnderWay::new(st);
+    tokio::spawn(async move {
+        let _under_way = under_way;
+        write.await
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("write task failed: {e}")))?
+}
+
+/// One write of the Research Content, run `to_its_end`. `change` makes it, at the time it is
+/// given, on a copy of the Workspace; once the copy is saved it becomes the Workspace in
+/// memory, and `announce` broadcasts what changed and makes the answer. If `change` refuses
+/// or the save fails, memory is left as it was.
+///
+/// The write lock is held from before `change` until after `announce`, so Changes reach
+/// disk, memory and subscribers in the same order.
+pub async fn write_content<C: Send + 'static, T: Send + 'static>(
+    st: &Shared,
+    change: impl FnOnce(&mut Workspace, i64) -> Result<C, ApiError> + Send + 'static,
+    announce: impl FnOnce(&Shared, &Workspace, C) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let own = st.clone();
+    to_its_end(st, async move {
+        let st = own;
+        let mut ws = st.workspace.write().await;
+        let mut next = ws.clone();
+        let changed = change(&mut next, st.clock.now())?;
+        // Nothing may come between the save and the swap: memory would fall behind.
+        *ws = persist(&st, next).await?;
+        announce(&st, &ws, changed)
+    })
+    .await
 }
 
 /// Writes `ws` as the new snapshot and hands it back; on failure memory is left as it was
 /// by the caller, which only swaps the snapshot in after this succeeds.
-pub async fn persist(st: &Shared, ws: Workspace) -> Result<Workspace, ApiError> {
+async fn persist(st: &Shared, ws: Workspace) -> Result<Workspace, ApiError> {
     let store = st.store.clone();
     let (ws, result) = tokio::task::spawn_blocking(move || {
         let result = store.save_workspace(&ws);
@@ -323,9 +407,12 @@ async fn api_not_found() -> ApiError {
     ApiError::NotFound
 }
 
-/// `nosniff` and `Referrer-Policy` on everything; the CSP on HTML. The Visual frame sets
-/// its own.
+/// `nosniff` and `Referrer-Policy` on everything; the CSP on HTML; `no-store` on every answer
+/// of the API that does not say itself how long it may be kept, as a PDF does. The Visual
+/// frame sets its own.
 async fn security_headers(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let of_api = path == "/api" || path.starts_with("/api/");
     let mut res = next.run(req).await;
     if res.extensions().get::<OwnSecurityHeaders>().is_some() {
         return res;
@@ -341,5 +428,64 @@ async fn security_headers(req: Request, next: Next) -> Response {
     if is_html {
         h.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
     }
+    if of_api {
+        h.entry(CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-store"));
+    }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live::tests::state;
+    use infall_core::{BranchId, MemberId, Moment};
+
+    /// Makes a Checkpoint called `name` on `main`, then answers with `announce`.
+    async fn checkpoint(
+        st: &Shared,
+        main: BranchId,
+        name: &'static str,
+        announce: fn(),
+    ) -> Result<(), ApiError> {
+        write_content(
+            st,
+            move |ws, now| {
+                let moment = Moment {
+                    branch: main,
+                    seq: 0,
+                };
+                ws.checkpoint(name, moment, MemberId::new(), now)
+                    .map_err(ApiError::internal)
+            },
+            move |_, _, _| {
+                announce();
+                Ok(())
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_panic_after_the_save_is_an_internal_error_with_the_write_in_memory() {
+        let (st, main) = state();
+        let failed = checkpoint(&st, main, "first", || panic!("while announcing")).await;
+        assert!(matches!(failed, Err(ApiError::Internal(_))), "{failed:?}");
+        // The lock is free again, and nothing is lost from either side.
+        checkpoint(&st, main, "second", || {}).await.unwrap();
+        let ws = st.workspace.read().await;
+        assert_eq!(ws.checkpoints(main).len(), 2);
+        assert_eq!(st.store.load_workspace().unwrap().as_ref(), Some(&*ws));
+    }
+
+    #[tokio::test]
+    async fn a_panic_before_the_save_changes_nothing() {
+        let (st, main) = state();
+        let failed: Result<(), ApiError> =
+            write_content(&st, |_, _| panic!("while changing"), |_, _, ()| Ok(())).await;
+        assert!(matches!(failed, Err(ApiError::Internal(_))), "{failed:?}");
+        assert!(st.store.load_workspace().unwrap().is_none());
+        checkpoint(&st, main, "first", || {}).await.unwrap();
+        assert_eq!(st.workspace.read().await.checkpoints(main).len(), 1);
+    }
 }

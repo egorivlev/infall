@@ -294,6 +294,7 @@ export function createMerge(boardSync: BoardSync) {
     const g = gen
     const { source, target } = s
     set({ status: 'applying' })
+    const before = boardSync.internal.target()
     let r: MergeResponse
     try {
       r = await request<MergeResponse>('POST', '/api/merges', { plan, decisions, checkpoint })
@@ -325,7 +326,7 @@ export function createMerge(boardSync: BoardSync) {
     const shown = boardSync.internal.target()
     if (shown && shown.id === target.id) {
       if (r.checkpoint) boardSync.internal.checkpoints(shown.token, [r.checkpoint], false)
-      boardSync.internal.confirm(shown.token, r.seq, r.changes)
+      boardSync.internal.confirm(shown.token, r.seq, r.changes, before?.token === shown.token ? before.asked : undefined)
     }
     try {
       const { branches: list } = await request<{ branches: BranchInfo[] }>('GET', '/api/branches')

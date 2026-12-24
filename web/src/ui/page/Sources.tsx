@@ -1,10 +1,11 @@
-import { memo, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent, KeyboardEvent } from 'react'
 import { lookupQuery, lookupSource, newId, ops, page, pdfFiles } from '../../lib'
 import type { AttachedSource, LookupResult, Op } from '../../lib'
 import { attachFailure, attachOps, pdfFacts, pdfStep, readyFrom } from '../pdf/attach'
 import type { PreparedPdf } from '../pdf/attach'
-import { useBoardActions } from '../board/useBoardActions'
+import { keyboardTaken } from '../board/focus'
+import { UNSENT_MESSAGE, lockedMessage, offerUnsent, useBoardActions } from '../board/useBoardActions'
 import { ImportBibtex } from './bibtex/ImportBibtex'
 import { toBibtex } from './bibtex/write'
 import { exportFile } from './export/exportFile'
@@ -80,26 +81,55 @@ type Fetch =
   | { kind: 'ready'; id: string; pdf: PreparedPdf }
   | { kind: 'failed'; id: string; text: string }
 
+type SourceWords = { idText: string; title: string; authors: string; year: string }
+/** What a Member typed into the form, with what it opened with and a fetched PDF that was to go with it. */
+type SourceDraft = SourceWords & { opened: SourceWords; fetchPdf: Fetch }
+
+const sourceText = (d: SourceDraft) =>
+  [d.idText, d.title, d.authors, d.year]
+    .map((v) => v.trim())
+    .filter(Boolean)
+    .join('\n')
+
 type FormProps = {
   cardId: string
   attached: readonly AttachedSource[]
   /** The Source being edited; absent when adding. */
   editing?: AttachedSource
   onDone: () => void
+  /** What could not be saved: the form starts with it. */
+  draft?: SourceDraft
+  /** Opens this form again with what was typed; false when it cannot. */
+  onRestore: (draft: SourceDraft) => boolean
+  /** The form went away unfinished, holding something typed. */
+  onAbandon: (draft: SourceDraft, form: Element) => void
 }
 
-function SourceForm({ cardId, attached, editing, onDone }: FormProps) {
+function SourceForm({ cardId, attached, editing, onDone, draft, onRestore, onAbandon }: FormProps) {
   const actions = useBoardActions()
   const errorId = useId()
   const idRef = useRef<HTMLInputElement>(null)
-  const initialId = editing ? identifierText(editing) : ''
-  const [idText, setIdText] = useState(initialId)
-  const [title, setTitle] = useState(editing?.title ?? '')
-  const [authors, setAuthors] = useState(editing?.authors ?? '')
-  const [year, setYear] = useState(editing?.year ?? '')
+  // What the form opened with. Only the fields that differ from it are sent: the others may have been changed by
+  // someone else since.
+  const [start] = useState<SourceWords>(() => ({
+    idText: editing ? identifierText(editing) : '',
+    title: editing?.title ?? '',
+    authors: editing?.authors ?? '',
+    year: editing?.year ?? '',
+  }))
+  // Put back after a failure: what was typed, and in the other fields what is there now.
+  const first = (k: keyof SourceWords) => (draft && draft[k] !== draft.opened[k] ? draft[k] : start[k])
+  const [idText, setIdText] = useState(() => first('idText'))
+  const [title, setTitle] = useState(() => first('title'))
+  const [authors, setAuthors] = useState(() => first('authors'))
+  const [year, setYear] = useState(() => first('year'))
   const [touched, setTouched] = useState(false)
   const [look, setLook] = useState<Look>({ kind: 'idle' })
-  const [fetchPdf, setFetchPdf] = useState<Fetch>({ kind: 'none' })
+  // A fetch still on its way belonged to the form that is gone: it is offered again.
+  const [fetchPdf, setFetchPdf] = useState<Fetch>(() => {
+    const before = draft?.fetchPdf ?? { kind: 'none' }
+    return before.kind === 'asking' ? { kind: 'offer', id: before.id } : before
+  })
   const fetching = useRef(0)
   useEffect(() => () => void fetching.current++, [])
   const lookNoteId = useId()
@@ -108,9 +138,34 @@ function SourceForm({ cardId, attached, editing, onDone }: FormProps) {
   const asking = useRef(0)
   useEffect(() => () => void asking.current++, [])
 
+  const [restored] = useState(draft !== undefined)
   useEffect(() => {
-    idRef.current?.focus({ preventScroll: true })
-  }, [])
+    if (!(restored && keyboardTaken(idRef.current))) idRef.current?.focus({ preventScroll: true })
+  }, [restored])
+
+  // A form that goes away unfinished hands over what was typed.
+  const done = useRef(false)
+  const typedNow = useRef<SourceDraft>({ idText, title, authors, year, opened: start, fetchPdf })
+  const abandon = useRef(onAbandon)
+  useLayoutEffect(() => {
+    typedNow.current = { idText, title, authors, year, opened: start, fetchPdf }
+    abandon.current = onAbandon
+  })
+  const formRef = useRef<HTMLFormElement>(null)
+  useLayoutEffect(() => {
+    const el = formRef.current
+    return () => {
+      const now = typedNow.current
+      const changed = (['idText', 'title', 'authors', 'year'] as const).some((k) => now[k] !== start[k])
+      if (el && !done.current && changed) abandon.current(now, el)
+    }
+  }, [start])
+  const finish = () => {
+    done.current = true
+    onDone()
+  }
+  // Esc and Cancel. Words put back after a failure were never saved: the form's cleanup offers them.
+  const cancel = () => (restored ? onDone() : finish())
 
   const current = { title, authors, year }
   const setDetail: Record<Detail, (v: string) => void> = { title: setTitle, authors: setAuthors, year: setYear }
@@ -209,9 +264,11 @@ function SourceForm({ cardId, attached, editing, onDone }: FormProps) {
       idRef.current?.focus()
       return
     }
+    const typed: SourceDraft = { idText, title, authors, year, opened: start, fetchPdf }
+    const carried = { field: `source:${editing?.id ?? `new:${cardId}`}`, text: sourceText(typed), restore: () => onRestore(typed) }
     if (editing) {
       const batch: Op[] = []
-      if (idText.trim() !== initialId) {
+      if (idText.trim() !== start.idText.trim()) {
         const doi = 'doi' in parsed ? parsed.doi : ''
         const url = 'url' in parsed ? parsed.url : ''
         if (doi !== editing.doi) batch.push(ops.setSourceField(editing.id, 'doi', doi))
@@ -220,16 +277,16 @@ function SourceForm({ cardId, attached, editing, onDone }: FormProps) {
       const fields = { title, authors, year } as const
       for (const field of ['title', 'authors', 'year'] as const) {
         const value = fields[field].trim()
-        if (value !== editing[field]) batch.push(ops.setSourceField(editing.id, field, value))
+        if (value !== start[field].trim() && value !== editing[field]) batch.push(ops.setSourceField(editing.id, field, value))
       }
       if (fetchPdf.kind === 'ready') {
         // Only the PDF changed: the step is named for it.
         const label = batch.length === 0 ? pdfStep.attach(title.trim() || editing.title) : undefined
         batch.push(...attachOps(editing.id, fetchPdf.pdf))
-        void actions.submit(batch, label ? { label } : undefined)
-      } else void actions.submit(batch)
+        void actions.submit(batch, label ? { label } : undefined, carried)
+      } else void actions.submit(batch, undefined, carried)
     } else if (existing) {
-      if (!onThisCard) void actions.submit([ops.attach({ card: cardId, source: existing.id })])
+      if (!onThisCard) void actions.submit([ops.attach({ card: cardId, source: existing.id })], undefined, carried)
     } else {
       const id = newId()
       const details: { title?: string; authors?: string; year?: string } = {}
@@ -239,21 +296,21 @@ function SourceForm({ cardId, attached, editing, onDone }: FormProps) {
       // One batch: the Source, its place on this Card (and its PDF, when one was fetched) arrive together or not at all.
       const batch = [ops.createSource({ id, ...parsed, ...details }), ops.attach({ card: cardId, source: id })]
       if (fetchPdf.kind === 'ready') batch.push(...attachOps(id, fetchPdf.pdf))
-      void actions.submit(batch)
+      void actions.submit(batch, undefined, carried)
     }
-    onDone()
+    finish()
   }
 
   const onKeyDown = (e: KeyboardEvent<HTMLFormElement>) => {
     if (e.key !== 'Escape') return
     e.preventDefault()
     e.stopPropagation() // cancels the form, not the panel
-    onDone()
+    cancel()
   }
 
   const shared = editing ? editing.cards.length : 0
   return (
-    <form className="qp-source-form" aria-label={editing ? 'Edit Source' : 'Add Source'} noValidate onSubmit={submit} onKeyDown={onKeyDown}>
+    <form ref={formRef} className="qp-source-form" aria-label={editing ? 'Edit Source' : 'Add Source'} noValidate onSubmit={submit} onKeyDown={onKeyDown}>
       <div className="q-field">
         <label className="q-label" htmlFor={idInputId}>
           URL or DOI
@@ -385,7 +442,7 @@ function SourceForm({ cardId, attached, editing, onDone }: FormProps) {
         <button type="submit" className="q-btn q-btn--primary" disabled={onThisCard}>
           {editing ? 'Update Source' : existing ? 'Attach' : 'Add Source'}
         </button>
-        <button type="button" className="q-btn q-btn--quiet" onClick={onDone}>
+        <button type="button" className="q-btn q-btn--quiet" onClick={cancel}>
           Cancel
         </button>
       </div>
@@ -400,10 +457,12 @@ type Props = {
   sources: readonly AttachedSource[]
   /** Members, when nobody else is editing the Page: add, edit, remove and import. Export is for everyone who reads it. */
   canEdit: boolean
+  /** What to say of typed words when the Page turns read-only under the form. */
+  locked?: string
 }
 
 /** The Sources attached to this Card. `form` is 'add', the id of the Source being edited, or null. */
-export function Sources({ cardId, cardTitle, sources, canEdit }: Props) {
+export function Sources({ cardId, cardTitle, sources, canEdit, locked = lockedMessage() }: Props) {
   const actions = useBoardActions()
   const pdf = usePdfWork(cardId)
   const drop = usePdfDrop(sources, canEdit, pdf)
@@ -413,6 +472,46 @@ export function Sources({ cardId, cardTitle, sources, canEdit }: Props) {
   const exportBibtex = () => void exportFile(fileName(`${cardTitle || 'Untitled'} - Sources`, 'bib'), toBibtex(sources), 'application/x-bibtex')
   const returnTo = useRef<string | null>(null)
   const shown = canEdit ? form : null
+  const [restored, setRestored] = useState<{ form: string; draft: SourceDraft } | null>(null)
+  // A form closed because the Page turned read-only stays closed.
+  if (!canEdit && form !== null) {
+    setForm(null)
+    setRestored(null)
+  }
+  const latest = useRef({ form, canEdit, cardId, sources, locked })
+  useLayoutEffect(() => {
+    latest.current = { form, canEdit, cardId, sources, locked }
+  })
+  // The form went away unfinished: the Page turned read-only under it, another form opened, or its Source or Card is gone.
+  const abandon = (which: string, draft: SourceDraft, el: Element) =>
+    offerUnsent(sourceText(draft), () => {
+      const now = latest.current
+      if (!now.canEdit) {
+        const saved = now.sources.find((s) => s.id === which)
+        const same =
+          saved &&
+          draft.idText.trim() === identifierText(saved) &&
+          (['title', 'authors', 'year'] as const).every((k) => draft[k].trim() === saved[k])
+        return same ? null : now.locked
+      }
+      return el.isConnected ? null : UNSENT_MESSAGE // still there: it was only drawn again
+    })
+  const mounted = useRef(true)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
+  // Opens the form again after a failure, unless it is in use, the Page is not for editing, or the Source is gone.
+  const restore = (which: string, draft: SourceDraft) => {
+    const now = latest.current
+    if (!mounted.current || now.cardId !== cardId || !now.canEdit || now.form !== null) return false
+    if (which !== 'add' && !now.sources.some((s) => s.id === which)) return false
+    setRestored({ form: which, draft })
+    setForm(which)
+    return true
+  }
 
   // When a form closes, focus goes back to the button that opened it.
   useEffect(() => {
@@ -427,7 +526,10 @@ export function Sources({ cardId, cardTitle, sources, canEdit }: Props) {
   }, [form])
 
   const [handlers] = useState(() => ({
-    edit: (id: string) => setForm(id),
+    edit: (id: string) => {
+      setRestored(null)
+      setForm(id)
+    },
     remove: (source: AttachedSource) =>
       actions.removeWithUndo(
         [{ id: source.attachment, kind: 'Attachment' }],
@@ -436,6 +538,7 @@ export function Sources({ cardId, cardTitle, sources, canEdit }: Props) {
   }))
   const close = () => {
     returnTo.current = form
+    setRestored(null)
     setForm(null)
   }
 
@@ -455,7 +558,15 @@ export function Sources({ cardId, cardTitle, sources, canEdit }: Props) {
           {sources.map((s) =>
             shown === s.id ? (
               <li key={s.id} className="qp-source qp-source--form" data-source={s.id}>
-                <SourceForm cardId={cardId} attached={sources} editing={s} onDone={close} />
+                <SourceForm
+                  cardId={cardId}
+                  attached={sources}
+                  editing={s}
+                  onDone={close}
+                  draft={restored?.form === s.id ? restored.draft : undefined}
+                  onRestore={(draft) => restore(s.id, draft)}
+                  onAbandon={(draft, el) => abandon(s.id, draft, el)}
+                />
               </li>
             ) : (
               <SourceRow
@@ -480,13 +591,23 @@ export function Sources({ cardId, cardTitle, sources, canEdit }: Props) {
       )}
       {shown === 'add' && (
         <div className="qp-source qp-source--form">
-          <SourceForm cardId={cardId} attached={sources} onDone={close} />
+          <SourceForm
+            cardId={cardId}
+            attached={sources}
+            onDone={close}
+            draft={restored?.form === 'add' ? restored.draft : undefined}
+            onRestore={(draft) => restore('add', draft)}
+            onAbandon={(draft, el) => abandon('add', draft, el)}
+          />
         </div>
       )}
       {(canEdit || sources.length > 0) && (
         <div className="qp-sources__tools">
           {canEdit && shown !== 'add' && (
-            <button type="button" className="qp-sources__add" data-add onClick={() => setForm('add')}>
+            <button type="button" className="qp-sources__add" data-add onClick={() => {
+              setRestored(null)
+              setForm('add')
+            }}>
               + Add Source
             </button>
           )}

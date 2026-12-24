@@ -35,6 +35,8 @@ use crate::bridge::{
 use crate::chrome;
 use crate::datadir;
 use crate::files;
+use crate::folder_lock::{self, FolderLock};
+use crate::moving;
 use crate::portable::{self, MAX_SAVE_BYTES, WORKSPACE_EXTENSION};
 use crate::rename;
 use crate::server_version::{self, Standing};
@@ -56,6 +58,11 @@ const REDO: &str = "redo";
 
 /// How long quitting waits for Runs, `claude` and the embedded server to stop.
 const EXIT_BUDGET: Duration = Duration::from_secs(4);
+
+/// How long a start waits for a copy of the app that is ending to let the data folder go.
+/// After a restart that copy only has to exit; one that was quit just before may still use
+/// its whole `EXIT_BUDGET`.
+const HANDOVER: Duration = Duration::from_secs(5);
 
 /// Whether the Runner settings window is open, for those who wait for it to close.
 #[derive(Default)]
@@ -126,6 +133,8 @@ struct Embedded {
 }
 
 struct AppState {
+    /// The data folder is this copy's alone (`folder_lock`) for as long as the app runs.
+    _data_folder: FolderLock,
     /// The origin the bridge is granted to, in this run of the app: set once, never
     /// changed. A grant cannot be taken back, so a Workspace on another origin is opened by
     /// starting the app again (see `open_workspace`).
@@ -162,7 +171,7 @@ struct AppState {
     last_viewer: AtomicU64,
     /// The version of Infall downloaded and ready to install, if any (only a build with the
     /// updater ever has one).
-    update_ready: Mutex<Option<String>>,
+    update: Mutex<update::Ready<UpdatePackage>>,
     /// Where the main window's page hears whether the window is fullscreen
     /// (`window_fullscreen`), and what it was last told; replaced by the next page's,
     /// forgotten when the window closes.
@@ -196,6 +205,39 @@ struct FullscreenWatch {
 }
 
 impl AppState {
+    /// The state of a copy that has the data folder to itself. Making it deletes what an
+    /// earlier run left of the Conversations' files, so it takes the lock, and keeps it until
+    /// the process ends.
+    fn new(data_folder: FolderLock) -> AppState {
+        AppState {
+            _data_folder: data_folder,
+            granted: Mutex::new(None),
+            bridge_key: random_key(),
+            run: ActiveRun::default(),
+            last_external: AtomicU64::new(0),
+            runner_settings: Arc::default(),
+            open: Mutex::new(None),
+            main_windows: AtomicU64::new(0),
+            opening: tauri::async_runtime::Mutex::new(()),
+            embedded: Mutex::default(),
+            notice: Mutex::new(None),
+            backups: Mutex::default(),
+            dialog: AtomicBool::new(false),
+            upload: Mutex::new(None),
+            folders: Mutex::default(),
+            // Deletes what an earlier run of the app left there.
+            conversations: Mutex::new(Conversations::new(
+                infall_claude_driver::default_work_root().join("conversations"),
+            )),
+            ai_upload: Mutex::new(None),
+            last_viewer: AtomicU64::new(0),
+            update: Mutex::default(),
+            fullscreen: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            lights: chrome::Pending::default(),
+        }
+    }
+
     /// Starts stopping the embedded server, if one runs; `stopped` waits for it.
     fn begin_stop(&self) {
         let mut embedded = self.embedded.lock().unwrap();
@@ -272,37 +314,165 @@ fn context() -> tauri::Context<Wry> {
     context
 }
 
+/// The app's data folders: the roaming one, and the local one where the Workspaces are. They
+/// are two only on Windows.
+fn data_folders(app: &AppHandle) -> Result<(PathBuf, PathBuf), &'static str> {
+    let roaming = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "the app has no data directory")?;
+    let local = if cfg!(windows) {
+        app.path()
+            .app_local_data_dir()
+            .map_err(|_| "the app has no local data directory")?
+    } else {
+        roaming.clone()
+    };
+    Ok((roaming, local))
+}
+
+/// Everything the app does as it starts; Tauri calls it once its event loop runs. First, and
+/// before anything reads, moves, sweeps or writes a file of the app's, the folder the
+/// Workspaces are in becomes this copy's alone (`folder_lock`). When it does not, this copy
+/// says why and ends without touching anything. Nothing belongs in this function but that
+/// choice: what a start does goes into [`start`], which cannot be called without the lock.
+///
+/// Not before the event loop runs: on Linux, GTK's main loop belongs to this thread from
+/// `build` on, so a message shown before `run` would never appear, and never be answered.
+fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let handle = app.handle().clone();
+    let (_, folder) = data_folders(&handle)?;
+    folder_lock::start_alone(
+        &folder,
+        HANDOVER,
+        |lock| start(app, lock),
+        |not_taken| {
+            let (title, text) = not_taken.message(&folder);
+            refuse_to_start(&handle, title, text);
+            Ok(())
+        },
+    )
+}
+
+/// Says why this copy does not start, and ends it once that was read, or if it cannot be said.
+fn refuse_to_start(app: &AppHandle, title: &'static str, text: String) {
+    /// Ends the app when it is dropped: after the answer, and also when none can come.
+    struct Ends(AppHandle);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            self.0.exit(0);
+        }
+    }
+    eprintln!("Infall: {text}");
+    let ends = Ends(app.clone());
+    let read = move |_| drop(ends);
+    say(app, title, text, rfd::MessageButtons::Ok, read);
+}
+
+/// The start of a copy that has the data folder to itself: the state first, then what sweeps,
+/// moves and reads the app's files, then the first window.
+fn start(app: &mut tauri::App, lock: FolderLock) -> Result<(), Box<dyn std::error::Error>> {
+    app.manage(AppState::new(lock));
+    let handle = app.handle().clone();
+    // Moves the main window's traffic lights when its page's interface scale changes.
+    #[cfg(target_os = "macos")]
+    app.wry_plugin(chrome::Inset(handle.state::<AppState>().lights.clone()));
+    // The Runner keeps its settings and the remembered approvals in the app's own
+    // config directory, and the list of Workspaces is kept there too; Local
+    // Workspaces live in the data directory. Without them there is nowhere safe to
+    // keep any of it: no fallback.
+    let config = handle
+        .path()
+        .app_config_dir()
+        .map_err(|_| "the app has no config directory")?;
+    // Windows: Local Workspaces live in the local (non-roaming) data folder since
+    // 0.9.0; those an earlier version kept in the roaming one are moved across now,
+    // and any that cannot be are used from where they are (see `datadir`).
+    let (roaming, local) = data_folders(&handle)?;
+    // The folders named after the identifier before the rename: what they hold moves
+    // into these, on the first start that finds them (see `rename`). Before anything
+    // reads these folders, and before any web view opens its storage.
+    let identifier = handle.config().identifier.clone();
+    // macOS keeps the web view's own storage (the page's settings) apart.
+    let webkit = cfg!(target_os = "macos")
+        .then(|| handle.path().home_dir().ok())
+        .flatten()
+        .map(|home| home.join("Library").join("WebKit"))
+        .map(|kit| (kit.join(rename::OLD_IDENTIFIER), kit.join(&identifier)));
+    let pairs: Vec<(PathBuf, PathBuf)> = [&config, &roaming, &local]
+        .into_iter()
+        .filter_map(|new| Some((rename::old_folder(new, &identifier)?, new.clone())))
+        .chain(webkit)
+        .collect();
+    let renamed = rename::move_app_folders(&pairs, &config);
+    let mut notice = renamed.notice();
+    // Where a Workspace that could not be moved is used from, after the new folders.
+    let mut older: Vec<PathBuf> = [&roaming, &local]
+        .into_iter()
+        .filter_map(|new| rename::old_folder(new, &identifier))
+        .collect();
+    older.dedup();
+    let (data, legacy) = datadir::choose(roaming, local);
+    if let Some(old) = &legacy {
+        let moved = datadir::move_workspaces(old, &data);
+        notice = notice.or(moved.notice(old, &data));
+    }
+    if notice.is_some() {
+        *handle.state::<AppState>().notice.lock().unwrap() = notice;
+    }
+    let legacy: Vec<PathBuf> = legacy.into_iter().chain(older).collect();
+    // PDFs handed to the system's viewer are temporary: none outlives a run of the app.
+    let cache = handle
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| data.join("cache"));
+    files::clear_viewer_files(&cache);
+    app.manage(HeldState(Mutex::new(HeldSessions::load(
+        config.join(HELD_SESSIONS_FILE),
+    ))));
+    app.manage::<RunnerState>(Arc::new(Runner::new(
+        infall_runner::Options::from_process_env(config.clone()),
+    )));
+    #[cfg(infall_updater)]
+    updating::at_start(&handle, config.clone());
+    let registry = Registry::with_legacy(config, data.clone(), legacy);
+    // What a move cut short left behind, and moves no page took within a week.
+    registry.sweep_moves();
+    registry.prune_moves(now_ms() as i64);
+    app.manage(Workspaces {
+        registry: Mutex::new(registry),
+        data_dir: data,
+        cache_dir: cache,
+        web_dir: OnceLock::new(),
+    });
+    build_menu(&handle)?;
+    // Always the start screen, except just after the app started itself again to
+    // open a Workspace: then that Workspace, without a second click.
+    // A list that cannot be read is said by the start screen, which asks for it.
+    let next = workspaces(&handle)
+        .registry
+        .lock()
+        .unwrap()
+        .take_open_next()
+        .unwrap_or(None);
+    match next {
+        Some(entry) => {
+            tauri::async_runtime::spawn(async move {
+                if let Err(notice) = open_workspace(&handle, entry).await {
+                    let _ = open_setup(&handle, Some(notice));
+                }
+            });
+        }
+        None => open_setup(&handle, None)?,
+    }
+    Ok(())
+}
+
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(infall_updater)]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     let app = builder
-        .manage(AppState {
-            granted: Mutex::new(None),
-            bridge_key: random_key(),
-            run: ActiveRun::default(),
-            last_external: AtomicU64::new(0),
-            runner_settings: Arc::default(),
-            open: Mutex::new(None),
-            main_windows: AtomicU64::new(0),
-            opening: tauri::async_runtime::Mutex::new(()),
-            embedded: Mutex::default(),
-            notice: Mutex::new(None),
-            backups: Mutex::default(),
-            dialog: AtomicBool::new(false),
-            upload: Mutex::new(None),
-            folders: Mutex::default(),
-            // Deletes what an earlier run of the app left there.
-            conversations: Mutex::new(Conversations::new(
-                infall_claude_driver::default_work_root().join("conversations"),
-            )),
-            ai_upload: Mutex::new(None),
-            last_viewer: AtomicU64::new(0),
-            update_ready: Mutex::new(None),
-            fullscreen: Mutex::new(None),
-            #[cfg(target_os = "macos")]
-            lights: chrome::Pending::default(),
-        })
         .invoke_handler(tauri::generate_handler![
             start_view,
             workspace_create,
@@ -314,6 +484,7 @@ pub fn run() {
             workspace_import,
             workspace_reveal,
             workspace_move,
+            workspace_move_cancel,
             update_view,
             update_install,
             claude_status,
@@ -354,110 +525,7 @@ pub fn run() {
             runner_settings_forget,
             runner_settings_close
         ])
-        .setup(|app| {
-            let handle = app.handle().clone();
-            // Moves the main window's traffic lights when its page's interface scale changes.
-            #[cfg(target_os = "macos")]
-            app.wry_plugin(chrome::Inset(handle.state::<AppState>().lights.clone()));
-            // The Runner keeps its settings and the remembered approvals in the app's own
-            // config directory, and the list of Workspaces is kept there too; Local
-            // Workspaces live in the data directory. Without them there is nowhere safe to
-            // keep any of it: no fallback.
-            let config = handle
-                .path()
-                .app_config_dir()
-                .map_err(|_| "the app has no config directory")?;
-            let roaming = handle
-                .path()
-                .app_data_dir()
-                .map_err(|_| "the app has no data directory")?;
-            // Windows: Local Workspaces live in the local (non-roaming) data folder since
-            // 0.9.0; those an earlier version kept in the roaming one are moved across now,
-            // and any that cannot be are used from where they are (see `datadir`).
-            let local = if cfg!(windows) {
-                handle
-                    .path()
-                    .app_local_data_dir()
-                    .map_err(|_| "the app has no local data directory")?
-            } else {
-                roaming.clone()
-            };
-            // The folders named after the identifier before the rename: what they hold moves
-            // into these, on the first start that finds them (see `rename`). Before anything
-            // reads these folders, and before any web view opens its storage.
-            let identifier = handle.config().identifier.clone();
-            // macOS keeps the web view's own storage (the page's settings) apart.
-            let webkit = cfg!(target_os = "macos")
-                .then(|| handle.path().home_dir().ok())
-                .flatten()
-                .map(|home| home.join("Library").join("WebKit"))
-                .map(|kit| (kit.join(rename::OLD_IDENTIFIER), kit.join(&identifier)));
-            let pairs: Vec<(PathBuf, PathBuf)> = [&config, &roaming, &local]
-                .into_iter()
-                .filter_map(|new| Some((rename::old_folder(new, &identifier)?, new.clone())))
-                .chain(webkit)
-                .collect();
-            let renamed = rename::move_app_folders(&pairs, &config);
-            let mut notice = renamed.notice();
-            // Where a Workspace that could not be moved is used from, after the new folders.
-            let mut older: Vec<PathBuf> = [&roaming, &local]
-                .into_iter()
-                .filter_map(|new| rename::old_folder(new, &identifier))
-                .collect();
-            older.dedup();
-            let (data, legacy) = datadir::choose(roaming, local);
-            if let Some(old) = &legacy {
-                let moved = datadir::move_workspaces(old, &data);
-                notice = notice.or(moved.notice(old, &data));
-            }
-            if notice.is_some() {
-                *handle.state::<AppState>().notice.lock().unwrap() = notice;
-            }
-            let legacy: Vec<PathBuf> = legacy.into_iter().chain(older).collect();
-            // PDFs handed to the system's viewer are temporary: none outlives a run of the app.
-            let cache = handle
-                .path()
-                .app_cache_dir()
-                .unwrap_or_else(|_| data.join("cache"));
-            files::clear_viewer_files(&cache);
-            app.manage(HeldState(Mutex::new(HeldSessions::load(
-                config.join(HELD_SESSIONS_FILE),
-            ))));
-            app.manage::<RunnerState>(Arc::new(Runner::new(
-                infall_runner::Options::from_process_env(config.clone()),
-            )));
-            #[cfg(infall_updater)]
-            updating::at_start(&handle, config.clone());
-            let registry = Registry::with_legacy(config, data.clone(), legacy);
-            // What a move cut short left behind, and moves no page took within a week.
-            registry.sweep_moves();
-            registry.prune_moves(now_ms() as i64);
-            app.manage(Workspaces {
-                registry: Mutex::new(registry),
-                data_dir: data,
-                cache_dir: cache,
-                web_dir: OnceLock::new(),
-            });
-            build_menu(&handle)?;
-            // Always the start screen, except just after the app started itself again to
-            // open a Workspace: then that Workspace, without a second click.
-            let next = workspaces(&handle)
-                .registry
-                .lock()
-                .unwrap()
-                .take_open_next();
-            match next {
-                Some(entry) => {
-                    tauri::async_runtime::spawn(async move {
-                        if let Err(notice) = open_workspace(&handle, entry).await {
-                            let _ = open_setup(&handle, Some(notice));
-                        }
-                    });
-                }
-                None => open_setup(&handle, None)?,
-            }
-            Ok(())
-        })
+        .setup(set_up)
         .on_menu_event(|app, event| match event.id().as_ref() {
             SWITCH_WORKSPACE => leave_workspace(app),
             RUNNER_SETTINGS => {
@@ -481,7 +549,10 @@ pub fn run() {
             // Leave no `claude`, no Run and no embedded server behind: stop them all at
             // once, then wait (within the budget) for the processes and the server to go.
             let deadline = Instant::now() + EXIT_BUDGET;
-            let state = app.state::<AppState>();
+            // A copy that did not start has nothing to stop.
+            let Some(state) = app.try_state::<AppState>() else {
+                return;
+            };
             state.begin_stop();
             let run = state.run.clone();
             run.cancel();
@@ -576,10 +647,15 @@ fn build_menu(app: &AppHandle) -> tauri::Result<()> {
 /// Workspace, making a Local one. `notice` is what it says first (`start_view`), when the
 /// app came back to it because something failed.
 fn open_setup(app: &AppHandle, notice: Option<String>) -> tauri::Result<()> {
-    if notice.is_some() {
+    let said = notice.is_some();
+    if said {
         *app.state::<AppState>().notice.lock().unwrap() = notice;
     }
     if let Some(window) = app.get_webview_window(SETUP_WINDOW) {
+        // Its page may have loaded, and asked, before there was anything to say.
+        if said {
+            window.eval("window.dispatchEvent(new Event('infall-notice'))")?;
+        }
         return window.set_focus();
     }
     local_window(app, SETUP_WINDOW, "index.html")
@@ -974,6 +1050,12 @@ async fn open_workspace(app: &AppHandle, entry: Entry) -> Result<(), String> {
         return Err("Close the open workspace first.".to_owned());
     }
     state.stopped().await;
+    // As it is now: it may have been moved, or sent to a Team server, since it was listed.
+    let entry = workspaces(app)
+        .registry
+        .lock()
+        .unwrap()
+        .to_open(&entry.id)?;
 
     let granted = state.granted.lock().unwrap().clone();
     match entry.kind {
@@ -1130,11 +1212,18 @@ fn local_options(entry: &Entry, db: PathBuf, web_dir: PathBuf, port: Option<u16>
     }
 }
 
+const NOT_COPIED: &str = "The workspace could not be copied for the move.";
+
 /// Contract A's `export_for_move` (docs/specs/team-move.md): a Workspace file to hand to a
-/// Team server. The same as `export_workspace` by the contract, under its own name so that a
-/// later difference has a place.
-fn export_for_move(db: &Path, dest: &Path) -> Result<(), PortError> {
-    infall_server::local::export_for_move(db, dest)
+/// Team server, written whole or not at all; a failure is a sentence.
+fn export_for_move(db: &Path, dest: &Path) -> Result<(), String> {
+    portable::write_replacing(
+        dest,
+        |tmp| {
+            infall_server::local::export_for_move(db, tmp).map_err(|e| port_sentence(e, NOT_COPIED))
+        },
+        NOT_COPIED,
+    )
 }
 
 // ---- backups (docs/specs/portability.md, decision 2) --------------------------------------
@@ -1285,19 +1374,23 @@ fn start_view(
     let registry = registry.registry.lock().unwrap();
     registry.prune_moves(now_ms() as i64);
     let listed = registry
-        .list()
+        .list()?
         .iter()
         .map(|entry| {
             let mut listed = entry.listed();
             if entry.kind == Kind::Local {
                 listed.files = stored_files(&registry.db_path(&entry.id));
+                listed.move_waiting = registry.move_waiting(&entry.id)?;
             }
-            listed
+            Ok(listed)
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     Ok(StartView {
         workspaces: listed,
-        notice: state.notice.lock().unwrap().take(),
+        notice: match (state.notice.lock().unwrap().take(), registry.take_notice()) {
+            (Some(first), Some(damaged)) => Some(format!("{first} {damaged}")),
+            (first, damaged) => first.or(damaged),
+        },
     })
 }
 
@@ -1373,12 +1466,7 @@ async fn workspace_connect(
 #[tauri::command]
 async fn workspace_open(webview: Webview, app: AppHandle, id: String) -> Result<(), String> {
     check_setup_caller(&webview)?;
-    let entry = workspaces(&app)
-        .registry
-        .lock()
-        .unwrap()
-        .get(&id)
-        .ok_or("That workspace is no longer in the list.")?;
+    let entry = workspaces(&app).registry.lock().unwrap().get(&id)?;
     open_workspace(&app, entry).await
 }
 
@@ -1416,9 +1504,7 @@ async fn workspace_remove(
     backup_done(&state, &id).await;
     let registry = workspaces(&app);
     let registry = registry.registry.lock().unwrap();
-    let entry = registry
-        .get(&id)
-        .ok_or("That workspace is no longer in the list.")?;
+    let entry = registry.get(&id)?;
     registry.remove(&id)?;
     drop(registry);
     // A Local Workspace is gone for good, and so are the Runs approved in it. A Team
@@ -1431,12 +1517,7 @@ async fn workspace_remove(
 
 /// The Local Workspace `id`, or the sentence for why it is not one.
 fn local_entry(app: &AppHandle, id: &str) -> Result<Entry, String> {
-    let entry = workspaces(app)
-        .registry
-        .lock()
-        .unwrap()
-        .get(id)
-        .ok_or("That workspace is no longer in the list.")?;
+    let entry = workspaces(app).registry.lock().unwrap().get(id)?;
     if entry.kind != Kind::Local {
         return Err("Only a workspace on this computer has a Workspace file.".to_owned());
     }
@@ -1568,9 +1649,10 @@ async fn workspace_move(
     address: String,
 ) -> Result<(), String> {
     check_setup_caller(&webview)?;
-    let entry = local_entry(&app, &id).map_err(|_| {
-        "Only a workspace on this computer can be moved to a Team server.".to_owned()
-    })?;
+    let entry = workspaces(&app).registry.lock().unwrap().get(&id)?;
+    if entry.kind != Kind::Local {
+        return Err("Only a workspace on this computer can be moved to a Team server.".to_owned());
+    }
     if let Some(to) = &entry.moved_to {
         return Err(format!(
             "This workspace was already moved to {}; open it there.",
@@ -1582,6 +1664,11 @@ async fn workspace_move(
         return Err("This workspace has nothing in it to move yet.".to_owned());
     }
     let origin = address::parse_server_address(&address)?;
+    workspaces(&app)
+        .registry
+        .lock()
+        .unwrap()
+        .not_sent(&id, Some(&origin))?;
     let checked = origin.clone();
     tauri::async_runtime::spawn_blocking(move || address::check_health(&checked))
         .await
@@ -1593,39 +1680,39 @@ async fn workspace_move(
         .lock()
         .unwrap()
         .remember_team(&origin)?;
-    let (file, dest) = workspaces(&app).registry.lock().unwrap().new_move_file()?;
-    const NOT_COPIED: &str = "The workspace could not be copied for the move.";
-    let written = dest.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        portable::write_replacing(
-            &written,
-            |tmp| export_for_move(&db, tmp).map_err(|e| port_sentence(e, NOT_COPIED)),
-            NOT_COPIED,
-        )
-    })
-    .await
-    .map_err(|_| NOT_COPIED.to_owned())??;
-    let size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-    if size > transfer::MAX_MOVE_BYTES {
-        let _ = std::fs::remove_file(&dest);
-        return Err(format!(
-            "This workspace is too large to move in one file (at most {} MB).",
-            transfer::MAX_MOVE_BYTES / (1024 * 1024)
-        ));
-    }
-    let kept = workspaces(&app).registry.lock().unwrap().add_pending_move(
-        &id,
-        &origin,
-        &file,
-        now_ms() as i64,
-    );
-    if let Err(message) = kept {
-        let _ = std::fs::remove_file(&dest);
-        return Err(message);
-    }
+    let made = {
+        let (app, id) = (app.clone(), id.clone());
+        tauri::async_runtime::spawn_blocking(move || {
+            moving::make(&workspaces(&app).registry, &id, export_for_move)
+        })
+        .await
+        .map_err(|_| NOT_COPIED.to_owned())??
+    };
+    let ws = workspaces(&app);
+    let kept = {
+        let registry = ws.registry.lock().unwrap();
+        let kept = registry.add_pending_move(&id, &origin, &made.file, now_ms() as i64, made.state);
+        if kept.is_err() {
+            let _ = std::fs::remove_file(registry.moves_dir().join(&made.file));
+        }
+        kept
+    };
+    kept?;
     // Should it not open now, the move stays pending (a week): signing in to that server
     // later picks it up.
     open_workspace(&app, team).await
+}
+
+/// Contract C's `workspace_move_cancel`: the move of a Local Workspace that is waiting for a
+/// Team server is forgotten with its file, and the Workspace stays as it is.
+#[tauri::command]
+fn workspace_move_cancel(webview: Webview, app: AppHandle, id: String) -> Result<(), String> {
+    check_setup_caller(&webview)?;
+    workspaces(&app)
+        .registry
+        .lock()
+        .unwrap()
+        .cancel_move_of(&id)
 }
 
 // ---- commands behind `window.infallDesktop` ----------------------------------------------
@@ -1805,18 +1892,19 @@ fn tell_fullscreen(app: &AppHandle) {
 /// The pending move's Workspace name and file size, or `None` when nothing is being moved
 /// to this server.
 #[tauri::command]
-fn move_handover(
+async fn move_handover(
     webview: Webview,
     app: AppHandle,
     state: State<'_, AppState>,
     key: String,
 ) -> Result<Option<workspaces::Handover>, String> {
     let origin = check_bridge_caller(&webview, &state, &key)?;
-    Ok(workspaces(&app)
-        .registry
-        .lock()
-        .unwrap()
-        .handover(&origin, now_ms() as i64))
+    tauri::async_runtime::spawn_blocking(move || {
+        let registry = &workspaces(&app).registry;
+        moving::hand_over(registry, &origin, now_ms() as i64, export_for_move)
+    })
+    .await
+    .map_err(|_| NOT_COPIED.to_owned())?
 }
 
 const NOTHING_TO_HAND_OVER: &str = "There is no workspace from this computer to bring in.";
@@ -1832,17 +1920,15 @@ async fn move_file_chunk(
     offset: u64,
 ) -> Result<transfer::Chunk, String> {
     let origin = check_bridge_caller(&webview, &state, &key)?;
-    let path = {
-        let ws = workspaces(&app);
-        let registry = ws.registry.lock().unwrap();
-        let pending = registry
-            .pending_move(&origin, now_ms() as i64)
+    tauri::async_runtime::spawn_blocking(move || {
+        let registry = &workspaces(&app).registry;
+        let (now, first) = (now_ms() as i64, offset == 0);
+        let path = moving::give(registry, &origin, now, first, export_for_move)?
             .ok_or(NOTHING_TO_HAND_OVER)?;
-        registry.move_file_path(&pending)
-    };
-    tauri::async_runtime::spawn_blocking(move || transfer::read_chunk(&path, offset))
-        .await
-        .map_err(|_| "The Workspace file could not be read. Try again.".to_owned())?
+        transfer::read_chunk(&path, offset)
+    })
+    .await
+    .map_err(|_| "The Workspace file could not be read. Try again.".to_owned())?
 }
 
 /// The page says whether this server took the Workspace. `ok`: the Local Workspace is marked
@@ -2282,15 +2368,11 @@ struct UpdateView {
 #[tauri::command]
 fn update_view(webview: Webview, state: State<'_, AppState>) -> Result<Option<UpdateView>, String> {
     check_setup_caller(&webview)?;
-    Ok(state
-        .update_ready
-        .lock()
-        .unwrap()
-        .clone()
-        .map(|version| UpdateView {
-            notice: update::ready_notice(&version),
-            version,
-        }))
+    let ready = state.update.lock().unwrap();
+    Ok(ready.version().map(|version| UpdateView {
+        notice: update::ready_notice(version),
+        version: version.to_owned(),
+    }))
 }
 
 /// "Restart to update": every Local Workspace is backed up, then the update is installed and
@@ -2323,7 +2405,7 @@ async fn back_up_every_workspace(app: &AppHandle) -> Result<(), String> {
         let ws = workspaces(app);
         let registry = ws.registry.lock().unwrap();
         registry
-            .list()
+            .list()?
             .into_iter()
             .filter(|e| e.kind == Kind::Local)
             .map(|e| {
@@ -2370,268 +2452,12 @@ async fn back_up_every_workspace(app: &AppHandle) -> Result<(), String> {
 
 /// The updater itself: only in a build with it (see build.rs and `update`).
 #[cfg(infall_updater)]
-mod updating {
-    use super::*;
-    use tauri::menu::{CheckMenuItem, CheckMenuItemBuilder};
-    use tauri_plugin_updater::{Update, UpdaterExt};
-
-    /// The update downloaded and checked, with its bytes, until it is installed.
-    #[derive(Default)]
-    pub struct Pending(Mutex<Option<(Update, Vec<u8>)>>);
-
-    /// The app's config folder (where `updates.json` is), and the menu's "Get beta builds".
-    struct Settings {
-        config: PathBuf,
-        beta_item: Mutex<Option<CheckMenuItem<Wry>>>,
-    }
-
-    /// One check at a time. A second one waits for the first (which may be downloading a
-    /// new version) and then asks the feed itself: so "Check for updates…", chosen while the
-    /// app is already checking, answers what was found and not that the check failed.
-    static CHECKING: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
-
-    /// How often the app looks whether a check is due, while it runs (it reads one small
-    /// file; the feed is asked only when a check is due).
-    const LOOK_EVERY: Duration = Duration::from_secs(60);
-
-    /// The key and the feeds this build was given, into the plugin's configuration.
-    pub fn configure(context: &mut tauri::Context<Wry>) {
-        let plugins = &mut context.config_mut().plugins.0;
-        let base = plugins.get("updater").cloned();
-        let config = update::plugin_config(
-            base.as_ref(),
-            update::PUBKEY.unwrap_or_default().trim(),
-            update::URL.unwrap_or_default().trim(),
-            beta_url(),
-        );
-        plugins.insert("updater".to_owned(), config);
-    }
-
-    /// The feed of beta builds, if this build was given one.
-    fn beta_url() -> Option<&'static str> {
-        update::BETA_URL.map(str::trim).filter(|u| !u.is_empty())
-    }
-
-    /// The menu's items: "Check for updates…", and "Get beta builds" (ticked when on) in a
-    /// build that was given a feed of them.
-    pub fn menu_items<'m>(
-        app: &'m AppHandle,
-        menu: SubmenuBuilder<'m, Wry, AppHandle>,
-    ) -> tauri::Result<SubmenuBuilder<'m, Wry, AppHandle>> {
-        let menu =
-            menu.item(&MenuItemBuilder::with_id(CHECK_UPDATES, "Check for updates…").build(app)?);
-        if beta_url().is_none() {
-            return Ok(menu);
-        }
-        let settings = app.state::<Settings>();
-        let item = CheckMenuItemBuilder::with_id(BETA_UPDATES, "Get beta builds")
-            .checked(update::beta(&settings.config))
-            .build(app)?;
-        let menu = menu.item(&item);
-        *settings.beta_item.lock().unwrap() = Some(item);
-        Ok(menu)
-    }
-
-    /// "Get beta builds" was chosen: the menu has ticked or unticked it; that is kept, and
-    /// the feed now wanted is asked at once.
-    pub fn beta_toggled(app: &AppHandle) {
-        let settings = app.state::<Settings>();
-        let item = settings.beta_item.lock().unwrap().clone();
-        let Some(on) = item.and_then(|item| item.is_checked().ok()) else {
-            return;
-        };
-        update::set_beta(&settings.config, on);
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move { automatic(&app).await });
-    }
-
-    /// When the app starts, and then for as long as it runs: a check in the background
-    /// whenever the last one is a day old (five minutes, with beta builds). Nothing is said unless
-    /// it finds a new version.
-    pub fn at_start(app: &AppHandle, config: PathBuf) {
-        app.manage(Pending::default());
-        app.manage(Settings {
-            config: config.clone(),
-            beta_item: Mutex::new(None),
-        });
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            loop {
-                let every = update::check_every(update::beta(&config));
-                if update::check_due(&config, now_ms() as i64, every) {
-                    automatic(&app).await;
-                }
-                tokio::time::sleep(LOOK_EVERY).await;
-            }
-        });
-    }
-
-    /// A check nobody asked for. A failed one (no network) is not noted, so it is tried
-    /// again soon. A version that was not ready before is offered in the open Workspace; the
-    /// start screen shows its own line.
-    async fn automatic(app: &AppHandle) {
-        let before = app.state::<AppState>().update_ready.lock().unwrap().clone();
-        let checked = check(app).await;
-        if checked != update::Checked::Failed {
-            let config = app.state::<Settings>().config.clone();
-            update::record_check(&config, now_ms() as i64);
-        }
-        if let update::Checked::Ready(version) = checked
-            && before.as_deref() != Some(version.as_str())
-            && app.get_webview_window(MAIN_WINDOW).is_some()
-        {
-            offer(app, &version);
-        }
-    }
-
-    /// Asks the feed; a newer version is downloaded and its signature checked, then the start
-    /// screen offers it.
-    pub async fn check(app: &AppHandle) -> update::Checked {
-        use update::Checked;
-        let _one_at_a_time = CHECKING.lock().await;
-        let wants_beta = update::beta(&app.state::<Settings>().config);
-        let feed = update::feed(wants_beta, update::URL.unwrap_or_default(), beta_url());
-        let build = update::build_number(update::BUILD);
-        let updater = Url::parse(feed).ok().and_then(|feed| {
-            app.updater_builder()
-                .version_comparator(move |current, remote| {
-                    update::offers(&current, build, &remote.version)
-                })
-                .endpoints(vec![feed])
-                .and_then(|builder| builder.build())
-                .ok()
-        });
-        let Some(updater) = updater else {
-            return Checked::Failed;
-        };
-        let found = match updater.check().await {
-            Ok(Some(found)) => found,
-            Ok(None) => return Checked::UpToDate,
-            Err(error) => {
-                eprintln!("Infall: the update check failed: {error}");
-                return Checked::Failed;
-            }
-        };
-        let Some(version) = update::shown_version(&found.version) else {
-            return Checked::Failed;
-        };
-        let state = app.state::<AppState>();
-        if state.update_ready.lock().unwrap().as_deref() == Some(version.as_str()) {
-            return Checked::Ready(version);
-        }
-        // `download` checks the signature against the key built into the app.
-        match found.download(|_, _| {}, || {}).await {
-            Ok(bytes) => {
-                eprintln!("Infall: version {version} is downloaded, checked and ready to install");
-                *app.state::<Pending>().0.lock().unwrap() = Some((found, bytes));
-                *state.update_ready.lock().unwrap() = Some(version.clone());
-                Checked::Ready(version)
-            }
-            Err(error) => {
-                eprintln!("Infall: the update was not downloaded: {error}");
-                Checked::Failed
-            }
-        }
-    }
-
-    /// "Check for updates…": checks now, whenever the last check was, and says what it found
-    /// in a message of the system's (the Member asked). A version that is ready is offered.
-    pub fn check_from_menu(app: &AppHandle) {
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let checked = check(&app).await;
-            if let update::Checked::Ready(version) = &checked {
-                return offer(&app, version);
-            }
-            let current = app.package_info().version.to_string();
-            let (title, text) = checked.message(&current);
-            say(&app, title, text, rfd::MessageButtons::Ok, |_| {});
-        });
-    }
-
-    /// Asks, in a message of the system's over the window in front: "Restart to update", or
-    /// later. Restarting leaves the open Workspace first.
-    fn offer(app: &AppHandle, version: &str) {
-        // One question at a time: a newer build found while it is showing is on the start
-        // screen's line, and is what "Restart to update" installs.
-        static ASKING: AtomicBool = AtomicBool::new(false);
-        if ASKING.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let (title, text, restart, later) = update::ready_question(version);
-        let buttons = rfd::MessageButtons::OkCancelCustom(restart.to_owned(), later.to_owned());
-        let asked = app.clone();
-        say(app, title, text, buttons, move |answer| {
-            ASKING.store(false, Ordering::Release);
-            let yes = match answer {
-                rfd::MessageDialogResult::Custom(chosen) => chosen == update::RESTART,
-                rfd::MessageDialogResult::Ok | rfd::MessageDialogResult::Yes => true,
-                _ => false,
-            };
-            if yes {
-                tauri::async_runtime::spawn(restart_to_update(asked));
-            }
-        });
-    }
-
-    /// "Restart to update" from the message: the open Workspace is left as "Switch
-    /// Workspace…" leaves it, then the update is installed as from the start screen. If it
-    /// cannot be, the start screen says why and keeps its own line and button.
-    async fn restart_to_update(app: AppHandle) {
-        if app.get_webview_window(MAIN_WINDOW).is_some() {
-            leave_workspace(&app);
-            for _ in 0..100 {
-                if app.get_webview_window(MAIN_WINDOW).is_none() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-        let state = app.state::<AppState>();
-        if let Err(message) = install(&app, &state).await {
-            eprintln!("Infall: the update was not installed: {message}");
-            let _ = open_setup(&app, Some(message));
-        }
-    }
-
-    /// Backs every Local Workspace up, then installs the update and starts again.
-    pub async fn install(app: &AppHandle, state: &AppState) -> Result<(), String> {
-        if app.get_webview_window(MAIN_WINDOW).is_some() {
-            return Err("Close the open workspace first.".to_owned());
-        }
-        let _opening = state
-            .opening
-            .try_lock()
-            .map_err(|_| "A workspace is being opened; try again in a moment.".to_owned())?;
-        let pending = app.state::<Pending>().0.lock().unwrap().take();
-        let Some((found, bytes)) = pending else {
-            return Err("There is no update to install.".to_owned());
-        };
-        state.stopped().await;
-        if let Err(message) = back_up_every_workspace(app).await {
-            *app.state::<Pending>().0.lock().unwrap() = Some((found, bytes));
-            return Err(message);
-        }
-        let installed =
-            tauri::async_runtime::spawn_blocking(move || found.install(&bytes).map(|()| bytes))
-                .await
-                .map_err(|_| ());
-        match installed {
-            // On Windows the installer has taken over and the app has ended before this.
-            Ok(Ok(_)) => app.restart(),
-            Ok(Err(error)) => {
-                eprintln!("Infall: the update was not installed: {error}");
-                *state.update_ready.lock().unwrap() = None;
-                Err(
-                    "The update could not be installed. Infall is unchanged; download the new \
-                     version from the download page instead."
-                        .to_owned(),
-                )
-            }
-            Err(()) => Err("The update could not be installed. Try again.".to_owned()),
-        }
-    }
-}
+mod updating;
+/// What installing an update takes.
+#[cfg(infall_updater)]
+type UpdatePackage = updating::Package;
+#[cfg(not(infall_updater))]
+type UpdatePackage = ();
 
 // ---- Undo and Redo in the Edit menu (docs/specs/undo.md, decision 11; desktop.md, M15) ---
 //

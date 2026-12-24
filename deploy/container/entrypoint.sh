@@ -18,7 +18,9 @@
 #   infall restore <file>|-      put a database copy back as the database (the server must be
 #                                stopped); "-" reads it from standard input (docker compose run -T).
 #                                Refuses a Workspace file: that goes onto an empty server with
-#                                import-workspace
+#                                import-workspace. $INFALL_SERVER_HOST names the server that
+#                                uses this data (compose.yaml sets "server", compose.second.yaml
+#                                "server2"); not set, neither of those two may run
 #   infall import-workspace <file>|- --admin-email <e>
 #                                infall-server import-workspace; a bare name is looked up in
 #                                $INFALL_BACKUP_DIR, "-" reads the file from standard input
@@ -67,16 +69,26 @@ die() {
 stamp() { date -u +%Y%m%dT%H%M%SZ; }
 whole_number() { case "$1" in '' | *[!0-9]*) return 1 ;; esac }
 
-# A consistent copy of the database into $2, checked before it counts.
+# A database file and the files SQLite keeps beside it.
+remove_db() { # <db>
+    rm -f -- "$1" "$1-wal" "$1-shm" "$1-journal"
+}
+
+# A consistent copy of the database into $2, checked before it counts. It is made under
+# another name, so a copy that failed or was cut off never looks like a finished one. The
+# callers test the result, which turns "set -e" off in here: every step is checked.
 copy_db() { # <db> <dest>
-    local db="$1" dest="$2" check
-    sqlite3 "$db" ".backup '$dest'" || return 1
-    check="$(sqlite3 "$dest" 'PRAGMA integrity_check;')" || return 1
-    if [ "$check" != "ok" ]; then
-        say "integrity check failed on the copy: $check"
-        rm -f "$dest"
-        return 1
+    local db="$1" dest="$2" part="$2.part" check
+    if sqlite3 "$db" ".backup '$part'" && check="$(sqlite3 "$part" 'PRAGMA integrity_check;')"; then
+        if [ "$check" != "ok" ]; then
+            say "integrity check failed on the copy: $check"
+        elif mv "$part" "$dest"; then
+            remove_db "$part"
+            return 0
+        fi
     fi
+    remove_db "$part"
+    return 1
 }
 
 # Keeps the newest $2 files matching $3 in $1 (names carry the time, so they sort by it).
@@ -98,6 +110,9 @@ check_data_dir() {
 # migrated file is not for older versions), keep a copy; refuse to start if that fails.
 guard_upgrade() {
     check_data_dir
+    # A copy that was cut off (copy_db's name until it is checked): never a finished one,
+    # and prune does not count it.
+    rm -f -- "$UPGRADE_DIR"/infall-*.db.part*
     local now before uv dest
     now="$(sha256sum "$SERVER_BIN" | cut -d' ' -f1) ${INFALL_VERSION:-dev}"
     if [ ! -f "$DB" ]; then
@@ -147,6 +162,12 @@ health() { # [host] [port]
     esac
 }
 
+# Whether anything accepts a connection there, healthy or not. A stopped server's name may
+# not resolve at all (Docker forgets it), which counts as no server.
+answers() { # <host> <port>
+    (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null
+}
+
 check_backup_dir() {
     [ -f "$DB" ] || die "no database at $DB yet (create the first Admin, or start the server once)"
     [ -d "$BACKUP_DIR" ] && [ -w "$BACKUP_DIR" ] || die "the backup folder $BACKUP_DIR is missing or not writable"
@@ -159,7 +180,7 @@ check_backup_dir() {
 backup() {
     check_backup_dir
     local tmp out check
-    tmp="$(mktemp -d "$BACKUP_DIR/.tmp.XXXXXX")"
+    tmp="$(mktemp -d "$BACKUP_DIR/.tmp.XXXXXX")" || die "backup failed (no temporary folder in $BACKUP_DIR); nothing was written"
     out="$BACKUP_DIR/infall-$(stamp).infall.gz"
     if ! "$SERVER_BIN" export-workspace "$tmp/w.infall" >/dev/null; then
         rm -rf "$tmp"
@@ -170,8 +191,10 @@ backup() {
         rm -rf "$tmp"
         die "integrity check failed on the Workspace file ($check); nothing was written"
     fi
-    gzip -9 "$tmp/w.infall"
-    mv "$tmp/w.infall.gz" "$out"
+    if ! { gzip -9 "$tmp/w.infall" && mv "$tmp/w.infall.gz" "$out"; }; then
+        rm -rf "$tmp"
+        die "backup failed (compressing or saving the Workspace file); nothing was written"
+    fi
     rm -rf "$tmp"
     say "wrote the Workspace file $out ($(du -h "$out" | cut -f1))"
     prune "$BACKUP_DIR" "$BACKUP_KEEP" 'infall-*.infall.gz'
@@ -182,14 +205,16 @@ backup() {
 backup_database() {
     check_backup_dir
     local tmp out
-    tmp="$(mktemp -d "$BACKUP_DIR/.tmp.XXXXXX")"
+    tmp="$(mktemp -d "$BACKUP_DIR/.tmp.XXXXXX")" || die "database copy failed (no temporary folder in $BACKUP_DIR); nothing was written"
     out="$BACKUP_DIR/infall-$(stamp).db.gz"
     if ! copy_db "$DB" "$tmp/infall.db"; then
         rm -rf "$tmp"
         die "database copy failed; nothing was written"
     fi
-    gzip -9 "$tmp/infall.db"
-    mv "$tmp/infall.db.gz" "$out"
+    if ! { gzip -9 "$tmp/infall.db" && mv "$tmp/infall.db.gz" "$out"; }; then
+        rm -rf "$tmp"
+        die "database copy failed (compressing or saving it); nothing was written"
+    fi
     rm -rf "$tmp"
     say "wrote the database copy $out ($(du -h "$out" | cut -f1))"
     prune "$BACKUP_DIR" "$BACKUP_KEEP" 'infall-*.db.gz'
@@ -269,22 +294,30 @@ import_workspace() { # <file>|- [options]
 }
 
 restore() { # <file>
-    local file="${1:-}" host="${INFALL_SERVER_HOST:-server}" tmp
+    local file="${1:-}" host tmp
     [ -n "$file" ] || die "usage: infall restore <backup file in $BACKUP_DIR, or - to read it from standard input>   (infall list-backups shows them)"
     if [ "$file" != "-" ]; then
         case "$file" in /*) ;; *) [ -f "$file" ] || file="$BACKUP_DIR/$file" ;; esac
         [ -f "$file" ] || die "no such backup: $file"
     fi
     check_data_dir
-    if (health "$host" 8787) 2>/dev/null; then
-        die "the server is still running; stop it first: docker compose stop server"
-    fi
+    # Compose files from before INFALL_SERVER_HOST do not say which server uses this data:
+    # then neither may run.
+    for host in ${INFALL_SERVER_HOST:-server server2}; do
+        if answers "$host" 8787; then
+            die "the server is still running; stop it first: docker compose stop $host"
+        fi
+    done
     tmp="$(mktemp "$DATA_DIR/.restore.XXXXXX")"
     if [ "$file" = "-" ]; then
         cat >"$tmp.in"
         file="(standard input)"
     else
         cp "$file" "$tmp.in"
+        # A database set aside by an earlier restore has its latest work in -wal.
+        if [ -f "$file-wal" ]; then
+            cp "$file-wal" "$tmp-wal"
+        fi
     fi
     # A backup is gzip-compressed; a plain database file is taken as it is.
     if gzip -t "$tmp.in" 2>/dev/null; then
@@ -296,22 +329,33 @@ restore() { # <file>
     local check
     check="$(sqlite3 "$tmp" 'PRAGMA integrity_check;' 2>&1)" || check="not a database"
     if [ "$check" != "ok" ]; then
-        rm -f "$tmp"
+        remove_db "$tmp"
         die "$file is not a sound database ($check); nothing was changed"
     fi
     # A Workspace file put in place as the database would leave nobody able to sign in.
     if [ "$(sqlite3 "$tmp" 'PRAGMA application_id;' 2>/dev/null)" = "$WORKSPACE_FILE_ID" ]; then
-        rm -f "$tmp"
+        remove_db "$tmp"
         die "$file is a Workspace file, not a database copy; nothing was changed. A Workspace file goes onto an empty server: import-workspace (deploy/README.md, \"Back up and restore\")"
     fi
-    if [ -f "$DB" ]; then
-        local keep
-        keep="$DB.before-restore-$(stamp)"
-        mv "$DB" "$keep"
-        say "kept the database it replaces as $keep (delete it once you are sure)"
+    # Only $tmp itself moves into place: fold in a -wal that came with it.
+    if [ -s "$tmp-wal" ]; then
+        sqlite3 "$tmp" 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null
+        [ ! -s "$tmp-wal" ] || die "could not read the -wal file of $file; nothing was changed"
     fi
-    # Stale WAL companions of the old file would not match the restored one.
-    rm -f "$DB-wal" "$DB-shm"
+    rm -f "$tmp-wal" "$tmp-shm"
+    # Set the old database aside with what SQLite keeps beside it: after an unclean stop,
+    # committed work may be only in the -wal. Renaming them needs no sound database, and
+    # SQLite finds them again by the new name. None may stay: it would be applied to the
+    # restored database. They move before it, so none is left at its name once it is gone.
+    local keep part kept=""
+    keep="$DB.before-restore-$(stamp)"
+    for part in -wal -shm -journal ""; do
+        if [ -e "$DB$part" ]; then
+            mv "$DB$part" "$keep$part"
+            kept=yes
+        fi
+    done
+    [ -z "$kept" ] || say "kept the database it replaces as $keep (delete it once you are sure; a -wal file beside it belongs to it)"
     chmod 600 "$tmp"
     mv "$tmp" "$DB"
     say "restored $file as $DB; start the server: docker compose up -d"

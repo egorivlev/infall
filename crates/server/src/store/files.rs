@@ -152,10 +152,12 @@ pub(super) fn scan_on(
     let mut stmt = conn.prepare("SELECT hash, page, text FROM pdf_text ORDER BY hash, page")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        let hash: String = row.get(0)?;
         let page: i64 = row.get(1)?;
-        let text: String = row.get(2)?;
-        if !visit(&hash, page.clamp(0, u32::MAX as i64) as u32, &text) {
+        let page = page.clamp(0, u32::MAX as i64) as u32;
+        // Lent, not copied: a search goes through every page there is.
+        let lent = |i| -> rusqlite::Result<&str> { Ok(row.get_ref(i)?.as_str()?) };
+        let (hash, text) = (lent(0)?, lent(2)?);
+        if !visit(hash, page, text) {
             break;
         }
     }

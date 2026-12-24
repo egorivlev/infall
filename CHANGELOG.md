@@ -4,6 +4,39 @@ What changed in Infall, newest first. The format follows [Keep a Changelog](http
 
 ## [Unreleased]
 
+### Added
+
+- **Connections from the keyboard.** In a Card's panel, **Connect to a Card…** finds another Card by title and connects it, and **Edit** on each Connection changes its kind and label or deletes it.
+
+### Fixed
+
+- **Work is no longer lost when a connection drops while the server is saving.** If a browser or the desktop app went away at that moment, the next edit by anyone could remove what had just been saved: an edit, a Checkpoint, a Restore, a new Branch, a Merge, an accepted Suggestion, or a whole Workspace file just brought in. The server now finishes such a write, and everyone connected sees it.
+- **Two copies of the desktop app can no longer work on the same Workspaces.** They could silently delete each other's Changes. A second copy now says that Infall is already open and quits without touching anything; after a crash the app opens as usual. If the app cannot make sure it is the only copy, it says why and does not start. *Seen on a Mac in a development build; not tried on Windows and Linux. A copy of an earlier version is not noticed.* ([desktop.md](docs/specs/desktop.md#one-copy-of-the-app-at-a-time-built-2026-12-24))
+- **Typed text is no longer lost when saving it fails.** The editor opens again with what was typed, or the message offers it to copy. The message now says whether the server could not be reached, refused the Change because the Board was updated meanwhile, or gave another reason. When another Member starts editing a Page while you have an editor open on it, what you had typed is offered to copy instead of being discarded.
+- **Opening a field and leaving it without typing no longer undoes someone else's Change.** If another Member changed the same title, summary, label, Block or Source meanwhile, the untouched field put the old words back. Now only what you typed is sent.
+- **The Board no longer says "Synced" while it is missing Changes.** When fetching them fails, the state reads "Reconnecting…", on the Page too, and Infall keeps trying until they are in. If a Team server was put back from a backup while a window was open, that window takes the server's Board, History, Checkpoints and Branches instead of going on with Changes the server no longer has. Undo starts anew there, and an edit that did not survive is reported as not saved. *Not noticed in one case: the server has already caught up with the window's count and the window had seen no Change since loading the Board.*
+- **Keys pressed in the Board's toolbar, menus and dialogs no longer act on the Board.** With a Card selected, Enter there opened its title instead of pressing the button, and Delete removed the Card.
+- **Closing a Card's status menu or its panel no longer leaves the keyboard nowhere.** The Card has it again, or the Board when the Card was deleted.
+- **Holding an arrow key is one step of Undo**, and one request, instead of one for each repeat.
+- **A Local Workspace changed while its move to a Team server waits arrives with those changes.** The start screen shows the waiting move and can cancel it. If it is not known whether the server has the Workspace, the copy here does not open until that is known or the move is cancelled. The Team server's page then says so too, and an Admin can confirm that it is here or cancel; if the app cannot prepare the file, its reason is shown with **Try again**.
+- **An unreadable list of Workspaces is left alone.** The desktop app says so; before, it started an empty one. A damaged list is kept aside, and the Workspaces on this computer are listed again.
+- **Unticking Get beta builds** withdraws a beta that was downloaded and not yet installed. A server that stops answering no longer holds up **Check for updates…**. When an update cannot be installed after the start screen has opened, the start screen says why.
+- **Bringing a Workspace file into a Team server** no longer offers **Stop** once the file is sent, since the server then finishes it. A connection lost after that is checked with the server instead of being reported as a failure.
+- **Searching in PDFs no longer holds up everyone else.** A search, or storing a large PDF, made every other request wait. A search now holds up no one, and is faster for most words. While a large PDF is stored, lists such as To-dos and Comments are answered at once; changes still wait until it is stored, and once someone has made one, so does the Board.
+- **The AI is told a Run's language.** `get_card` called every Run's code Python; it now names the Run's language and says when the output came from another one.
+- **A Merge refuses a hand-written language for a Run**, and a hand-written Environment that an ordinary edit would refuse.
+- **No copies left behind.** A PDF, a Workspace file being brought in or an export whose client goes away no longer leaves a scratch file beside the database.
+- **Stopping the server or closing the desktop app** waits, for a few seconds at most, for work still being saved after its client has gone.
+- **Updating a Team server applies new Caddy settings.** `./update.sh` now checks the Caddyfile and replaces the Caddy container on every update; before, Caddy kept its old settings. **If you updated to 0.9.3, run `./update.sh` again.** A Caddyfile that is not valid stops the update before anything is restarted.
+- **A failed update says why.** When the new server does not come up healthy, `./update.sh` shows its log and the way back, and keeps Caddy and a healthy second Workspace running.
+- **Restore on a Team server.** `infall restore` for a second Workspace checks that second server, not the first, and also refuses when a server is running but unhealthy. The database it sets aside keeps the work still in its `-wal` file, also in the systemd guide's steps. A backup that fails part-way is reported as failed and leaves no file behind that looks finished.
+
+### Changed
+
+- **The image tag `latest` follows published releases.** It moves when a release is published, not when its tag is pushed, so `./update.sh` never brings a version nobody has approved.
+- For people building Infall: every `/api` answer that sets no `Cache-Control` of its own now carries `no-store`.
+- For people building Infall: CI checks `deploy/` and the shell scripts, and a pull request starts the amd64 image and takes it through backup, restore and update. CI runs on pull requests and on `main`, not on every branch push; pull requests that change documents alone build no packages or images.
+
 ## [0.9.3] — 2026-12-09
 
 Group Suggestions and suggested Visuals, for the Team servers. 0.9.2 was never published as a release; only its container image went out.
@@ -14,7 +47,7 @@ Group Suggestions and suggested Visuals, for the Team servers. 0.9.2 was never p
 
 - **Group Suggestions and suggested Visuals.** An AI can propose a whole cluster of new Cards in one `suggest_group` call: up to 30 Cards with their Page text and Visuals, an optional new Frame around them (or an existing Frame, grown to fit), and the Connections among them and to Cards already on the Board. It arrives as one Suggestion: the review lists every Card and Connection with a checkbox, and one **Accept** adds the checked parts as one step of Undo. Unchecking a Card leaves out its Connections; a Card whose title is now on the Board starts unchecked. An AI can also propose a Visual with `suggest_block`; a Visual in a Suggestion runs only after **Show**, in the same sandbox as on a Page, and once accepted is marked AI-generated and not reviewed, as text is. Runs stay out of reach of the AI. The Suggestions list now carries a group's outline and the review fetches the rest; `/mcp`, the AI sidebar's tool calls and accepting a Suggestion take up to 4 MiB (and so do the deploy Caddyfiles). Eleven tools in all. The server's schema is version 10. *Seen in a browser against a development server: a group proposed over `/mcp`, reviewed, a Card left out, accepted and undone in one step, and a version 9 database brought to 10. Not seen: a Visual drawn in the review or on the Page (the browser used blocked the sandboxed frame), the desktop app, a Team server behind Caddy.* ([api.md §23](docs/specs/api.md#23-m22--group-suggestions-and-suggested-visuals))
 
-## [0.9.2] — not yet released
+## [0.9.2] — never released on its own; published with 0.9.3 on 2026-12-09
 
 The first version of Infall published as open source, under the Apache License 2.0, and the version three researchers are to try on real work before 1.0. Everything built until now is in it: the sections below list what is new since the internal builds of 0.1.0, and [Before 0.9.0](#before-090) lists what came before. There was no release of 0.9.0 or 0.9.1: those numbers were only the Team server's container images of 26 November 2026, so this section covers them too.
 
@@ -166,5 +199,5 @@ Internal milestones of the [plan](docs/plans/2026-11-24-road-to-1.0.md), all num
 
 [Unreleased]: https://github.com/egorivlev/infall/compare/v0.9.3...HEAD
 [0.9.3]: https://github.com/egorivlev/infall/releases/tag/v0.9.3
-[0.9.2]: https://github.com/egorivlev/infall/releases/tag/v0.9.2
+[0.9.2]: https://github.com/egorivlev/infall/tree/v0.9.2
 [0.9.0]: https://github.com/egorivlev/infall/releases/tag/v0.9.0

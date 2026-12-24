@@ -2,8 +2,9 @@
 // Nothing here is ever sent; the Board data itself comes from useBoard().
 import { create } from 'zustand'
 
-export type EditField = 'title' | 'summary'
-export type Editing = { id: string; field: EditField } | null
+export type EditField = 'title' | 'summary' | 'label'
+/** `draft`: what a Member typed that could not be saved; the editor opens with it. */
+export type Editing = { id: string; field: EditField; draft?: string } | null
 /** In-progress drag/resize geometry that overrides the snapshot until the gesture ends. */
 export type Transient = { x?: number; y?: number; w?: number; h?: number }
 
@@ -67,8 +68,15 @@ export const ui = {
     if (s.statusMenu && !exists(s.statusMenu)) patch.statusMenu = null
     if (Object.keys(patch).length) set(patch)
   },
-  edit(id: string, field: EditField) {
-    set({ editing: { id, field }, statusMenu: null })
+  edit(id: string, field: EditField, draft?: string) {
+    set({ editing: { id, field, draft }, statusMenu: null })
+  },
+  /** Opens the editor again with words that could not be saved. False when another editor is open, or none may be. */
+  restore(id: string, field: EditField, draft: string): boolean {
+    const s = get()
+    if (s.readOnly || s.editing) return false
+    ui.edit(id, field, draft)
+    return true
   },
   stopEditing(id: string) {
     if (get().editing?.id === id) set({ editing: null })

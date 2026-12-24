@@ -3,6 +3,7 @@ import { Handle, Position } from '@xyflow/react'
 import type { NodeProps } from '@xyflow/react'
 import { ops, useCommentCount } from '../../../lib'
 import type { CommentCount, Status } from '../../../lib'
+import { focusCard } from '../focus'
 import { InlineText } from '../InlineText'
 import { StatusGlyph } from '../StatusGlyph'
 import { StatusMenu } from '../StatusMenu'
@@ -41,6 +42,7 @@ function CardNodeImpl({ id, data, selected, isConnectable }: NodeProps<CardNodeT
   const level = useZoomLevel()
   const readOnly = useBoardUi((s) => s.readOnly)
   const editing = useBoardUi((s) => (s.editing?.id === id ? s.editing.field : null))
+  const draft = useBoardUi((s) => (s.editing?.id === id ? s.editing.draft : undefined))
   const menuOpen = useBoardUi((s) => s.statusMenu === id)
   const actions = useBoardActions()
   const dead = card.status === 'dead_end'
@@ -53,6 +55,13 @@ function CardNodeImpl({ id, data, selected, isConnectable }: NodeProps<CardNodeT
     ui.openStatusMenu(null)
     if (s !== card.status) void actions.submit([ops.setStatus(id, s)])
   }
+
+  // Words that could not be saved go back into their editor, if the Card still shows one (not gone, zoomed out or out of view).
+  const typed = (field: 'title' | 'summary', text: string) => ({
+    field: `${field}:${id}`,
+    text,
+    restore: () => document.querySelector(`.qb-card--full[data-card="${id}"]`) !== null && ui.restore(id, field, text),
+  })
 
   return (
     <div
@@ -78,6 +87,7 @@ function CardNodeImpl({ id, data, selected, isConnectable }: NodeProps<CardNodeT
                   onClick={(e) => {
                     e.stopPropagation()
                     ui.openStatusMenu(menuOpen ? null : id)
+                    if (menuOpen) focusCard(id)
                   }}
                   onDoubleClick={(e) => e.stopPropagation()}
                 >
@@ -94,11 +104,12 @@ function CardNodeImpl({ id, data, selected, isConnectable }: NodeProps<CardNodeT
             {editing === 'title' ? (
               <InlineText
                 initial={card.title}
+                draft={draft}
                 confirm="enter"
                 label="Title"
                 placeholder="Untitled"
                 className="qb-card__title-edit"
-                onCommit={(t) => void actions.submit([ops.setText(id, 'title', t)], { join: `new:${id}` })}
+                onCommit={(t, raw) => void actions.submit([ops.setText(id, 'title', t)], { join: `new:${id}` }, typed('title', raw))}
                 onDone={() => ui.stopEditing(id)}
               />
             ) : (
@@ -112,10 +123,11 @@ function CardNodeImpl({ id, data, selected, isConnectable }: NodeProps<CardNodeT
             {editing === 'summary' ? (
               <InlineText
                 initial={card.summary}
+                draft={draft}
                 confirm="mod-enter"
                 label="Summary"
                 className="qb-card__summary-edit"
-                onCommit={(t) => void actions.submit([ops.setText(id, 'summary', t)])}
+                onCommit={(t, raw) => void actions.submit([ops.setText(id, 'summary', t)], undefined, typed('summary', raw))}
                 onDone={() => ui.stopEditing(id)}
               />
             ) : (
@@ -166,7 +178,7 @@ function CardNodeImpl({ id, data, selected, isConnectable }: NodeProps<CardNodeT
         )}
       </div>
       {menuOpen && selected && canEdit && (
-        <StatusMenu value={card.status} onPick={pickStatus} onClose={() => ui.openStatusMenu(null)} />
+        <StatusMenu value={card.status} onPick={pickStatus} onClose={() => ui.openStatusMenu(null)} onLostFocus={() => focusCard(id)} />
       )}
       {SIDES.map(([pos, hid]) => (
         <Handle

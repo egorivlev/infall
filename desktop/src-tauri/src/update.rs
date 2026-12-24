@@ -1,6 +1,6 @@
 //! Updates (docs/specs/release.md, section 11; the plan's M20): what the app knows about them
-//! without Tauri types. The check itself is Tauri's updater plugin, in `shell.rs`, compiled
-//! only into a build made with the `updater` feature **and** both `INFALL_UPDATE_PUBKEY` and
+//! without Tauri types. The check itself is Tauri's updater plugin, in `shell/updating.rs`,
+//! compiled only into a build made with the `updater` feature **and** both `INFALL_UPDATE_PUBKEY` and
 //! `INFALL_UPDATE_URL` set (build.rs then sets `cfg(infall_updater)`). Any other build has no
 //! updater at all and says nothing about updates.
 // In a build without the updater most of this is unused, on purpose: it is still compiled and
@@ -8,7 +8,12 @@
 #![cfg_attr(not(infall_updater), allow(dead_code, unused_imports))]
 
 use std::fs;
-use std::path::Path;
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -48,35 +53,91 @@ pub fn check_every(beta: bool) -> i64 {
     }
 }
 
-/// Whether the automatic check is due at `now` (unix ms), made at most every `every` ms:
-/// never made, made that long ago or more, or made "later" than that from now (a clock that
-/// was wrong then).
-pub fn check_due(config: &Path, now: i64, every: i64) -> bool {
-    match last_check(config) {
-        None => true,
-        Some(last) => now.saturating_sub(last) >= every || last > now + every,
+/// What [`FILE`] keeps, read once when the app starts (only one copy runs, `folder_lock`).
+/// From then on what is in memory counts: a tick that cannot be written still holds for this
+/// run, and is written with the next thing that can be. Changing and writing are one step, so
+/// a check that is noted and a tick that changes at that moment cannot undo each other.
+pub struct Kept {
+    config: PathBuf,
+    now: Mutex<KeptNow>,
+}
+
+#[derive(Clone, Copy)]
+struct KeptNow {
+    /// When the last automatic check that worked was made (unix ms).
+    last_check: Option<i64>,
+    beta: bool,
+}
+
+impl Kept {
+    pub fn load(config: PathBuf) -> Kept {
+        let stored = stored(&config).unwrap_or_default();
+        let last_check = stored.get("lastCheck").and_then(Value::as_i64);
+        let now = KeptNow {
+            last_check: last_check.filter(|t| *t >= 0),
+            beta: stored.get("beta").and_then(Value::as_bool) == Some(true),
+        };
+        Kept {
+            config,
+            now: Mutex::new(now),
+        }
+    }
+
+    /// Whether beta builds are wanted ("Get beta builds" in the menu). Off unless switched on.
+    pub fn beta(&self) -> bool {
+        self.now.lock().unwrap().beta
+    }
+
+    /// Switches beta builds on or off. The last check is forgotten: the other feed has not
+    /// been asked yet.
+    pub fn set_beta(&self, on: bool) {
+        self.change(|now| {
+            *now = KeptNow {
+                last_check: None,
+                beta: on,
+            }
+        });
+    }
+
+    /// Notes that an automatic check was made at `now`, when beta builds were wanted or not
+    /// (`beta`). Not when that has changed since: the feed wanted now was not the one asked.
+    pub fn record_check(&self, now: i64, beta: bool) {
+        self.change(|kept| {
+            if kept.beta == beta {
+                kept.last_check = Some(now);
+            }
+        });
+    }
+
+    /// Whether the automatic check is due at `now` (unix ms; see [`check_every`]): never made,
+    /// made that long ago or more, or made "later" than that from now (a clock that was wrong
+    /// then).
+    pub fn check_due(&self, now: i64) -> bool {
+        let kept = *self.now.lock().unwrap();
+        let every = check_every(kept.beta);
+        match kept.last_check {
+            None => true,
+            Some(last) => now.saturating_sub(last) >= every || last > now + every,
+        }
+    }
+
+    fn change(&self, change: impl FnOnce(&mut KeptNow)) {
+        let mut now = self.now.lock().unwrap();
+        change(&mut now);
+        let mut value = json!({ "beta": now.beta });
+        if let Some(last) = now.last_check {
+            value["lastCheck"] = json!(last);
+        }
+        // Written with the lock held, so what is written last is what counts.
+        if let Err(error) = store(&self.config, &value) {
+            eprintln!("Infall: {FILE} could not be written: {error}");
+        }
     }
 }
 
-fn stored(config: &Path) -> Option<Value> {
+fn stored(config: &Path) -> Option<serde_json::Map<String, Value>> {
     let text = fs::read_to_string(config.join(FILE)).ok()?;
-    serde_json::from_str::<Value>(&text)
-        .ok()
-        .filter(Value::is_object)
-}
-
-fn last_check(config: &Path) -> Option<i64> {
-    stored(config)?
-        .get("lastCheck")?
-        .as_i64()
-        .filter(|t| *t >= 0)
-}
-
-/// Whether beta builds are wanted ("Get beta builds" in the menu). Off unless switched on.
-pub fn beta(config: &Path) -> bool {
-    stored(config)
-        .and_then(|v| v.get("beta")?.as_bool())
-        .unwrap_or(false)
+    serde_json::from_str(&text).ok()
 }
 
 /// The address of the feed to ask: the beta one when beta builds are wanted and this build
@@ -89,26 +150,15 @@ pub fn feed<'a>(wants_beta: bool, url: &'a str, beta_url: Option<&'a str>) -> &'
     }
 }
 
-fn store(config: &Path, value: &Value) {
-    let _ = fs::create_dir_all(config);
+fn store(config: &Path, value: &Value) -> io::Result<()> {
+    fs::create_dir_all(config)?;
     let tmp = config.join(format!("{FILE}.tmp"));
     let written =
         fs::write(&tmp, value.to_string()).and_then(|()| fs::rename(&tmp, config.join(FILE)));
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-}
-
-/// Notes that the automatic check was made at `now`. A failure to note it only means the
-/// next start checks again.
-pub fn record_check(config: &Path, now: i64) {
-    store(config, &json!({ "lastCheck": now, "beta": beta(config) }));
-}
-
-/// Switches beta builds on or off. The last check is forgotten: the other feed has not been
-/// asked yet.
-pub fn set_beta(config: &Path, on: bool) {
-    store(config, &json!({ "beta": on }));
+    written
 }
 
 /// The number in `INFALL_BUILD`; 0 when it was not given or is not a number.
@@ -130,6 +180,120 @@ pub fn offers(current: &semver::Version, build: u64, remote: &semver::Version) -
             .as_str()
             .parse::<u64>()
             .is_ok_and(|theirs| theirs > build),
+    }
+}
+
+/// A version that was downloaded and checked, waiting to be installed.
+#[derive(Debug)]
+struct Waiting<P> {
+    version: String,
+    /// It came from the feed of beta builds.
+    beta: bool,
+    package: P,
+}
+
+/// What "Restart to update" installs, if anything: at most one version, with the `package`
+/// that installing it takes.
+#[derive(Debug)]
+pub struct Ready<P>(Option<Waiting<P>>);
+
+impl<P> Default for Ready<P> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<P> Ready<P> {
+    /// The version that is ready.
+    pub fn version(&self) -> Option<&str> {
+        self.0.as_ref().map(|w| w.version.as_str())
+    }
+
+    /// Whether `version`, offered by a feed (`beta`: the one of beta builds), is worth
+    /// downloading: not when it is ready already, nor when what is ready came from the other
+    /// feed and is as new or newer. Within one feed the last word counts, also an older one.
+    pub fn wants(&self, version: &str, beta: bool) -> bool {
+        let Some(ready) = &self.0 else {
+            return true;
+        };
+        if ready.version == version {
+            return false;
+        }
+        let parse = |v: &str| semver::Version::parse(v).ok();
+        match (parse(&ready.version), parse(version)) {
+            (Some(mine), Some(theirs)) if ready.beta != beta => {
+                offers(&mine, build_number(Some(mine.build.as_str())), &theirs)
+            }
+            _ => true,
+        }
+    }
+
+    /// `version` was downloaded and checked: it is what is ready now, unless it is a beta and
+    /// they are not wanted any more (`wants_beta`, as it is now, after the download).
+    pub fn keep(&mut self, version: String, beta: bool, package: P, wants_beta: bool) {
+        if beta && !wants_beta {
+            return;
+        }
+        self.0 = Some(Waiting {
+            version,
+            beta,
+            package,
+        });
+    }
+
+    /// "Get beta builds" is on or off (`wants_beta`): a beta that is ready is withdrawn when
+    /// it is off. A published version stays, whatever the tick. Whether one was withdrawn.
+    pub fn withdraw_unwanted(&mut self, wants_beta: bool) -> bool {
+        self.0.take_if(|w| w.beta && !wants_beta).is_some()
+    }
+
+    /// A feed (`beta`: the one of beta builds) answered that it has nothing newer than this
+    /// app: what it offered before is withdrawn. What came from the other feed stays.
+    pub fn nothing_newer(&mut self, beta: bool) {
+        self.0.take_if(|w| w.beta == beta);
+    }
+
+    /// Takes the package, to install it.
+    pub fn take(&mut self) -> Option<P> {
+        self.0.take().map(|w| w.package)
+    }
+}
+
+/// How long the feed has to answer.
+pub const FEED_LIMIT: Duration = Duration::from_secs(30);
+/// How long a download may go on without a byte arriving. (There is no limit on the whole of
+/// it: a slow network is not a stalled one.)
+pub const DOWNLOAD_LIMIT: Duration = Duration::from_secs(60);
+
+/// Counts what a piece of work has got done, for [`unless_stalled`].
+#[derive(Default)]
+pub struct Progress(AtomicU64);
+
+impl Progress {
+    pub fn made(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn so_far(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Runs `work` to its end, or gives up on it (`None`) once `limit`, or at most twice that, has
+/// passed without `progress`. Work given up on is dropped; for a request, that ends it.
+pub async fn unless_stalled<T>(
+    limit: Duration,
+    progress: &Progress,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    loop {
+        let before = progress.so_far();
+        match tokio::time::timeout(limit, work.as_mut()).await {
+            Ok(done) => return Some(done),
+            Err(_) if progress.so_far() == before => return None,
+            Err(_) => {}
+        }
     }
 }
 
@@ -161,6 +325,15 @@ pub fn ready_question(version: &str) -> (&'static str, String, &'static str, &'s
         ),
         RESTART,
         "Later",
+    )
+}
+
+/// The answer to "Restart to update" when the version was withdrawn meanwhile: a title and a
+/// text.
+pub fn no_longer_offered() -> (&'static str, String) {
+    (
+        "Nothing was installed",
+        "That update is no longer offered. Infall is unchanged.".to_owned(),
     )
 }
 
@@ -239,22 +412,26 @@ mod tests {
     #[test]
     fn the_check_is_made_at_most_once_a_day() {
         let tmp = tempfile::tempdir().unwrap();
+        // The folder need not be there yet.
         let config = tmp.path().join("config");
-        let day = check_every(false);
-        assert_eq!(day, CHECK_EVERY_MS);
-        assert!(check_due(&config, NOW, day));
-        record_check(&config, NOW);
-        assert!(!check_due(&config, NOW + 1, day));
-        assert!(!check_due(&config, NOW + CHECK_EVERY_MS - 1, day));
-        assert!(check_due(&config, NOW + CHECK_EVERY_MS, day));
-        // A clock set back an hour does not check again; one set back by days does.
-        assert!(!check_due(&config, NOW - 3_600_000, day));
-        assert!(check_due(&config, NOW - 2 * CHECK_EVERY_MS, day));
+        let kept = Kept::load(config.clone());
+        assert_eq!(check_every(false), CHECK_EVERY_MS);
+        assert!(kept.check_due(NOW));
+        kept.record_check(NOW, false);
+        // Now, and in the next run of the app.
+        for kept in [kept, Kept::load(config.clone())] {
+            assert!(!kept.check_due(NOW + 1));
+            assert!(!kept.check_due(NOW + CHECK_EVERY_MS - 1));
+            assert!(kept.check_due(NOW + CHECK_EVERY_MS));
+            // A clock set back an hour does not check again; one set back by days does.
+            assert!(!kept.check_due(NOW - 3_600_000));
+            assert!(kept.check_due(NOW - 2 * CHECK_EVERY_MS));
+        }
         // A damaged file: checked again.
-        fs::write(config.join(FILE), "not json").unwrap();
-        assert!(check_due(&config, NOW, day));
-        fs::write(config.join(FILE), r#"{"lastCheck":-5}"#).unwrap();
-        assert!(check_due(&config, NOW, day));
+        for damaged in ["not json", r#"{"lastCheck":-5}"#] {
+            fs::write(config.join(FILE), damaged).unwrap();
+            assert!(Kept::load(config.clone()).check_due(NOW), "{damaged}");
+        }
         assert!(!config.join(format!("{FILE}.tmp")).exists());
     }
 
@@ -262,32 +439,197 @@ mod tests {
     fn beta_builds_are_off_until_switched_on_and_checked_every_five_minutes() {
         let tmp = tempfile::tempdir().unwrap();
         let config = tmp.path().join("config");
-        assert!(!beta(&config));
-        record_check(&config, NOW);
-        assert!(!beta(&config));
+        let kept = Kept::load(config.clone());
+        assert!(!kept.beta());
+        kept.record_check(NOW, false);
+        assert!(!kept.beta());
         // Switching forgets the last check: the other feed is asked at once.
-        set_beta(&config, true);
-        assert!(beta(&config));
-        assert!(check_due(&config, NOW + 1, check_every(true)));
+        kept.set_beta(true);
+        assert!(kept.beta() && Kept::load(config.clone()).beta());
+        assert!(kept.check_due(NOW + 1));
         // A check does not switch it off again.
-        record_check(&config, NOW);
-        assert!(beta(&config));
-        assert!(!check_due(
-            &config,
-            NOW + BETA_CHECK_EVERY_MS - 1,
-            check_every(true)
-        ));
-        assert!(check_due(
-            &config,
-            NOW + BETA_CHECK_EVERY_MS,
-            check_every(true)
-        ));
-        set_beta(&config, false);
-        assert!(!beta(&config));
+        kept.record_check(NOW, true);
+        for kept in [&kept, &Kept::load(config.clone())] {
+            assert!(kept.beta());
+            assert!(!kept.check_due(NOW + BETA_CHECK_EVERY_MS - 1));
+            assert!(kept.check_due(NOW + BETA_CHECK_EVERY_MS));
+        }
+        kept.set_beta(false);
+        assert!(!kept.beta() && !Kept::load(config.clone()).beta());
         for damaged in ["not json", "[]", r#"{"beta":"yes"}"#] {
             fs::write(config.join(FILE), damaged).unwrap();
-            assert!(!beta(&config), "{damaged}");
+            assert!(!Kept::load(config.clone()).beta(), "{damaged}");
         }
+    }
+
+    #[test]
+    fn a_choice_that_cannot_be_written_holds_for_this_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let kept = Kept::load(config.clone());
+        kept.set_beta(true);
+        // Nothing can be written there any more.
+        fs::remove_file(config.join(FILE)).unwrap();
+        fs::create_dir(config.join(FILE)).unwrap();
+        fs::write(config.join(FILE).join("in the way"), "").unwrap();
+        assert!(kept.beta());
+        kept.set_beta(false);
+        assert!(!kept.beta(), "unticked stays unticked");
+        kept.set_beta(true);
+        assert!(kept.beta());
+        // Nor is the feed asked every minute because a check could not be noted.
+        kept.record_check(NOW, true);
+        assert!(!kept.check_due(NOW + 1));
+        // Once it can be written again, all of it is.
+        fs::remove_dir_all(config.join(FILE)).unwrap();
+        kept.record_check(NOW + 5, true);
+        let next_run = Kept::load(config);
+        assert!(next_run.beta() && !next_run.check_due(NOW + 6));
+    }
+
+    #[test]
+    fn a_check_that_ends_as_the_tick_changes_does_not_undo_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let kept = Kept::load(config.clone());
+        kept.set_beta(true);
+        kept.set_beta(false);
+        // The beta feed's answer, noted late: the versions' feed has still not been asked.
+        kept.record_check(NOW, true);
+        assert!(!kept.beta() && kept.check_due(NOW + 1));
+        // The two at the same moment, many times.
+        for _ in 0..200 {
+            kept.set_beta(true);
+            std::thread::scope(|s| {
+                s.spawn(|| kept.record_check(NOW, true));
+                s.spawn(|| kept.set_beta(false));
+            });
+            assert!(!kept.beta());
+            assert!(!Kept::load(config.clone()).beta());
+        }
+    }
+
+    const BETA: &str = "0.9.1+202612010000";
+
+    /// `version` ready, from the feed of betas or of versions; the package is its name.
+    fn ready(version: &str, beta: bool) -> Ready<String> {
+        let mut ready = Ready::default();
+        ready.keep(version.to_owned(), beta, version.to_owned(), beta);
+        ready
+    }
+
+    #[test]
+    fn what_is_downloaded_is_ready_until_it_is_taken_to_be_installed() {
+        let mut r = Ready::default();
+        assert_eq!(r.version(), None);
+        assert!(r.take().is_none());
+        r.keep("0.9.4".to_owned(), false, "bytes", false);
+        assert_eq!(r.version(), Some("0.9.4"));
+        assert!(!r.wants("0.9.4", false), "never downloaded twice");
+        assert_eq!(r.take(), Some("bytes"));
+        // Taken once: an install under way is not started again, nor offered.
+        assert_eq!(r.version(), None);
+        assert!(r.take().is_none());
+    }
+
+    #[test]
+    fn unticking_beta_builds_withdraws_a_beta_that_is_ready() {
+        let mut r = ready(BETA, true);
+        assert!(!r.withdraw_unwanted(true), "still wanted");
+        assert_eq!(r.version(), Some(BETA));
+        assert!(r.withdraw_unwanted(false));
+        assert_eq!(r.version(), None);
+        assert!(r.take().is_none(), "“Restart to update” finds nothing");
+        assert!(!r.withdraw_unwanted(false), "nothing left to withdraw");
+        // Ticked again: the beta feed's build is downloaded again.
+        assert!(!r.withdraw_unwanted(true));
+        assert!(r.wants(BETA, true));
+        r.keep(BETA.to_owned(), true, BETA.to_owned(), true);
+        assert_eq!(r.version(), Some(BETA));
+    }
+
+    #[test]
+    fn a_published_version_stays_ready_whatever_the_tick() {
+        let mut r = ready("0.9.4", false);
+        assert!(!r.withdraw_unwanted(false));
+        assert!(!r.withdraw_unwanted(true));
+        assert_eq!(r.version(), Some("0.9.4"));
+        // The beta feed, asked now, has nothing newer than this app: that says nothing about
+        // the published version.
+        r.nothing_newer(true);
+        assert_eq!(r.version(), Some("0.9.4"));
+        // Nor does an older beta take its place; a later build of it, or a higher version, does.
+        assert!(!r.wants("0.9.3+202612010000", true));
+        assert!(!r.wants("0.9.4-rc.1", true));
+        assert!(r.wants("0.9.4+202612010000", true));
+        assert!(r.wants("0.9.5+202612010000", true));
+    }
+
+    #[test]
+    fn a_beta_whose_tick_goes_while_it_downloads_is_not_kept() {
+        let mut r = Ready::default();
+        r.keep(BETA.to_owned(), true, (), false);
+        assert_eq!(r.version(), None);
+        // A published version is, whichever way the tick went meanwhile.
+        r.keep("0.9.4".to_owned(), false, (), true);
+        assert_eq!(r.version(), Some("0.9.4"));
+        // And the beta that is not kept takes nothing away.
+        r.keep(BETA.to_owned(), true, (), false);
+        assert_eq!(r.version(), Some("0.9.4"));
+    }
+
+    #[test]
+    fn a_feed_can_take_back_what_it_offered() {
+        for beta in [false, true] {
+            let mut r = ready("0.9.4", beta);
+            r.nothing_newer(beta);
+            assert_eq!(r.version(), None);
+            // Another one of the same feed is downloaded even when it is older.
+            assert!(ready("0.9.5", beta).wants("0.9.4", beta));
+        }
+    }
+
+    const LIMIT: Duration = Duration::from_millis(400);
+
+    fn run<T>(work: impl Future<Output = T>) -> T {
+        tauri::async_runtime::block_on(work)
+    }
+
+    #[test]
+    fn work_that_stalls_is_given_up() {
+        let began = std::time::Instant::now();
+        let long = Duration::from_secs(10);
+        let slept = run(unless_stalled(LIMIT, &Progress::default(), async move {
+            tokio::time::sleep(long).await
+        }));
+        assert_eq!(slept, None);
+        assert!(began.elapsed() < long / 2);
+    }
+
+    #[test]
+    fn work_that_goes_on_may_take_longer_than_the_limit() {
+        let progress = Progress::default();
+        let done = run(unless_stalled(LIMIT, &progress, async {
+            for _ in 0..12 {
+                tokio::time::sleep(LIMIT / 4).await;
+                progress.made();
+            }
+            "all of it"
+        }));
+        assert_eq!(done, Some("all of it"));
+    }
+
+    #[test]
+    fn a_download_that_stops_half_way_is_given_up() {
+        let progress = Progress::default();
+        let done = run(unless_stalled(LIMIT, &progress, async {
+            for _ in 0..4 {
+                tokio::time::sleep(LIMIT / 4).await;
+                progress.made();
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }));
+        assert_eq!(done, None);
     }
 
     #[test]

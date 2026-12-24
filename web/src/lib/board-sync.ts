@@ -2,6 +2,8 @@
 // What the UI sees is `confirmed` with the pending batches re-applied on top.
 // A Guest (api.md §13) has no Changes: its Board comes whole, without deleted entities, and is fetched again
 // whenever the socket says `refresh`.
+// Whatever this window misses is fetched by `recover`, until it is in; a server put back from a backup is noticed by
+// the rule at `ask` (CONTRACT.md, "Never behind while it says Synced").
 import { useStore } from 'zustand'
 import { createStore } from 'zustand/vanilla'
 import type { Editors, Entities, PageIndex, SnapshotParts } from './board-state'
@@ -54,6 +56,15 @@ type Batch = {
   echoed: boolean // its Changes already arrived over the socket; hidden from the overlay
 }
 
+/** A batch the server took whose Changes `confirmed` does not hold yet: what is before them is still missing. */
+type Landed = { ops: Op[]; seq: number }
+
+/** A batch answered after a loss was noticed: whether the server that is there now took it is still to be asked. */
+type Unsure = { batch: Batch; answer: ChangesResponse; id: string }
+
+/** What was known when a request was sent (see `ask`). */
+export type Asked = { told: number; losses: number }
+
 type Applied = 'applied' | 'stale' | 'gap' | 'bad'
 
 /**
@@ -61,9 +72,12 @@ type Applied = 'applied' | 'stale' | 'gap' | 'bad'
  * `changes`: Changes the server confirmed, each exactly once and in order; `seq` is the head after them, so
  * `seq - changes.length` is the head before. An empty list with a higher `seq` means the Board was refetched
  * and the Changes in between were never seen here.
+ * `rewound`: the server no longer has all the Changes told of before (it was put back from a backup), or no longer
+ * has the Branch: the Board was taken as the server has it, at `seq`, and nothing told before can be relied on.
  */
 export type SyncEvent =
   | { type: 'changes'; seq: number; changes: Change[] }
+  | { type: 'rewound'; seq: number }
   | { type: 'checkpoint'; checkpoint: Checkpoint }
 
 /**
@@ -163,12 +177,17 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
   let socket: SocketLike | null = null
   let timer: unknown = null
   let attempt = 0
-  let catching: Promise<void> | null = null
-  let gapAgain = false
-  let refetching: Promise<void> | null = null // a Guest's Board fetch in flight
-  let refetchAgain = false // a `refresh` came during it: fetch once more afterwards
-  let refetchTimer: unknown = null // the retry after a failed Guest fetch
-  let refetchAttempt = 0
+  let told = 0 // the highest head of this Branch the server has told of; above `seq` while Changes are missing here
+  let misfit = false // Changes came that do not apply here: only the Board helps
+  let headId: string | null = null // the id of the Change at `seq`, when it was seen here
+  let doubts: { seq: number; id: string }[] = [] // by seq: Changes the server may have lost since they were the last one known here, until it shows that it has them
+  let lost = false // the server no longer has what `confirmed` holds: its Board is to replace it
+  let losses = 0 // how often that was noticed; tells what was asked before from what was asked after
+  let noBranch = false // the server no longer has the open Branch
+  let recount = false // since a loss, Checkpoints can have gone too: take the server's count as it is
+  let subscribing = { told: 0, losses: 0, lost: false } // what was known when the current socket subscribed
+  let landed: Landed[] = []
+  let unsure: Unsure[] = []
   let unsubscribe: (() => void)[] = []
   const reloadTried = new Set<string>()
   const checkpointNames = new Set<string>() // Checkpoints of the open Branch met so far, for counting each once
@@ -231,8 +250,18 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     membersApi.reload().catch(() => {})
   }
 
-  function recomputeView() {
+  // `confirmed`, and on it what the server has taken already, or may have.
+  function taken(): Entities {
     let v = confirmed
+    for (const l of [...landed, ...unsure.map((u) => u.batch)]) {
+      const r = applyOps(v, l.ops)
+      if (r.ok) v = r.entities
+    }
+    return v
+  }
+
+  function recomputeView() {
+    let v = taken()
     for (const b of queue) {
       if (b.echoed) continue
       const r = applyOps(v, b.ops)
@@ -255,7 +284,7 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
       frames: parts.frames,
       connections: parts.connections,
       presence,
-      pending: queue.reduce((n, b) => (b.echoed ? n : n + b.ops.length), 0),
+      pending: [...unsure.map((u) => u.batch), ...queue].reduce((n, b) => (b.echoed ? n : n + b.ops.length), 0),
       readOnly: readOnly() || moved(),
     }
     if (error !== undefined) next.error = error
@@ -276,7 +305,7 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
 
   // Drops queued (not yet sent) batches that can no longer apply on top of what precedes them.
   function prune() {
-    let v = confirmed
+    let v = taken()
     const keep: Batch[] = []
     for (const b of queue) {
       if (b.echoed) {
@@ -311,38 +340,109 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     }
   }
 
-  // Applies server Changes ending at `endSeq` to `confirmed`. Does not rebuild.
+  // ---- a server that lost Changes ----
+
+  // What was known when a request was sent. Changes are only ever added to a Branch, so an answer gives a head at
+  // least as high as any head the server told of before it was asked. A lower one means that the server was put back
+  // from a backup. The comparison is with what was known when asking, never with now: an answer overtaken on its way
+  // by newer Changes is merely old.
+  const ask = (): Asked => ({ told, losses })
+  const isBehind = (asked: Asked, head: number) => asked.losses === losses && head < asked.told
+
+  const lostError = () => new ApiError(409, 'lost', 'The server was put back to an earlier copy.')
+
+  // The last Change known here is to be asked about: a connection ended or begins, or an edit was put on it without
+  // one, and the server may be another.
+  function question() {
+    if (lost || headId === null || doubts.some((d) => d.seq === seq && d.id === headId)) return
+    doubts = [...doubts, { seq, id: headId }]
+  }
+
+  // The server's Branch is not the one this window holds. Until its Board is in (`recover`) nothing is put on ours.
+  function lose() {
+    lost = true
+    losses++
+    told = 0
+    doubts = []
+    landed = [] // taken by the server and gone with the rest
+    const open = unsure
+    unsure = []
+    dirty = true
+    recount = true
+    if (status === 'live') status = 'reconnecting'
+    rebuild()
+    for (const u of open) u.batch.reject(lostError()) // whichever server took it is gone
+  }
+
+  // The Branch itself is not there any more: what is shown stays, as an error, and edits are refused by the server.
+  function gone(message: string) {
+    noBranch = true
+    status = 'error'
+    error = message
+    stopSocket()
+    lose()
+    emit({ type: 'rewound', seq })
+    owe(refreshBranches)
+  }
+
+  // Applies server Changes ending at `endSeq` to `confirmed`. Does not rebuild (unless they show a loss).
   function applyIncoming(endSeq: number, changes: Change[]): Applied {
     const start = endSeq - changes.length
+    // The Change at our head is among them under another id: the same number, but not the same Changes.
+    const same = changes[seq - 1 - start]
+    if (!lost && same && headId !== null && same.id !== headId) lose()
+    told = Math.max(told, endSeq)
+    if (lost) return 'gap'
     if (endSeq <= seq) return 'stale'
     if (start > seq) return 'gap'
     const fresh = start < seq ? changes.slice(seq - start) : changes
     const r = applyOps(confirmed, fresh.map((c) => c.op))
+    misfit = !r.ok
     if (!r.ok) return 'bad'
+    if (!subscribed && start === seq) question() // nothing here showed that this server has it
     confirmed = r.entities
     seq = endSeq
+    headId = fresh[fresh.length - 1]!.id
+    landed = landed.filter((l) => l.seq > seq)
     markEcho(fresh)
     prune()
     emit({ type: 'changes', seq, changes: fresh })
     return 'applied'
   }
 
-  async function reload(g: number): Promise<void> {
-    const b = await request<BoardResponse>('GET', `${base()}/board`)
-    if (g !== gen) return
-    if (b.seq >= seq) {
-      const jumped = b.seq > seq
-      confirmed = b.entities
-      seq = b.seq
-      prune()
-      rebuild()
-      if (jumped) emit({ type: 'changes', seq, changes: [] })
+  // Replaces `confirmed` with the server's Board.
+  function takeBoard(b: BoardResponse) {
+    const rewound = lost
+    const jumped = b.seq > seq
+    if (rewound || b.seq !== seq) headId = null
+    confirmed = b.entities
+    seq = b.seq
+    told = readOnly() ? seq : Math.max(told, seq)
+    misfit = false
+    landed = landed.filter((l) => l.seq > seq)
+    if (rewound) {
+      lost = false
+      for (const x of queue) x.echoed = false // the Changes seen for it may be gone: shown until it is answered
     }
+    prune()
+    rebuild()
+    if (rewound) emit({ type: 'rewound', seq })
+    else if (jumped) emit({ type: 'changes', seq, changes: [] })
+    if (recount) owe(refreshBranches)
+  }
+
+  // Takes the Changes a request made, from its answer. 'unsure': a loss was noticed since it was sent, so the server
+  // that made them may be the one that is gone.
+  function takeAnswer(asked: Asked, endSeq: number, changes: Change[]): Applied | 'unsure' {
+    if (isBehind(asked, endSeq - changes.length)) lose() // the server put them below what it had
+    else if (asked.losses !== losses) return 'unsure'
+    return applyIncoming(endSeq, changes)
   }
 
   // ---- Branch info ----
 
-  // Takes the newest facts about the open Branch from the Branch list. Checkpoints only ever grow.
+  // Takes the newest facts about the open Branch from the Branch list. Checkpoints only ever grow (but for a loss:
+  // `recount`).
   function adoptBranchInfo() {
     if (!branch) return
     const fresh = branchesStore.getState().branches.find((b) => b.id === branchId)
@@ -351,10 +451,24 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     if (JSON.stringify(next) !== JSON.stringify(branch)) branch = next
   }
 
-  async function refreshBranches(g: number): Promise<void> {
-    const list = await request<{ branches: BranchInfo[] }>('GET', '/api/branches')
+  async function refreshBranches(): Promise<void> {
+    const g = gen
+    const asked = losses
+    let list: { branches: BranchInfo[] }
+    try {
+      list = await request<{ branches: BranchInfo[] }>('GET', '/api/branches')
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 403) return // not allowed to list Branches, as in open()
+      throw e
+    }
     if (g !== gen) return
-    setBranches(list.branches) // the store subscription adopts it
+    if (recount && asked === losses && branch) {
+      recount = false
+      checkpointNames.clear()
+      branch = { ...branch, checkpoints: 0 }
+    }
+    setBranches(list.branches) // the store subscription adopts it…
+    adoptBranchInfo() // …unless the list is the one already there
   }
 
   // Counts Checkpoints of the open Branch, each name once, and tells History about the new ones.
@@ -369,92 +483,217 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     if (!full) for (const c of fresh) emit({ type: 'checkpoint', checkpoint: c })
   }
 
-  // ---- Guests: the Board is fetched whole ----
+  // ---- recovery: fetching what this window misses ----
 
-  function stopRefetchTimer() {
-    if (refetchTimer !== null) {
-      clearTimer(refetchTimer)
-      refetchTimer = null
-    }
-  }
+  const boardMissing = () => lost || doubts.length > 0 || unsure.length > 0 || seq < told
 
-  // Fetches the Board again and replaces the state with it. One fetch at a time: asked again while one is on its
-  // way, it fetches exactly once more afterwards. A failure keeps the old state, shows `reconnecting` and tries
-  // again with the socket's backoff, for as long as the socket is subscribed (a new subscription fetches anyway).
-  function refetch(): Promise<void> {
-    if (refetching) {
-      refetchAgain = true
-      return refetching
-    }
-    stopRefetchTimer()
-    const g = gen
-    const run = async () => {
-      try {
-        do {
-          refetchAgain = false
-          const b = await request<BoardResponse>('GET', `${base()}/board`)
-          if (g !== gen) return
-          const jumped = b.seq > seq
-          confirmed = b.entities
-          seq = b.seq
-          dirty = true
-          refetchAttempt = 0
-          if (subscribed && status === 'reconnecting') status = 'live'
-          rebuild()
-          if (jumped) emit({ type: 'changes', seq, changes: [] })
-        } while (refetchAgain && g === gen)
-      } catch {
-        if (g !== gen || !loaded) return
-        if (subscribed) {
-          status = 'reconnecting'
-          const delay = Math.min(BACKOFF_START * 2 ** refetchAttempt, BACKOFF_CAP)
-          refetchAttempt++
-          refetchTimer = setTimer(() => {
-            refetchTimer = null
-            void refetch()
-          }, delay)
-          rebuild()
+  // Work that is tried until it succeeds. One at a time: asked for again while it runs, it runs exactly once more
+  // afterwards. A failure keeps the old state, shows `reconnecting` and tries again with the socket's backoff, for as
+  // long as the socket is subscribed (a new subscription starts what is due again). Its promises never reject: they
+  // end with the first try, whatever came of it. `needed` is asked after a failure: whether it still matters.
+  function untilDone(work: (g: number) => Promise<void>, needed: () => boolean) {
+    let running: Promise<void> | null = null
+    let again = false
+    let waiting: unknown = null // the next try
+    let failures = 0
+    const self = {
+      due: false, // asked for, and not done yet
+      pause() {
+        if (waiting !== null) clearTimer(waiting)
+        waiting = null
+      },
+      settle() {
+        self.pause()
+        failures = 0
+      },
+      reset() {
+        self.settle()
+        self.due = false
+        running = null
+        again = false
+      },
+      now(): Promise<void> {
+        self.due = true
+        if (running) {
+          again = true
+          return running
         }
-      } finally {
-        if (g === gen) refetching = null
-      }
+        self.pause()
+        const g = gen
+        const run = async () => {
+          try {
+            do {
+              again = false
+              await work(g)
+              if (g !== gen) return
+              self.due = again
+              failures = 0
+              caughtUp()
+              rebuild()
+            } while (again)
+          } catch {
+            if (g !== gen || !loaded) return
+            if (!needed()) {
+              self.due = false
+              caughtUp() // the frames brought it meanwhile
+            } else if (subscribed || noBranch) {
+              // (With the Branch gone there is no socket to wait for: the Branch list is still fetched.)
+              if (!noBranch) status = 'reconnecting'
+              const delay = Math.min(BACKOFF_START * 2 ** failures, BACKOFF_CAP)
+              failures++
+              waiting = setTimer(() => {
+                waiting = null
+                void self.now()
+              }, delay)
+            }
+            rebuild()
+          } finally {
+            if (g === gen) running = null
+          }
+        }
+        running = run()
+        return running
+      },
+      /** Now, unless a retry is waiting: what comes meanwhile neither hurries it nor counts as a failure. */
+      soon(): Promise<void> {
+        return waiting !== null ? Promise.resolve() : self.now()
+      },
     }
-    refetching = run()
-    return refetching
+    return self
   }
 
-  function catchUp(): Promise<void> {
-    if (readOnly()) return refetch() // a Guest may not read Changes
-    if (catching) {
-      gapAgain = true
-      return catching
-    }
-    const g = gen
-    const run = async () => {
-      try {
-        do {
-          gapAgain = false
-          const r = await request<ChangesResponse>('GET', `${base()}/changes?after=${seq}`)
-          if (g !== gen) return
-          const res = applyIncoming(r.seq, r.changes)
-          rebuild()
-          if (res === 'gap' || res === 'bad') await reload(g)
-        } while (gapAgain && g === gen)
-      } catch {
-        if (g === gen) await reload(g).catch(() => {})
-      } finally {
-        catching = null
-      }
-    }
-    catching = run()
-    return catching
+  // The Board: for a Guest whole; for a Member the Changes, or else whole.
+  const recovery = untilDone(fetchMissing, () => readOnly() || boardMissing())
+  // What else to fetch again: the Branch list, what History shows. Each for itself, so none waits for another.
+  const owed = new Map<() => Promise<void>, ReturnType<typeof untilDone>>()
+
+  function owedFor(fetchAgain: () => Promise<void>) {
+    let job = owed.get(fetchAgain)
+    if (!job) owed.set(fetchAgain, (job = untilDone(fetchAgain, () => true)))
+    return job
   }
 
-  function onChanges(f: { seq: number; changes: Change[] }) {
-    const res = applyIncoming(f.seq, f.changes)
-    if (res === 'applied') rebuild()
-    else if (res === 'gap') void catchUp()
-    else if (res === 'bad') void reload(gen).catch(() => {})
+  function owe(fetchAgain: () => Promise<void>) {
+    void owedFor(fetchAgain).soon()
+  }
+
+  function pauseRetries() {
+    recovery.pause()
+    for (const job of owed.values()) job.pause()
+  }
+
+  // Called when something arrived. (A Guest is told nothing it could compare: `refresh` says fetch.)
+  function caughtUp() {
+    if (boardMissing()) return
+    recovery.settle()
+    if ([...owed.values()].some((job) => job.due)) return
+    if (subscribed && status === 'reconnecting') status = 'live'
+  }
+
+  // One round for the Board. Rejects when something could not be fetched.
+  async function fetchMissing(g: number): Promise<void> {
+    if (readOnly()) return fetchBoard(g) // a Guest may not read Changes
+    if (noBranch) return
+    try {
+      await settleDoubts(g)
+      if (g !== gen) return
+      const had = seq >= told || (!lost && !misfit && (await fetchChanges(g)))
+      if (g !== gen) return
+      if (lost || (!had && seq < told)) await fetchBoard(g)
+      if (g !== gen) return
+      await settleUnsure(g)
+    } catch (e) {
+      if (g !== gen || !(e instanceof ApiError) || e.code !== 'not_found') throw e
+      gone(e.message)
+    }
+  }
+
+  // Whether the server has these Changes where they were (by seq). Ids are never used twice.
+  async function holds(known: readonly { seq: number; id: string }[]): Promise<boolean> {
+    const from = known[0]!.seq - 1
+    const to = known[known.length - 1]!.seq
+    try {
+      const r = await request<ChangesResponse>('GET', `${base()}/changes?after=${from}&before=${to}`)
+      return known.every((k) => r.changes[k.seq - 1 - from]?.id === k.id)
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 400) return false // it does not have that many
+      throw e
+    }
+  }
+
+  // While the connection was down the server may have been put back and have reached our number again, or passed it,
+  // with other Changes. The last ones known here must still be where they were.
+  async function settleDoubts(g: number): Promise<void> {
+    while (doubts.length > 0) {
+      const asked = losses
+      const known = doubts
+      const there = await holds(known)
+      if (g !== gen) return
+      if (asked !== losses) continue
+      doubts = doubts.slice(known.length)
+      if (!there) lose()
+    }
+  }
+
+  // Whether the server that is there now took these batches. If not, only they are lost.
+  async function settleUnsure(g: number): Promise<void> {
+    while (unsure.length > 0) {
+      const u = unsure[0]!
+      const there = await holds([{ seq: u.answer.seq, id: u.id }])
+      if (g !== gen) return
+      if (unsure[0] !== u) continue
+      unsure = unsure.slice(1)
+      if (there) {
+        told = Math.max(told, u.answer.seq)
+        if (seq < told) {
+          landed.push({ ops: u.batch.ops, seq: u.answer.seq })
+          void recovery.now() // once more, for the Changes
+        }
+      }
+      prune()
+      rebuild()
+      if (there) u.batch.resolve(u.answer)
+      else u.batch.reject(lostError())
+    }
+  }
+
+  // The Changes after ours, and our last one with them when its id is known: `applyIncoming` sees whether it is still
+  // the same. False when they could not be had or do not fit: the Board is needed.
+  async function fetchChanges(g: number): Promise<boolean> {
+    const asked = ask()
+    let r: ChangesResponse
+    try {
+      r = await request<ChangesResponse>('GET', `${base()}/changes?after=${headId === null ? seq : seq - 1}`)
+    } catch {
+      return false
+    }
+    if (g !== gen || asked.losses !== losses) return false
+    if (isBehind(asked, r.seq)) lose()
+    const res = applyIncoming(r.seq, r.changes)
+    rebuild()
+    return res === 'applied' || res === 'stale'
+  }
+
+  async function fetchBoard(g: number): Promise<void> {
+    const asked = ask()
+    const b = await request<BoardResponse>('GET', `${base()}/board`)
+    if (g !== gen) return
+    if (!readOnly()) {
+      if (asked.losses !== losses) return // asked before a loss was noticed, so maybe answered before it: ask again
+      if (isBehind(asked, b.seq)) lose()
+      // Overtaken on its way by newer Changes, or by the frames with those that were missing: they are worth more than
+      // a Board, whose Changes are never seen here.
+      if (!lost && (b.seq < seq || seq >= told)) return
+    }
+    takeBoard(b)
+  }
+
+  function onChanges(endSeq: number, changes: Change[]) {
+    const res = applyIncoming(endSeq, changes)
+    if (res === 'applied') {
+      caughtUp()
+      rebuild()
+    } else if (res !== 'stale') void recovery.soon()
   }
 
   function pump() {
@@ -462,21 +701,26 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     if (!b || b.inflight) return
     b.inflight = true
     const g = gen
+    const asked = ask()
     request<ChangesResponse>('POST', `${base()}/ops`, { ops: b.ops }).then(
       async (r) => {
         if (g !== gen) return
-        const res = applyIncoming(r.seq, r.changes)
-        try {
-          if (res === 'gap') await catchUp()
-          else if (res === 'bad') await reload(g)
-        } catch {
-          // The socket or the next frame will resync us.
-        }
+        const res = takeAnswer(asked, r.seq, r.changes)
+        const since = losses
+        // What is before it first, so that whoever waits for this batch sees a whole Board (Undo checks against it).
+        if (res === 'gap' || res === 'bad') await recovery.soon()
         if (g !== gen) return
         queue = queue.filter((x) => x !== b)
+        const own = r.changes[r.changes.length - 1]
+        const open = (res === 'unsure' || since !== losses) && own !== undefined
+        if (open && !noBranch) unsure.push({ batch: b, answer: r, id: own.id })
+        // Taken, but what is before it could not be fetched yet: it stays on the Board until that is in.
+        else if (!open && (lost || seq < r.seq)) landed.push({ ops: b.ops, seq: r.seq })
         prune()
         rebuild()
-        b.resolve(r)
+        if (!open) b.resolve(r)
+        else if (noBranch) b.reject(lostError())
+        else void recovery.soon()
         pump()
       },
       (e: unknown) => {
@@ -506,12 +750,12 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
       // What happened while we were away is not told: fetch the Board again.
       if (wasLive) {
         tell({ type: 'reconnected' })
-        void refetch()
+        void recovery.now()
       }
       wasLive = true
       rebuild()
     } else if (f.type === 'refresh') {
-      if (loaded && (f.branch === branchId || f.branch === branch?.name)) void refetch()
+      if (loaded && (f.branch === branchId || f.branch === branch?.name)) void recovery.now()
     } else if (f.type === 'error') {
       status = 'error'
       error = f.message
@@ -527,21 +771,28 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
         attempt = 0
         status = 'live'
         error = undefined
-        if (f.seq < seq) void reload(gen).catch(() => {})
-        // Frames about Branches and Checkpoints sent while we were away are not repeated: ask again.
-        if (wasLive && !readOnly()) {
-          void refreshBranches(gen).catch(() => {})
-          void todosApi.reload().catch(() => {})
-        }
-        if (wasLive) tell({ type: 'reconnected' })
-        wasLive = true
         subscribed = true
+        if (isBehind(subscribing, f.seq)) lose()
+        if (lost) status = 'reconnecting' // what is shown is known to be wrong
+        // We subscribed from a number of the server that is gone. Below it, or at it, no Changes follow that would say
+        // how far this one is, and a Board on its way, or here since, may be older.
+        if (lost || subscribing.lost || subscribing.losses !== losses) told = Math.max(told, f.seq)
+        question()
+        // Frames about Branches and Checkpoints sent while we were away are not repeated: ask again.
+        if (wasLive || lost) {
+          owedFor(refreshBranches).due = true
+          void todosApi.reload().catch(() => {})
+          tell({ type: 'reconnected' })
+        }
+        wasLive = true
         // A claim does not outlive its connection: make it again on the new one.
-        if (editing !== null && !readOnly()) send({ type: 'editing', card: editing })
+        if (editing !== null) send({ type: 'editing', card: editing })
+        if (boardMissing()) void recovery.now()
+        for (const job of [...owed.values()]) if (job.due) void job.now()
         rebuild()
         break
       case 'changes':
-        if (f.branch === branchId || f.branch === branch?.name) onChanges(f)
+        if (f.branch === branchId || f.branch === branch?.name) onChanges(f.seq, f.changes)
         break
       case 'presence':
         if (f.branch === branchId || f.branch === branch?.name) {
@@ -551,6 +802,10 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
         }
         break
       case 'error':
+        if (f.code === 'not_found') {
+          gone(f.message)
+          break
+        }
         status = 'error'
         error = f.message
         stopSocket()
@@ -589,7 +844,7 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
   }
 
   function stopSocket() {
-    stopRefetchTimer()
+    pauseRetries()
     if (timer !== null) {
       clearTimer(timer)
       timer = null
@@ -610,7 +865,9 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     socket = ws
     subscribed = false
     ws.onopen = () => {
-      if (socket === ws) send({ type: 'subscribe', branch: branchId, after: seq })
+      if (socket !== ws) return
+      subscribing = { ...ask(), lost }
+      send({ type: 'subscribe', branch: branchId, after: seq })
     }
     ws.onmessage = (ev) => {
       if (socket !== ws || typeof ev.data !== 'string') return
@@ -627,8 +884,9 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
       socket = null
       presenceIds = []
       claims = []
+      if (subscribed) question()
       subscribed = false
-      stopRefetchTimer() // the next subscription fetches the Board
+      pauseRetries() // the next subscription brings what is missing, or asks for it
       status = 'reconnecting'
       const delay = Math.min(BACKOFF_START * 2 ** attempt, BACKOFF_CAP)
       attempt++
@@ -648,7 +906,8 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     stopSocket()
     unsubscribe.forEach((u) => u())
     unsubscribe = []
-    const rest = queue
+    const rest = [...unsure.map((u) => u.batch), ...queue]
+    unsure = []
     queue = []
     for (const b of rest) b.reject(new ApiError(0, 'closed', 'The Board was closed.'))
   }
@@ -664,11 +923,18 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     queue = []
     presenceIds = []
     attempt = 0
-    catching = null
-    gapAgain = false
-    refetching = null
-    refetchAgain = false
-    refetchAttempt = 0
+    recovery.reset()
+    for (const job of owed.values()) job.reset()
+    owed.clear()
+    told = 0
+    misfit = false
+    headId = null
+    doubts = []
+    lost = false
+    noBranch = false
+    recount = false
+    landed = []
+    unsure = []
     reloadTried.clear()
     checkpointNames.clear()
     wasLive = false
@@ -729,6 +995,7 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
       branch = { ...info, checkpoints: info.checkpoints ?? 0 }
       confirmed = b.entities
       seq = b.seq
+      told = seq
       loaded = true
       dirty = true
       rebuild()
@@ -818,18 +1085,35 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
 
   // ---- for History and Branches (internal) ----
 
-  // The Branch that is loaded now, and a token that stops being valid when the Board closes or switches.
-  function target(): { id: string; seq: number; token: number } | null {
-    return loaded ? { id: branchId, seq, token: gen } : null
+  // The Branch that is loaded now, and a token that stops being valid when the Board closes or switches. `asked` is
+  // for `confirm`: what is known now, before a request is sent.
+  function target(): { id: string; seq: number; token: number; asked: Asked } | null {
+    return loaded ? { id: branchId, seq, token: gen, asked: ask() } : null
   }
 
-  // Changes the server confirmed by another route (a Restore answered over HTTP). `seq` is the head after them.
-  function confirm(token: number, endSeq: number, changes: Change[]) {
-    if (token === gen && loaded) onChanges({ seq: endSeq, changes })
+  // Changes the server confirmed by another route (a Restore answered over HTTP). `endSeq` is the head after them;
+  // `asked` is `target()`'s from before the request was sent (left out when the Board was not open then). False when
+  // they were left aside: the Board is another one, or a loss was noticed since, so the server that made them may be
+  // gone; if it is not, the socket brings them.
+  function confirm(token: number, endSeq: number, changes: Change[], asked: Asked = { told: 0, losses }): boolean {
+    if (token !== gen || !loaded) return false
+    const res = takeAnswer(asked, endSeq, changes)
+    if (res === 'unsure') return false
+    if (res === 'applied') caughtUp()
+    else if (res !== 'stale') void recovery.soon()
+    rebuild()
+    return true
   }
 
   function checkpoints(token: number, list: readonly Checkpoint[], full: boolean) {
     if (token === gen && loaded) noteCheckpoints(list, full)
+  }
+
+  // Something else of the open Branch to fetch again (History's Checkpoints after a reconnect, its Changes after a
+  // loss): tried until it succeeds, and `status` says so. `fetchAgain` rejects when it failed; the same function is
+  // owed once.
+  function alsoFetch(token: number, fetchAgain: () => Promise<void>) {
+    if (token === gen && loaded) owe(fetchAgain)
   }
 
   function listen(fn: (e: SyncEvent) => void): () => void {
@@ -868,7 +1152,7 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     findSource,
     startEditing,
     stopEditing,
-    internal: { target, confirm, checkpoints, listen, watch, observe, entities },
+    internal: { target, confirm, checkpoints, owe: alsoFetch, listen, watch, observe, entities },
   }
 }
 

@@ -6,7 +6,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use common::*;
 use infall_server::auth::token_hash;
-use infall_server::store::MemoryStore;
+use infall_server::store::{MemoryStore, SqliteStore};
 use infall_server::{AccountError, create_admin, reset_password};
 use serde_json::json;
 
@@ -381,4 +381,43 @@ async fn every_response_carries_the_security_headers() {
             .unwrap()
             .contains("frame-ancestors 'none'")
     );
+}
+
+/// Sessions and access tokens are read on another connection than they are written on.
+#[tokio::test]
+async fn on_disk_a_session_and_a_token_end_at_once_with_the_sign_out_or_the_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&dir.path().join("team.db")).unwrap();
+    let app = TestApp::with_store(Arc::new(store));
+    let admin = app.admin().await;
+    let bea = app.join(&admin, "bea@example.org", "member", None).await;
+    let token = app.access_token(&bea, "tools").await;
+    let me = app.get("/api/me", Some(&bea)).await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.text);
+
+    // Signed out: the old cookie is worth nothing, a new sign-in is.
+    let res = app.post("/api/auth/logout", Some(&bea), json!({})).await;
+    assert!(res.status.is_success(), "{}", res.text);
+    let old = app.get("/api/me", Some(&bea)).await;
+    assert_eq!(old.status, StatusCode::UNAUTHORIZED);
+    let bea = app.login("bea@example.org", PASSWORD).await.cookie();
+    assert_eq!(app.get("/api/me", Some(&bea)).await.status, StatusCode::OK);
+    let list = json!({});
+    assert_eq!(
+        app.rpc(&token, "tools/list", list.clone()).await.status,
+        StatusCode::OK
+    );
+
+    // Removed: neither the cookie nor the token.
+    let id = me.body["member"]["id"].as_str().unwrap();
+    let res = app
+        .delete(&format!("/api/members/{id}"), Some(&admin))
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+    let old = app.get("/api/me", Some(&bea)).await;
+    assert_eq!(old.status, StatusCode::UNAUTHORIZED);
+    let old = app.rpc(&token, "tools/list", list).await;
+    assert_eq!(old.status, StatusCode::UNAUTHORIZED);
+    let members = app.get("/api/members", Some(&admin)).await.body;
+    assert_eq!(members["members"].as_array().unwrap().len(), 1);
 }

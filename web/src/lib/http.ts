@@ -81,6 +81,25 @@ export const movedRefusals = {
   },
 }
 
+// ---- a request that may outlive the page ----
+
+/** Browsers refuse a `keepalive` request when the bodies of all of them together pass 64 KiB. */
+const KEEPALIVE_MAX = 60 * 1024
+let leaving = false
+
+/**
+ * A request made synchronously inside `send` asks the browser to finish it even if the page goes away meanwhile: for
+ * what is only sent as the window closes. One too large for that is sent as any other.
+ */
+export function whileLeaving<T>(send: () => T): T {
+  leaving = true
+  try {
+    return send()
+  } finally {
+    leaving = false
+  }
+}
+
 export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (method !== 'GET' && method !== 'HEAD') headers['X-Infall-Request'] = '1'
@@ -89,10 +108,11 @@ export async function request<T>(method: string, path: string, body?: unknown): 
     headers['Content-Type'] = 'application/json'
     payload = JSON.stringify(body)
   }
+  const keepalive = leaving && new TextEncoder().encode(payload ?? '').length <= KEEPALIVE_MAX
   let raw = ''
   let res: Response
   try {
-    res = await fetch(path, { method, headers, body: payload, credentials: 'same-origin' })
+    res = await fetch(path, { method, headers, body: payload, credentials: 'same-origin', ...(keepalive && { keepalive }) })
     raw = await res.text()
   } catch {
     throw networkError()

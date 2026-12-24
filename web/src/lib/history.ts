@@ -175,6 +175,10 @@ export function createHistory(boardSync: BoardSync) {
       return
     }
     if (status !== 'ready') return
+    if (e.type === 'rewound') {
+      startOver() // Changes and Checkpoints told of here are gone
+      return
+    }
     if (e.type === 'checkpoint') {
       addCheckpoint(e.checkpoint)
     } else {
@@ -229,13 +233,38 @@ export function createHistory(boardSync: BoardSync) {
     if (buffer) return
     buffer = []
     const g = gen
-    load(g).catch((e: unknown) => fail(g, e))
+    load(g).catch((e: unknown) => {
+      if (g === gen && status === 'ready' && buffer?.some((x) => x.type === 'rewound')) startOver()
+      else fail(g, e)
+    })
   }
 
-  // After a reconnect: `checkpoint` frames sent while the socket was down are not repeated.
-  async function refreshCheckpoints(g: number): Promise<void> {
+  // After the server lost Changes, what is shown here is wrong and nothing can be added to it: everything is loaded
+  // again as part of the Board layer's recovery, until it succeeds. The non-null buffer keeps new events off it.
+  function startOver() {
+    buffer = []
+    boardSync.internal.owe(token, reload)
+  }
+
+  async function reload(): Promise<void> {
+    if (status !== 'ready' || !buffer) return // closed or loaded since
+    const g = gen
+    buffer = [] // the answers hold what was told of before they were asked for
+    try {
+      await load(g)
+    } catch (e) {
+      if (!(e instanceof ApiError && e.code === 'not_found')) throw e
+      fail(g, e) // the Branch is gone
+    }
+  }
+
+  // After a reconnect: `checkpoint` frames sent while the socket was down are not repeated. Part of the Board layer's
+  // recovery (`owe`), so a failure is tried again. A load that is running brings them itself.
+  async function refreshCheckpoints(): Promise<void> {
+    if (status !== 'ready' || buffer) return
+    const g = gen
     const cps = await request<{ checkpoints: Checkpoint[] }>('GET', `${path()}/checkpoints`)
-    if (g !== gen || status !== 'ready') return
+    if (g !== gen || status !== 'ready' || buffer) return
     cps.checkpoints.forEach(addCheckpoint)
     boardSync.internal.checkpoints(token, checkpoints, true)
     publish()
@@ -250,7 +279,7 @@ export function createHistory(boardSync: BoardSync) {
       return
     }
     if (snapshot.status === 'live' && boardStatus === 'reconnecting' && status === 'ready') {
-      void refreshCheckpoints(gen).catch(() => {})
+      boardSync.internal.owe(token, refreshCheckpoints)
     }
     boardStatus = snapshot.status
     publish() // keeps `branch` current
@@ -323,7 +352,7 @@ export function createHistory(boardSync: BoardSync) {
     const r = await request<ChangesResponse>('POST', `/api/branches/${encodeURIComponent(t.id)}/restore`, {
       to_seq: toSeq,
     })
-    boardSync.internal.confirm(t.token, r.seq, r.changes) // the socket frame for them is then stale
+    boardSync.internal.confirm(t.token, r.seq, r.changes, t.asked) // the socket frame for them is then stale
   }
 
   return { store, open, close, preview: setPreview, createCheckpoint, restore }

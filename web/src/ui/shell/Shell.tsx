@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { board, branches, members, useWorkspace, workspace } from '../../lib'
 import type { Member } from '../../lib'
 import { AiSidebar } from '../ai'
+import { ToastEverywhere } from '../board/Toast'
 import { BoardView } from '../board'
 import { sidePanelsFit } from '../board/geometry'
 import { suggestionsPanel, useAiPanel, usePagePanel, useSuggestionsPanel } from '../bridge'
@@ -58,9 +59,12 @@ export function Shell({ member, route }: { member: Member; route: Route }) {
   // M18: an empty Team server greets its Admin (team-move.md, decision 4); kept up after an import to show the answer.
   const holding = useFirstScreen((s) => s.holding)
   const imported = useFirstScreen((s) => s.imported === true)
+  // A file on its way in, or one whose fate is not known yet: the move is not "not brought in".
+  const bringing = useFirstScreen((s) => s.bringing !== undefined && ['sending', 'checking', 'unknown'].includes(s.bringing.stage.kind))
   const firstScreen = member.role === 'admin' && !local && (ws.empty === true || holding) && view === 'board'
-  // A move the desktop app holds for this server that only the empty server's first screen could take.
-  const pendingMove = usePendingMove(ws.status === 'ready' && !local && !firstScreen)
+  // A move the desktop app holds for this server that only the empty server's first screen could take. An Admin of a
+  // server known to be empty has that screen (on the Board), so no bar; and on an empty server nothing arrived.
+  const pendingMove = usePendingMove(ws.status === 'ready' && !local && !firstScreen && !bringing && !(ws.empty === true && member.role === 'admin'))
   const bar = moved || pendingMove !== null
 
   // What kind of Workspace this is: asked once per session; until it answers, it reads as a Team Workspace.
@@ -170,12 +174,13 @@ export function Shell({ member, route }: { member: Member; route: Route }) {
       <main className={bar ? 'q-work has-bar' : 'q-work'} ref={work}>
         {bar ? (
           <>
-            {moved ? <MovedBar /> : <PendingMoveBar name={pendingMove!} admin={member.role === 'admin'} />}
+            {moved ? <MovedBar /> : <PendingMoveBar move={ws.empty === true ? { ...pendingMove!, sent: false } : pendingMove!} admin={member.role === 'admin'} />}
             <div className="q-work__body">{content}</div>
           </>
         ) : (
           content
         )}
+        <ToastEverywhere />
       </main>
       {aiOpen && <AiSidebar branch={branch} />}
       {/* Undo / Redo keys and the desktop Edit menu's bridge (docs/specs/undo.md): once, for the whole window. */}

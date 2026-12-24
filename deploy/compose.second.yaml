@@ -14,6 +14,8 @@ services:
     environment:
       INFALL_PUBLIC_ORIGIN: ${INFALL_SECOND_PUBLIC_ORIGIN:-https://${INFALL_SECOND_DOMAIN:?set INFALL_SECOND_DOMAIN in .env}}
       INFALL_SECRET_KEY: ${INFALL_SECOND_SECRET_KEY:-}
+      # The server "restore" must find stopped before it replaces this data.
+      INFALL_SERVER_HOST: server2
     volumes: !override
       - data2:/data
 
@@ -24,6 +26,8 @@ services:
     depends_on: !override
       server2:
         condition: service_healthy
+    environment:
+      INFALL_SERVER_HOST: server2
     volumes: !override
       - data2:/data
       - backups2:/backups

@@ -1,10 +1,15 @@
-import { useLayoutEffect, useRef } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
+import { keyboardTaken } from '../board/focus'
+import { typedIn } from '../board/typedIn'
+import { UNSENT_MESSAGE, offerUnsent } from '../board/useBoardActions'
 
 export type DraftResult = {
   /** false when the person pressed Esc. */
   commit: boolean
   text: string
+  /** false when the text is what the editor opened with. Words put back after a failure count as typed. */
+  typed: boolean
   /** Finished from the keyboard (Enter / Esc) rather than by leaving the field. */
   keyboard: boolean
 }
@@ -20,6 +25,10 @@ type Props = {
   placeholder?: string
   describedBy?: string
   onFinish: (result: DraftResult) => void
+  /** What could not be saved: the editor opens with it, and takes the keyboard only if nothing in particular has it. */
+  draft?: string
+  /** The editor went away without finishing, holding words that differ from `initial`. */
+  onAbandon?: (text: string) => void
 }
 
 function grow(el: HTMLTextAreaElement) {
@@ -33,9 +42,15 @@ function grow(el: HTMLTextAreaElement) {
  * text never overwrite what is being typed. Blur or the confirm key finishes, Esc cancels. If it
  * unmounts because the thing was removed elsewhere, nothing is reported.
  */
-export function DraftArea({ initial, label, confirm, selectAll, className, placeholder, describedBy, onFinish }: Props) {
+export function DraftArea({ initial, label, confirm, selectAll, className, placeholder, describedBy, onFinish, draft, onAbandon }: Props) {
   const ref = useRef<HTMLTextAreaElement>(null)
   const finished = useRef(false)
+  const [start] = useState({ initial, restored: draft !== undefined })
+  const isTyped = (text: string) => start.restored || typedIn(text, start.initial)
+  const latest = useRef({ initial, onAbandon })
+  useLayoutEffect(() => {
+    latest.current = { initial, onAbandon }
+  })
 
   useLayoutEffect(() => {
     // StrictMode runs this effect twice in development (mount, simulated unmount, mount). The
@@ -45,19 +60,28 @@ export function DraftArea({ initial, label, confirm, selectAll, className, place
     const el = ref.current
     if (el) {
       grow(el)
-      el.focus({ preventScroll: true })
-      if (selectAll) el.select()
-      else el.setSelectionRange(el.value.length, el.value.length)
+      if (!(start.restored && keyboardTaken(el))) {
+        el.focus({ preventScroll: true })
+        // Restored words are never selected: the next key must not replace them.
+        if (selectAll && !start.restored) el.select()
+        else el.setSelectionRange(el.value.length, el.value.length)
+      }
     }
     return () => {
+      const now = latest.current
+      const typed = el && (start.restored || typedIn(el.value, start.initial)) && typedIn(el.value, now.initial)
+      if (!finished.current && typed) now.onAbandon?.(el.value)
       finished.current = true
     }
-  }, [selectAll])
+  }, [selectAll, start])
 
   const finish = (commit: boolean, keyboard: boolean) => {
     if (finished.current) return
     finished.current = true
-    onFinish({ commit, text: ref.current?.value ?? initial, keyboard })
+    const text = ref.current?.value ?? initial
+    // Esc in words that could not be saved: nothing else holds them.
+    if (!commit && start.restored && typedIn(text, initial)) offerUnsent(text, () => UNSENT_MESSAGE)
+    onFinish({ commit, text, typed: isTyped(text), keyboard })
   }
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -75,7 +99,7 @@ export function DraftArea({ initial, label, confirm, selectAll, className, place
     <textarea
       ref={ref}
       className={className}
-      defaultValue={initial}
+      defaultValue={draft ?? initial}
       aria-label={label}
       aria-describedby={describedBy}
       placeholder={placeholder}

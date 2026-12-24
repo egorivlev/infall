@@ -926,7 +926,7 @@ impl Connection {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use infall_core::{EntityId, EntityKind, Fields, Op, Value as FieldValue, Workspace};
@@ -940,7 +940,8 @@ mod tests {
     use crate::store::{MemberRecord, MemoryStore};
     use crate::tokens::RateLimit;
 
-    fn state() -> (Shared, BranchId) {
+    /// Shared state over an empty `MemoryStore`, and its `main`.
+    pub(crate) fn state() -> (Shared, BranchId) {
         let (workspace, main) = Workspace::new();
         let st = Arc::new(AppState {
             config: Config::for_tests("."),
@@ -951,11 +952,13 @@ mod tests {
             tool_rate: RateLimit::default(),
             lookup_rate: RateLimit::default(),
             pdf_fetch_rate: RateLimit::default(),
+            searching: crate::files::SearchTurns::default(),
             ai: crate::ai::AiState::new().unwrap(),
             clock: Clock::manual(0),
             hashing: Semaphore::new(1),
             dummy_hash: String::new(),
             shutdown: Arc::new(watch::Sender::new(false)),
+            under_way: Arc::default(),
             local: None,
         });
         (st, main)

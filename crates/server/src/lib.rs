@@ -30,7 +30,7 @@ pub mod tokens;
 pub mod tools;
 pub mod transfer;
 
-use std::future::{Future, IntoFuture};
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -85,12 +85,15 @@ pub enum StartError {
     Other(String),
 }
 
-/// Lets `serve` tell live connections to close.
-pub struct Shutdown(Arc<watch::Sender<bool>>);
+/// Lets `serve` tell live connections to close, and know when no write is under way.
+pub struct Shutdown {
+    closing: Arc<watch::Sender<bool>>,
+    under_way: Arc<watch::Sender<usize>>,
+}
 
 impl Shutdown {
     pub fn trigger(&self) {
-        let _ = self.0.send(true);
+        let _ = self.closing.send(true);
     }
 }
 
@@ -128,7 +131,10 @@ pub(crate) fn assemble(
     };
     let dummy = new_token().map_err(StartError::Other)?;
     let dummy_hash = hash_password(&dummy).map_err(StartError::Other)?;
-    let shutdown = Arc::new(watch::Sender::new(false));
+    let shutdown = Shutdown {
+        closing: Arc::new(watch::Sender::new(false)),
+        under_way: Arc::default(),
+    };
     let state = Arc::new(AppState {
         config,
         store,
@@ -138,18 +144,20 @@ pub(crate) fn assemble(
         tool_rate: tokens::RateLimit::default(),
         lookup_rate: tokens::RateLimit::new(sources::LOOKUPS_PER_MINUTE),
         pdf_fetch_rate: tokens::RateLimit::new(files::FETCHES_PER_MINUTE),
+        searching: files::SearchTurns::default(),
         ai: ai::AiState::new().map_err(StartError::Other)?,
         clock,
         hashing: Semaphore::new(4),
         dummy_hash,
-        shutdown: shutdown.clone(),
+        shutdown: shutdown.closing.clone(),
+        under_way: shutdown.under_way.clone(),
         local,
     });
-    Ok((app::router(state), Shutdown(shutdown)))
+    Ok((app::router(state), shutdown))
 }
 
 /// Serves `app` on `listener` until `stop` finishes, then tells live connections to close
-/// and lets in-flight requests finish for at most `grace`.
+/// and lets in-flight requests, and writes whose client has gone, finish for at most `grace`.
 pub async fn serve_until(
     listener: tokio::net::TcpListener,
     app: Router,
@@ -158,12 +166,19 @@ pub async fn serve_until(
     grace: Duration,
 ) -> Result<(), String> {
     let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut under_way = shutdown.under_way.subscribe();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         stop.await;
         shutdown.trigger();
         let _ = stopped_tx.send(());
     });
-    let server = server.into_future();
+    let server = async {
+        let result = server.await;
+        // Every connection is closed, so nothing new begins. Part of the server's future,
+        // because it may be here before the stop is seen below.
+        let _ = under_way.wait_for(|n| *n == 0).await;
+        result
+    };
     tokio::pin!(server);
     tokio::select! {
         result = &mut server => return result.map_err(|e| format!("server error: {e}")),

@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,10 +13,13 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use common::{ORIGIN, Res, START, TestApp, create, new_id};
+use common::gated::{Gate, GatedStore, eventually};
+use common::{ORIGIN, Res, START, TestApp, create, create_card, new_id};
+use http_body_util::BodyExt;
 use infall_server::files::{FETCHES_PER_MINUTE, MAX_SEARCH_RESULTS, hash_of};
 use infall_server::store::{CHUNK_BYTES, MemoryStore, SqliteStore, Store};
 use serde_json::{Value, json};
+use tower::ServiceExt;
 
 /// A small PDF-looking file: the server checks only that it starts as a PDF.
 fn pdf(body: &str) -> Vec<u8> {
@@ -89,8 +93,6 @@ async fn get_bytes(
     cookie: &str,
     extra: &[(&str, &str)],
 ) -> (Res, Vec<u8>) {
-    use http_body_util::BodyExt;
-    use tower::ServiceExt;
     let mut b = Request::builder()
         .method(Method::GET)
         .uri(path)
@@ -314,6 +316,11 @@ async fn a_pdf_is_read_whole_or_by_range_with_strict_headers() {
     .await;
     assert_eq!(res.status, StatusCode::NOT_MODIFIED);
     assert!(got.is_empty());
+    // And the copy it has may still be kept.
+    assert_eq!(
+        header_of(&res, "cache-control"),
+        "private, max-age=31536000, immutable"
+    );
 
     // A hash nothing was stored under, and a path that is no hash.
     let unknown = hash_of(b"never stored");
@@ -717,6 +724,155 @@ async fn search_finds_words_in_the_text_of_pdfs() {
         let res = app.get("/api/search/pdf?q=needle", Some(&admin)).await;
         assert_eq!(res.body.as_array().unwrap().len(), MAX_SEARCH_RESULTS);
     }
+}
+
+#[tokio::test]
+async fn a_search_holds_up_no_other_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("team.db");
+    let store = GatedStore::open(&db);
+    let pages = store.pages.clone();
+    let app = TestApp::with_config(Arc::new(store), |c| c.db = db);
+    let admin = app.admin().await;
+    let bea = app.join(&admin, "bea@example.org", "member", None).await;
+    let main = app.main_branch(&admin).await;
+    let paper = pdf("paper");
+    let hash = upload(&app, &admin, paper.clone()).await;
+    let text = format!("/api/files/pdf/{hash}/text");
+    let words = json!({ "pages": ["Nothing.", "Surface code."] });
+    app.put(&text, Some(&admin), words).await;
+
+    // The search stands at the first page for as long as the others need.
+    pages.close();
+    let search = Request::get("/api/search/pdf?q=surface")
+        .header(header::COOKIE, &admin)
+        .body(Body::empty())
+        .unwrap();
+    let searching = tokio::spawn(app.router.clone().oneshot(search));
+    pages.until("the search begins", |s| s.waiting == 1).await;
+    for who in [&bea, &admin] {
+        let res = app.get("/api/me", Some(who)).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+        app.ops(who, &main, json!([create_card(&new_id(), "A")]))
+            .await;
+        let res = app.get("/api/todos", Some(who)).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+        let path = format!("/api/files/pdf/{hash}");
+        assert_eq!(get_bytes(&app, &path, who, &[]).await.1, paper);
+        upload(&app, who, pdf(who)).await;
+    }
+    let waiting = pages.state().waiting;
+    assert_eq!(waiting, 1, "the others were answered after the search");
+    pages.open();
+    let res = searching.await.unwrap().unwrap();
+    let hits = res.into_body().collect().await.unwrap().to_bytes();
+    let hits: Value = serde_json::from_slice(&hits).unwrap();
+    assert_eq!(hits[0]["page"], 2);
+}
+
+/// A Team Workspace on disk with one PDF that has text, whose searches stop at a gate.
+struct Library {
+    app: TestApp,
+    admin: String,
+    pages: Arc<Gate>,
+    searches: Arc<AtomicUsize>,
+    _dir: tempfile::TempDir,
+}
+
+impl Library {
+    async fn new() -> Library {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("team.db");
+        let store = GatedStore::open(&db);
+        let (pages, searches) = (store.pages.clone(), store.searches.clone());
+        let app = TestApp::with_config(Arc::new(store), |c| c.db = db);
+        let admin = app.admin().await;
+        let hash = upload(&app, &admin, pdf("paper")).await;
+        let words = json!({ "pages": ["Surface code."] });
+        app.put(&format!("/api/files/pdf/{hash}/text"), Some(&admin), words)
+            .await;
+        Library {
+            app,
+            admin,
+            pages,
+            searches,
+            _dir: dir,
+        }
+    }
+
+    /// Sends a search; its status when it is answered.
+    fn search(&self, cookie: &str) -> tokio::task::JoinHandle<StatusCode> {
+        let req = Request::get("/api/search/pdf?q=surface")
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap();
+        let answer = self.app.router.clone().oneshot(req);
+        tokio::spawn(async move { answer.await.unwrap().status() })
+    }
+
+    async fn begun(&self, n: usize) {
+        eventually("the searches begin", || {
+            self.searches.load(Ordering::SeqCst) == n
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn one_search_of_a_person_is_made_at_a_time() {
+    let l = Library::new().await;
+    let bea = l
+        .app
+        .join(&l.admin, "bea@example.org", "member", None)
+        .await;
+    l.pages.close();
+    let first = l.search(&bea);
+    l.begun(1).await;
+    // Her next one does not even reach the store, however long one waits for it ...
+    let next = l.search(&bea);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(l.searches.load(Ordering::SeqCst), 1);
+    // ... and someone else's does.
+    let other = l.search(&l.admin);
+    l.begun(2).await;
+    l.pages.open();
+    for search in [first, next, other] {
+        assert_eq!(search.await.unwrap(), StatusCode::OK);
+    }
+    assert_eq!(l.searches.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_search_that_waited_is_refused_when_its_person_is_gone_meanwhile() {
+    let l = Library::new().await;
+    let until = START + 1000;
+    let bea = l
+        .app
+        .join(&l.admin, "bea@example.org", "member", None)
+        .await;
+    let gus = l
+        .app
+        .join(&l.admin, "gus@example.org", "guest", Some(until))
+        .await;
+    let id = l.app.get("/api/me", Some(&bea)).await.body["member"]["id"].clone();
+    l.pages.close();
+    let first = [l.search(&bea), l.search(&gus)];
+    l.begun(2).await;
+    let next = [l.search(&bea), l.search(&gus)];
+    // Both are past the look at their session, and wait for their turn.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let path = format!("/api/members/{}", id.as_str().unwrap());
+    let res = l.app.delete(&path, Some(&l.admin)).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+    l.app.clock.advance(2000);
+    l.pages.open();
+    for search in first {
+        assert_eq!(search.await.unwrap(), StatusCode::OK);
+    }
+    for search in next {
+        assert_eq!(search.await.unwrap(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(l.searches.load(Ordering::SeqCst), 2);
 }
 
 // ---------------------------------------------------------------- arXiv

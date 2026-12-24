@@ -4,6 +4,7 @@
 //! cargo run --release -p infall-server --example big_workspace -- generate --out big.db --file big.infall
 //! cargo run --release -p infall-server --example big_workspace -- serve --db big.db --web web/dist
 //! cargo run --release -p infall-server --example big_workspace -- measure --db big.db --web web/dist
+//! cargo run --release -p infall-server --example big_workspace -- library --scratch some/empty/folder
 //! ```
 
 use std::path::PathBuf;
@@ -11,6 +12,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use infall_core::BranchId;
 use infall_server::local::{LocalOptions, Preset, export_workspace, start_local};
+use infall_server::scale::library::{Library, measure_library};
 use infall_server::scale::{Size, generate, measure};
 use infall_server::store::{SqliteStore, Store};
 
@@ -69,6 +71,21 @@ enum Command {
         scratch: Option<PathBuf>,
         #[arg(long, default_value_t = 20)]
         edits: usize,
+    },
+    /// Times small requests while PDFs are searched, stored and read, in a new Workspace
+    /// with a library of them.
+    Library {
+        /// Where the Workspace is made; removed again.
+        #[arg(long)]
+        scratch: PathBuf,
+        #[arg(long, default_value_t = 300)]
+        files: usize,
+        #[arg(long, default_value_t = 30)]
+        pages: usize,
+        #[arg(long, default_value_t = 1000)]
+        file_kb: usize,
+        #[arg(long, default_value_t = 100)]
+        large_mb: usize,
     },
 }
 
@@ -145,6 +162,25 @@ async fn main() -> Result<(), String> {
             profile(&db)?;
             let m = measure(&db, &web, &scratch, open, edits).await?;
             println!("{m:#?}");
+        }
+        Command::Library {
+            scratch,
+            files,
+            pages,
+            file_kb,
+            large_mb,
+        } => {
+            let library = Library {
+                files,
+                pages,
+                file_bytes: file_kb * 1024,
+                large_bytes: large_mb * 1024 * 1024,
+            };
+            let dir = scratch.join("big_workspace_library");
+            std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let measured = measure_library(&library, &dir, &dir).await;
+            std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+            println!("{:#?}", measured?);
         }
     }
     Ok(())

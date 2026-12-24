@@ -2,10 +2,10 @@ import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo
 import type { KeyboardEvent, MouseEvent } from 'react'
 import { newId, ops, orderBetween } from '../../lib'
 import type { BlockVM } from '../../lib'
-import { useBoardActions } from '../board/useBoardActions'
+import { UNSENT_MESSAGE, lockedMessage, offerUnsent, useBoardActions } from '../board/useBoardActions'
 import { AddSlot } from './AddSlot'
 import { BlockTools } from './BlockTools'
-import type { AddBlock, BlockHandlers, VisualResult } from './BlockTools'
+import type { AddBlock, BlockHandlers, Draft, VisualResult } from './BlockTools'
 import { DraftArea } from './DraftArea'
 import type { DraftResult } from './DraftArea'
 import { editLock } from './lock'
@@ -13,6 +13,9 @@ import { MarkdownView } from './MarkdownView'
 import { PinFoot, PinHead } from './Pinned'
 import { RunBlock } from './runs/RunBlock'
 import { VisualBlock } from './visuals/VisualBlock'
+
+/** The words of a draft, to offer for copying. */
+const draftText = (d: Draft): string => [d.title, d.source, d.env, d.lang].filter(Boolean).join('\n\n')
 
 type BlockProps = {
   block: BlockVM
@@ -22,6 +25,8 @@ type BlockProps = {
   editing: boolean
   canEdit: boolean
   handlers: BlockHandlers
+  /** Words that could not be saved: the open editor starts with them. */
+  draft?: Draft
 }
 
 /**
@@ -29,7 +34,7 @@ type BlockProps = {
  * around the same Markdown — and is edited, moved and deleted like any other. Memoised: `block` keeps its identity until it changes and every other prop is a
  * primitive or stable, so typing in (or committing) one Block never re-renders the others.
  */
-const Block = memo(function Block({ block, index, last, editing, canEdit, handlers }: BlockProps) {
+const Block = memo(function Block({ block, index, last, editing, canEdit, handlers, draft }: BlockProps) {
   const { id, text, ai } = block
   const hintId = useId()
   const viewRef = useRef<HTMLDivElement>(null)
@@ -48,6 +53,8 @@ const Block = memo(function Block({ block, index, last, editing, canEdit, handle
       <>
         <DraftArea
           initial={text}
+          draft={draft?.source}
+          onAbandon={(source) => handlers.abandon(id, { source })}
           label={`Block ${n}, Markdown`}
           confirm="mod-enter"
           className="qp-block__editor"
@@ -141,6 +148,7 @@ const Block = memo(function Block({ block, index, last, editing, canEdit, handle
 })
 
 const NONE: ReadonlySet<string> = new Set()
+const NO_DRAFTS: ReadonlyMap<string, Draft> = new Map()
 
 type Props = {
   cardId: string
@@ -150,18 +158,28 @@ type Props = {
   readOnly?: boolean
   /** The open Branch, for Runs: an execution belongs to the Branch it was started on. */
   branchId?: string
+  /** What to say of typed words when the Page turns read-only under an editor. */
+  locked?: string
 }
 
 /** The Blocks of a Page, in order, with their editors. Holds the soft lock while any editor is open. */
-export function Blocks({ cardId, blocks, canEdit, readOnly = !canEdit, branchId }: Props) {
+export function Blocks({ cardId, blocks, canEdit, readOnly = !canEdit, branchId, locked = lockedMessage() }: Props) {
   const actions = useBoardActions()
   const rootRef = useRef<HTMLDivElement>(null)
   const endRef = useRef<HTMLButtonElement>(null)
   const [editing, setEditing] = useState<ReadonlySet<string>>(NONE)
-  const latest = useRef({ blocks, cardId })
+  const [drafts, setDrafts] = useState(NO_DRAFTS)
+  const latest = useRef({ blocks, cardId, canEdit, editing, locked })
   useLayoutEffect(() => {
-    latest.current = { blocks, cardId }
+    latest.current = { blocks, cardId, canEdit, editing, locked }
   })
+  const mounted = useRef(true)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
 
   // Editors whose Block is gone (removed elsewhere), or all of them once the Page turns
   // read-only, are forgotten — otherwise a Block brought back later would reopen by itself.
@@ -197,8 +215,56 @@ export function Blocks({ cardId, blocks, canEdit, readOnly = !canEdit, branchId 
     ;(same ?? other)?.focus({ preventScroll: true })
   }, [blocks])
 
-  const edit = useCallback((id: string) => {
-    setEditing((s) => (s.has(id) ? s : new Set(s).add(id)))
+  const forget = useCallback((id: string) => {
+    setDrafts((m) => {
+      if (!m.has(id)) return m
+      const next = new Map(m)
+      next.delete(id)
+      return next
+    })
+  }, [])
+
+  const edit = useCallback(
+    (id: string) => {
+      forget(id)
+      setEditing((s) => (s.has(id) ? s : new Set(s).add(id)))
+    },
+    [forget],
+  )
+
+  // What could not be saved, with the way back into its editor: unless the Block is gone, locked or being edited again.
+  const typed = useCallback((id: string, draft: Draft) => {
+    const card = latest.current.cardId
+    return {
+      field: `block:${id}`,
+      text: draftText(draft),
+      restore: () => {
+        const now = latest.current
+        if (!mounted.current || now.cardId !== card || !now.canEdit || now.editing.has(id) || !now.blocks.some((b) => b.id === id)) return false
+        setDrafts((m) => new Map(m).set(id, draft))
+        setEditing((s) => new Set(s).add(id))
+        return true
+      },
+    }
+  }, [])
+
+  // An editor went away unfinished: the Page turned read-only under it, or the Block is gone.
+  const abandon = useCallback((id: string, draft: Draft) => {
+    const card = latest.current.cardId // still the editor's: the screen has not caught up yet
+    offerUnsent(draftText(draft), () => {
+      const now = latest.current
+      if (now.cardId === card && !now.canEdit) {
+        const block = now.blocks.find((b) => b.id === id)
+        const differs =
+          !block ||
+          (draft.title !== undefined && draft.title.trim() !== block.title) ||
+          (draft.source !== undefined && draft.source.trim() !== block.text.trim()) ||
+          (draft.env !== undefined && draft.env.trim() !== (block.run?.env ?? '')) ||
+          (draft.lang !== undefined && draft.lang.trim() !== (block.run?.lang ?? ''))
+        return differs ? now.locked : null
+      }
+      return document.querySelector(`[data-block="${CSS.escape(id)}"]`) ? null : UNSENT_MESSAGE
+    })
   }, [])
 
   const finish = useCallback(
@@ -209,6 +275,7 @@ export function Blocks({ cardId, blocks, canEdit, readOnly = !canEdit, branchId 
         next.delete(id)
         return next.size ? next : NONE
       })
+      forget(id)
       const block = latest.current.blocks.find((b) => b.id === id)
       if (!block) return
       const before = block.text
@@ -222,17 +289,17 @@ export function Blocks({ cardId, blocks, canEdit, readOnly = !canEdit, branchId 
         // An empty Block left empty is removed again — quietly: there is nothing to bring back (and no step).
         void actions.submit([ops.remove(id)], step)
         focusEnd()
-      } else if (!result.commit) {
-        // Esc: the text stays as it was.
+      } else if (!result.commit || !result.typed) {
+        // Esc, or nothing typed: the text stays as it is, also when someone else changed it meanwhile.
       } else if (text === '') {
         // Everything was deleted from a Block that had text: that removes the Block, with Undo.
         actions.removeWithUndo([{ id, kind: 'Block' }])
         focusEnd()
       } else if (text !== before) {
-        void actions.submit([ops.setBlockText(id, text)], step)
+        void actions.submit([ops.setBlockText(id, text)], step, typed(id, { source: result.text }))
       }
     },
-    [actions],
+    [actions, forget, typed],
   )
 
   const move = useCallback(
@@ -266,6 +333,7 @@ export function Blocks({ cardId, blocks, canEdit, readOnly = !canEdit, branchId 
         next.delete(id)
         return next.size ? next : NONE
       })
+      forget(id)
       const joins = fresh.current.delete(id)
       if (!result.commit || !latest.current.blocks.some((b) => b.id === id)) return
       const batch = []
@@ -274,9 +342,10 @@ export function Blocks({ cardId, blocks, canEdit, readOnly = !canEdit, branchId 
       // A Run's language and environment go in the same batch: one step of Undo with the rest of the edit.
       if (result.lang !== undefined) batch.push(ops.setRunLang(id, result.lang))
       if (result.env !== undefined) batch.push(ops.setRunEnv(id, result.env))
-      void actions.submit(batch, joins ? { join: `new:${id}` } : {})
+      const { title, source, lang, env } = result
+      void actions.submit(batch, joins ? { join: `new:${id}` } : {}, typed(id, { title, source, lang, env }))
     },
-    [actions],
+    [actions, forget, typed],
   )
 
   const addAt = useCallback<AddBlock>(
@@ -297,7 +366,10 @@ export function Blocks({ cardId, blocks, canEdit, readOnly = !canEdit, branchId 
     [actions],
   )
 
-  const handlers = useMemo<BlockHandlers>(() => ({ edit, finish, finishVisual, move, remove }), [edit, finish, finishVisual, move, remove])
+  const handlers = useMemo<BlockHandlers>(
+    () => ({ edit, finish, finishVisual, abandon, move, remove }),
+    [edit, finish, finishVisual, abandon, move, remove],
+  )
 
   if (blocks.length === 0) {
     return (
@@ -316,7 +388,7 @@ export function Blocks({ cardId, blocks, canEdit, readOnly = !canEdit, branchId 
             <AddSlot index={i} label={i === 0 ? 'Add block at the start' : `Add block before block ${i + 1}`} onAdd={addAt} />
           )}
           {b.type === 'visual' ? (
-            <VisualBlock block={b} index={i} last={i === blocks.length - 1} editing={open.has(b.id)} canEdit={canEdit} handlers={handlers} />
+            <VisualBlock block={b} index={i} last={i === blocks.length - 1} editing={open.has(b.id)} canEdit={canEdit} handlers={handlers} draft={drafts.get(b.id)} />
           ) : b.type === 'run' ? (
             <RunBlock
               block={b}
@@ -327,9 +399,10 @@ export function Blocks({ cardId, blocks, canEdit, readOnly = !canEdit, branchId 
               readOnly={readOnly}
               branchId={branchId}
               handlers={handlers}
+              draft={drafts.get(b.id)}
             />
           ) : (
-            <Block block={b} index={i} last={i === blocks.length - 1} editing={open.has(b.id)} canEdit={canEdit} handlers={handlers} />
+            <Block block={b} index={i} last={i === blocks.length - 1} editing={open.has(b.id)} canEdit={canEdit} handlers={handlers} draft={drafts.get(b.id)} />
           )}
         </Fragment>
       ))}

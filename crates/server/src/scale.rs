@@ -14,7 +14,10 @@
 //! and Merge batches) differ from run to run.
 //!
 //! `measure` starts a Local Workspace on such a database and times what the web UI asks
-//! of the server, over a real socket.
+//! of the server, over a real socket. `library` measures what others wait for while PDFs
+//! are searched, stored and read.
+
+pub mod library;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

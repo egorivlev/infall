@@ -15,6 +15,10 @@ use crate::error::ApiError;
 
 /// The Block field that holds what a Run captured.
 pub const RESULT_FIELD: &str = "result";
+/// The Block field that names the language of a Run's code.
+pub const LANG_FIELD: &str = "lang";
+/// The Block field that names the environment a Run asks for.
+const ENV_FIELD: &str = "env";
 /// The Block `type` of a Run.
 const RUN_TYPE: &str = "run";
 
@@ -57,6 +61,9 @@ pub fn is_env_name(s: &str) -> bool {
         && !s.chars().any(|c| c.is_control() || invisible(c))
 }
 
+/// The language of a Run, and of a result, that names none.
+pub const DEFAULT_LANG: &str = "python";
+
 /// Whether `s` is a language id: `^[a-z][a-z0-9_-]{0,23}$` (api.md §15, "Languages").
 pub fn is_lang(s: &str) -> bool {
     let mut chars = s.chars();
@@ -88,6 +95,8 @@ pub struct RunResult {
     /// Unix ms, when the execution ended.
     pub at: f64,
     pub code_sha256: String,
+    /// The language it was executed as; `DEFAULT_LANG` when the result names none.
+    pub lang: String,
     /// `None` when the execution was stopped or killed.
     pub exit: Option<i64>,
     pub stopped: bool,
@@ -280,20 +289,21 @@ pub fn parse(raw: &str) -> Result<RunResult, String> {
     if let Some(env) = map.get("env") {
         check_env(env)?;
     }
-    match map.get("lang") {
-        None => {}
-        Some(Value::String(l)) if is_lang(l) => {}
+    let lang = match map.get("lang") {
+        None => DEFAULT_LANG,
+        Some(Value::String(l)) if is_lang(l) => l,
         Some(_) => {
             return Err(
                 "In the result of a Run `lang` must be a language id such as \"julia\"."
                     .to_string(),
             );
         }
-    }
+    };
     Ok(RunResult {
         by: by.to_string(),
         at,
         code_sha256: code_sha256.to_string(),
+        lang: lang.to_string(),
         exit,
         stopped,
         output: output.to_string(),
@@ -352,11 +362,11 @@ fn lang_or_env(op: &Op) -> Vec<(&str, &FieldValue)> {
             kind: EntityKind::Block,
             fields,
             ..
-        } => ["lang", "env"]
+        } => [LANG_FIELD, ENV_FIELD]
             .into_iter()
             .filter_map(|f| fields.get(f).map(|v| (f, v)))
             .collect(),
-        Op::Set { field, value, .. } if field == "lang" || field == "env" => {
+        Op::Set { field, value, .. } if field == LANG_FIELD || field == ENV_FIELD => {
             vec![(field.as_str(), value)]
         }
         _ => Vec::new(),
@@ -364,25 +374,24 @@ fn lang_or_env(op: &Op) -> Vec<(&str, &FieldValue)> {
 }
 
 /// The shape of a Run Block's `lang` (a language id) and `env` (1–60 characters, one line).
-/// Null clears either; another type is left for the core to refuse.
+/// Null clears either; another type is left for the core to refuse. Fields that are not
+/// these pass.
+pub fn check_field(field: &str, value: &FieldValue) -> Result<(), String> {
+    match (field, value) {
+        (LANG_FIELD, FieldValue::Text(t)) if !is_lang(t) => {
+            Err("The `lang` of a Run must be a language id such as \"julia\".".to_string())
+        }
+        (ENV_FIELD, FieldValue::Text(t)) if !is_env_name(t) => Err(format!(
+            "The `env` of a Run must be 1 to {MAX_BLOCK_ENV_CHARS} characters on one line, with no space at either end."
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Checks every `lang` and `env` that `ops` write.
 fn check_block_fields(ops: &[Op]) -> Result<(), ApiError> {
     for (field, value) in ops.iter().flat_map(lang_or_env) {
-        let FieldValue::Text(t) = value else {
-            continue;
-        };
-        let ok = match field {
-            "lang" => is_lang(t),
-            _ => is_env_name(t),
-        };
-        if !ok {
-            return Err(ApiError::BadRequest(if field == "lang" {
-                "The `lang` of a Run must be a language id such as \"julia\".".to_string()
-            } else {
-                format!(
-                    "The `env` of a Run must be 1 to {MAX_BLOCK_ENV_CHARS} characters on one line, with no space at either end."
-                )
-            }));
-        }
+        check_field(field, value).map_err(ApiError::BadRequest)?;
     }
     Ok(())
 }
@@ -460,6 +469,7 @@ mod tests {
     fn the_smallest_result_is_read() {
         let r = parse(&valid().to_string()).unwrap();
         assert_eq!(r.by, "m");
+        assert_eq!(r.lang, "python");
         assert_eq!(r.exit, Some(0));
         assert!(!r.stopped && !r.output_truncated);
         assert_eq!(r.figures, 0);
@@ -489,7 +499,7 @@ mod tests {
         let mut r = valid();
         r["lang"] = json!("julia");
         r["env"] = json!({ "runtime": "julia version 1.11.2" });
-        assert!(parse(&r.to_string()).is_ok());
+        assert_eq!(parse(&r.to_string()).unwrap().lang, "julia");
         for bad in [json!("Julia"), json!(""), json!("j".repeat(25)), json!(1)] {
             r["lang"] = bad.clone();
             assert!(parse(&r.to_string()).is_err(), "{bad}");

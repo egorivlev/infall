@@ -434,7 +434,7 @@
   function moveHandover() {
     return call('move_handover', {}).then(function (handover) {
       if (!handover || typeof handover.name !== 'string' || typeof handover.size !== 'number') return null;
-      return { name: handover.name, size: handover.size };
+      return { name: handover.name, size: handover.size, sent: handover.sent === true };
     });
   }
 

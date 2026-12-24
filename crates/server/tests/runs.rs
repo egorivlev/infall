@@ -931,6 +931,86 @@ async fn taking_the_target_keeps_its_result_even_when_another_member_merges() {
     assert_eq!(res.status, StatusCode::OK, "{}", res.text);
 }
 
+/// Main and a new Branch that set `field` of the Run to different values since the fork, and
+/// the plan of bringing the Branch into main: one Conflict, whose key is returned with it.
+async fn set_on_both(w: &World, name: &str, field: &str) -> (Value, Value) {
+    let side = w.fork(name).await;
+    for (branch, value) in [(&w.main, "onmain"), (&side, "onside")] {
+        let value = text(&format!("{value}-{name}"));
+        w.app
+            .ops(&w.admin, branch, json!([set(&w.run, field, value)]))
+            .await;
+    }
+    let plan = plan(w, &side, &w.main).await;
+    let conflicts = plan["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{plan}");
+    (plan, json!({ "entity": w.run, "field": field }))
+}
+
+/// Applies `plan` with one decision, by the Admin.
+async fn decide(w: &World, plan: &Value, key: &Value, decision: Value) -> Res {
+    let body = json!({ "plan": plan, "decisions": [[key, decision]] });
+    w.app.post("/api/merges", Some(&w.admin), body).await
+}
+
+/// `field` of the Run on main.
+async fn on_main(w: &World, field: &str) -> Value {
+    let board = format!("/api/branches/{}/board", w.main);
+    let board = w.app.get(&board, Some(&w.admin)).await.body;
+    board["entities"][&w.run]["fields"][field].clone()
+}
+
+#[tokio::test]
+async fn a_conflict_on_a_language_is_decided_by_taking_a_side_never_by_hand() {
+    let w = world().await;
+    let (plan, key) = set_on_both(&w, "side", "lang").await;
+    // Whatever it is: a good id, no id, another type, or nothing.
+    let stored = w.app.workspace_bytes();
+    for custom in [
+        text("julia"),
+        text("Not an id"),
+        json!({ "Float": 1.0 }),
+        json!("Null"),
+    ] {
+        let res = decide(&w, &plan, &key, json!({ "Custom": custom })).await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.text);
+        assert_eq!(res.code(), "bad_decision", "{custom}");
+        assert_eq!(res.body["error"]["detail"], key);
+        assert_eq!(w.app.workspace_bytes(), stored);
+    }
+    let res = decide(&w, &plan, &key, json!("TakeSource")).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+    assert_eq!(on_main(&w, "lang").await, text("onside-side"));
+}
+
+#[tokio::test]
+async fn a_hand_written_environment_in_a_merge_has_the_shape_an_edit_must_have() {
+    let w = world().await;
+    let (plan, key) = set_on_both(&w, "side", "env").await;
+    let stored = w.app.workspace_bytes();
+    let ops = format!("/api/branches/{}/ops", w.main);
+    for bad in ["", " analysis", "two\nlines", "a\u{200B}b", &"e".repeat(61)] {
+        let merged = decide(&w, &plan, &key, json!({ "Custom": text(bad) })).await;
+        let edited = json!({ "ops": [set(&w.run, "env", text(bad))] });
+        let edited = w.app.post(&ops, Some(&w.admin), edited).await;
+        for res in [&merged, &edited] {
+            assert_eq!(res.status, StatusCode::BAD_REQUEST, "{bad:?}: {}", res.text);
+            assert_eq!(res.code(), "bad_request", "{bad:?}");
+        }
+        assert_eq!(merged.body, edited.body, "the same sentence");
+        assert_eq!(w.app.workspace_bytes(), stored);
+    }
+    // The shape of an ordinary edit, at its longest; and nothing, which clears it.
+    let long = "é".repeat(60);
+    let res = decide(&w, &plan, &key, json!({ "Custom": text(&long) })).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+    assert_eq!(on_main(&w, "env").await, text(&long));
+    let (plan, key) = set_on_both(&w, "again", "env").await;
+    let res = decide(&w, &plan, &key, json!({ "Custom": "Null" })).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+    assert_eq!(on_main(&w, "env").await, Value::Null);
+}
+
 // ---------------------------------------------------------------- the tools
 
 /// The `page` of the world's Card as `get_card` gives it.
@@ -1056,6 +1136,82 @@ async fn get_card_tells_a_model_about_a_run_without_its_figures() {
             "{tool}"
         );
     }
+}
+
+#[tokio::test]
+async fn get_card_gives_the_language_of_a_run_and_whether_it_changed_since() {
+    let w = world().await;
+    let token = w.app.access_token(&w.admin, "tools").await;
+    const SAME: &str = "The code has not changed since.";
+    const CHANGED: &str = "The code has changed since";
+    let write = async |ops: Value| {
+        w.app.ops(&w.admin, &w.main, ops).await;
+        page(&w, &token).await
+    };
+    let executed_as = |lang: Option<&str>| {
+        let mut r = result(&w.ada);
+        if let Some(lang) = lang {
+            r["lang"] = json!(lang);
+        }
+        set_result(&w.run, &r)
+    };
+    let lang = |value: Value| set(&w.run, "lang", value);
+    let block = |tag: &str, code: &str| format!("```{tag}\n{code}```");
+
+    // No language is Python, on the Run and in the result, and so is `python` said outright.
+    let p = write(json!([executed_as(None)])).await;
+    assert!(
+        p.contains(&block("python", CODE)) && p.contains(SAME),
+        "{p}"
+    );
+    let p = write(json!([executed_as(Some("python"))])).await;
+    assert!(
+        p.contains(&block("python", CODE)) && p.contains(SAME),
+        "{p}"
+    );
+    let p = write(json!([executed_as(None), lang(text("python"))])).await;
+    assert!(
+        p.contains(&block("python", CODE)) && p.contains(SAME),
+        "{p}"
+    );
+
+    // The same characters in another language are another program.
+    let p = write(json!([lang(text("julia"))])).await;
+    assert!(p.contains(&block("julia", CODE)), "{p}");
+    assert!(!p.contains("```python"), "{p}");
+    assert!(
+        p.contains(&format!(
+            "{CHANGED}: it was executed as python and is now julia"
+        )),
+        "{p}"
+    );
+    assert!(!p.contains(SAME), "{p}");
+
+    // Executed as what it is, it has not changed; then its code does, then both.
+    let p = write(json!([executed_as(Some("julia"))])).await;
+    assert!(p.contains(&block("julia", CODE)) && p.contains(SAME), "{p}");
+    let p = write(json!([set(&w.run, "text", text("println(1)\n"))])).await;
+    assert!(p.contains(&block("julia", "println(1)\n")), "{p}");
+    assert!(p.contains(&format!("{CHANGED}, so")), "{p}");
+    let p = write(json!([lang(json!("Null"))])).await;
+    assert!(p.contains(&block("python", "println(1)\n")), "{p}");
+    assert!(
+        p.contains(&format!(
+            "{CHANGED}: it was executed as julia and is now python"
+        )),
+        "{p}"
+    );
+
+    // The environment is only a record: another one is not other code.
+    let mut r = result(&w.ada);
+    r["env"]["name"] = json!("analysis");
+    let p = write(json!([
+        set(&w.run, "text", text(CODE)),
+        set(&w.run, "env", text("plotting")),
+        set_result(&w.run, &r)
+    ]))
+    .await;
+    assert!(p.contains(SAME), "{p}");
 }
 
 #[tokio::test]

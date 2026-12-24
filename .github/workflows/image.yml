@@ -1,7 +1,10 @@
 # The Team server image (root Dockerfile; deploy/README.md), for amd64 and arm64.
 #
-#   tag v*         build both, push them, then one multi-arch tag <version> (and "latest")
-#   pull request   build both, push nothing (does the Dockerfile still build?)
+#   tag v*         build both, push them, then one multi-arch tag <version>; nothing unless
+#                  the code and CHANGELOG.md name that version. "latest" moves later, when the
+#                  release is published (image-latest.yml)
+#   pull request   build both, push nothing (does the Dockerfile still build?); the amd64 one
+#                  is also started and put through scripts/smoke-image.sh
 #   by hand        build both; pushes only when run on a v* tag
 #
 # Each processor is built on a runner of its own kind (no emulation), pushed by digest, and
@@ -17,6 +20,8 @@ on:
   push:
     tags: ["v*"]
   pull_request:
+    # Documents alone change nothing in the image.
+    paths-ignore: ["docs/**", "design/**", "**.md"]
   workflow_dispatch:
 
 permissions:
@@ -47,8 +52,13 @@ jobs:
       packages: write
     env:
       PUSH: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request' }}
+      SMOKE: ${{ github.event_name == 'pull_request' && matrix.platform == 'linux/amd64' }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: The tag, the code and CHANGELOG.md name the same version
+        if: env.PUSH == 'true'
+        run: bash scripts/check-release-version.sh "$GITHUB_REF_NAME"
 
       - name: Image name and version
         id: names
@@ -84,12 +94,19 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           build-args: INFALL_VERSION=${{ steps.names.outputs.version }}
+          # The image that is started here is loaded into Docker, which takes no attestations.
+          # Empty (every other build): the action's own default.
+          provenance: ${{ env.SMOKE == 'true' && 'false' || '' }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=image-${{ steps.names.outputs.pair }}
           cache-to: type=gha,mode=min,scope=image-${{ steps.names.outputs.pair }}
-          outputs: ${{ env.PUSH == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.names.outputs.image) || 'type=cacheonly' }}
+          outputs: ${{ env.PUSH == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.names.outputs.image) || env.SMOKE == 'true' && 'type=docker,name=infall-smoke:local' || 'type=cacheonly' }}
+
+      - name: Start it and go through the guide
+        if: env.SMOKE == 'true'
+        run: bash scripts/smoke-image.sh infall-smoke:local
 
       - name: Keep the digest
         if: env.PUSH == 'true'
@@ -152,8 +169,5 @@ jobs:
           sources=()
           for d in *; do sources+=("$IMAGE@sha256:$d"); done
           [ "${#sources[@]}" -eq 2 ] || { echo "expected 2 digests, got ${#sources[@]}"; exit 1; }
-          tags=(-t "$IMAGE:$VERSION")
-          # A pre-release (v1.2.0-rc.1) does not move "latest".
-          [[ "$VERSION" == *-* ]] || tags+=(-t "$IMAGE:latest")
-          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools create -t "$IMAGE:$VERSION" "${sources[@]}"
           docker buildx imagetools inspect "$IMAGE:$VERSION"

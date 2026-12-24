@@ -245,7 +245,8 @@ button.q-rail__item { width: 100%; border: 0; background: transparent; font: inh
 .q-first__option > .q-btn { margin-left: auto; max-width: 100%; }
 .q-first__progress { gap: 10px; font-size: calc(13px * var(--q-text, 1)); }
 .q-first__sending { color: var(--q-ink); }
-.q-first__progress .q-progress__foot { font-size: calc(12px * var(--q-text, 1)); }
+.q-first__progress .q-progress__foot { font-size: calc(12px * var(--q-text, 1)); min-height: 26px; } /* as tall without "Stop" */
+.q-first__progress .q-progress__said:empty { display: none; }
 .q-progress__said { color: var(--q-ink-2); font-variant-numeric: tabular-nums; min-width: 0; overflow-wrap: anywhere; }
 .q-first__stop { margin-left: auto; }
 .q-first__names { gap: 8px; padding-bottom: 6px; }

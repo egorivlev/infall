@@ -116,6 +116,18 @@ describe('Page panel: frame', () => {
     expect(head.getByText('Syncing…')).toBeInTheDocument()
   })
 
+  it.each([
+    ['reconnecting', 'Reconnecting…'],
+    ['error', 'Offline'],
+  ] as const)('does not say "Synced" while the Board is %s', (status, word) => {
+    open()
+    act(() => boardStore.setState({ status, pending: 1 }))
+    const head = within(panel().querySelector('header')!)
+    expect(head.getByText(word)).toBeInTheDocument()
+    expect(head.queryByText('Synced')).toBeNull()
+    expect(head.queryByText('Syncing…')).toBeNull()
+  })
+
   it('leaves the Frame out when the Card sits in none', () => {
     act(() => boardStore.setState({ frames: [] }))
     open()
@@ -301,13 +313,16 @@ describe('Page panel: Blocks', () => {
     expect(submit).toHaveBeenCalledWith([{ fake: 'setBlockText', block: 'b1', text: 'my words' }])
   })
 
-  it('drops the editor without sending anything when the Block is removed elsewhere', () => {
+  it('drops the editor without sending anything when the Block is removed elsewhere', async () => {
     open()
     fireEvent.click(view(2))
     fireEvent.change(editor(2), { target: { value: 'lost' } })
     act(() => pageStore.setState({ deleted: new Set(['b2']) }))
     expect(screen.queryByRole('textbox', { name: /Markdown/ })).toBeNull()
     expect(submit).not.toHaveBeenCalled()
+    await act(() => new Promise<void>((done) => setTimeout(done, 5)))
+    expect(screen.getByTestId('toast')).toHaveTextContent('What you were typing was not saved. What you typed is below.')
+    expect(screen.getByRole('textbox', { name: 'What you typed' })).toHaveValue('lost')
     // …and it does not reopen by itself when the Block comes back.
     act(() => pageStore.setState({ deleted: new Set() }))
     expect(screen.queryByRole('textbox', { name: /Markdown/ })).toBeNull()
@@ -948,7 +963,7 @@ describe('Page panel: soft lock (someone else is editing)', () => {
     expect(screen.getByTestId('page-lock')).toHaveTextContent('Someone is editing this Page · since 09:30.')
   })
 
-  it('closes an open editor without sending when the lock arrives, and opens for editing again when it lifts', () => {
+  it('closes an open editor without sending when the lock arrives, and opens for editing again when it lifts', async () => {
     act(() => pageStore.setState({ editors: {} }))
     open()
     fireEvent.click(view(1))
@@ -956,6 +971,9 @@ describe('Page panel: soft lock (someone else is editing)', () => {
     act(() => pageStore.setState({ editors: { a: { member: MEI, memberId: 'mei', since: at(14, 14, 3) } } }))
     expect(screen.queryByRole('textbox', { name: /Markdown/ })).toBeNull()
     expect(submit).not.toHaveBeenCalled()
+    await act(() => new Promise<void>((done) => setTimeout(done, 5)))
+    expect(screen.getByTestId('toast')).toHaveTextContent('Mei is editing this Page now, so what you were typing was not saved. What you typed is below.')
+    expect(screen.getByRole('textbox', { name: 'What you typed' })).toHaveValue('half a sentence')
 
     act(() => pageStore.setState({ editors: {} }))
     expect(screen.queryByTestId('page-lock')).toBeNull()

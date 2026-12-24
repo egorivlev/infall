@@ -67,6 +67,7 @@ type BranchUndo = {
   logged: Set<string>
   ours: Set<string> // ids of the Changes of this list: its gestures and its Undos and Redos
   seq: number // the last seq of this Branch this window knows of
+  asked: number // `seq` when a Board was last asked for
   inflight: Set<Promise<void>>
   catching: Promise<void> | null // fetching what happened while the Branch was not open
 }
@@ -113,6 +114,7 @@ export function createUndo(board: Pick<BoardSync, 'internal' | 'submit'>) {
         logged: new Set(),
         ours: new Set(),
         seq: t && t.id === branch ? t.seq : 0,
+        asked: 0,
         inflight: new Set(),
         catching: null,
       }
@@ -334,9 +336,9 @@ export function createUndo(board: Pick<BoardSync, 'internal' | 'submit'>) {
   async function run(direction: Direction, key?: string): Promise<UndoResult | null> {
     const t = board.internal.target()
     if (!t) return null
-    const b = stateOf(t.id)
-    await settled(b)
+    await settled(stateOf(t.id))
     if (board.internal.target()?.token !== t.token) return null // the Board switched Branch meanwhile
+    const b = stateOf(t.id) // now: the lists may have started anew
     const from = direction === 'undo' ? b.lists.undo : b.lists.redo
     const step = from[0]
     if (!step) return { done: false, note: direction === 'undo' ? NOTHING_TO_UNDO : NOTHING_TO_REDO }
@@ -406,6 +408,12 @@ export function createUndo(board: Pick<BoardSync, 'internal' | 'submit'>) {
 
   const stop = [
     board.internal.listen((e) => {
+      if (e.type === 'rewound') {
+        // The server lost Changes: steps can refer to some that no longer exist, on any Branch. All lists start anew.
+        branches.clear()
+        publish()
+        return
+      }
       if (e.type !== 'changes') return
       const t = board.internal.target()
       if (!t) return
@@ -418,9 +426,13 @@ export function createUndo(board: Pick<BoardSync, 'internal' | 'submit'>) {
       publish()
     }),
     board.internal.watch((e) => {
+      // A Board is asked for right after the one before has closed.
+      if (e.type === 'closed') for (const b of branches.values()) b.asked = b.seq
       if (e.type === 'opened') {
         const t = board.internal.target()
         if (t) {
+          // Fewer Changes than this window knew of when it asked: the server lost some, and the steps go with them.
+          if (t.seq < (branches.get(t.id)?.asked ?? 0)) branches.delete(t.id)
           const b = stateOf(t.id)
           // Back on a Branch with steps: what others did meanwhile counts, and a Merge or Restore ends them.
           if (hasSteps(b) && t.seq > b.seq) catchUp(t.id, b, b.seq)

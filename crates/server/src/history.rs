@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::app::Shared;
+use crate::app::{Shared, write_content};
 use crate::auth::MemberOrAdmin;
 use crate::boards::{BranchInfo, changes_after};
 use crate::error::{ApiError, ApiJson};
@@ -76,27 +76,30 @@ pub async fn create_checkpoint(
     let name = clean_name(&body.name, "Checkpoint", MAX_CHECKPOINT_NAME_CHARS)?;
     let branch = branch_id(&id)?;
 
-    // As in `post_ops`: the write lock is held through persisting and broadcasting.
-    let mut ws = st.workspace.write().await;
-    let head = ws.head(branch).map_err(|_| ApiError::NotFound)?;
-    let moment = Moment {
-        branch,
-        seq: body.seq.unwrap_or(head.seq),
-    };
-    let mut next = ws.clone();
-    next.checkpoint(&name, moment, who.id(), st.clock.now())
-        .map_err(|e| refused(e, "`seq` is past the head of this Branch."))?;
-    let next = crate::app::persist(&st, next).await?;
-    *ws = next;
-    let checkpoint = ws
-        .checkpoints(branch)
-        .into_iter()
-        .find(|c| c.name == name)
-        .cloned()
-        .ok_or_else(|| ApiError::internal("the new Checkpoint is missing"))?;
-    Hub::broadcast_checkpoint(&st, branch, &checkpoint);
-    drop(ws);
-    Ok(Json(json!({ "checkpoint": checkpoint })))
+    write_content(
+        &st,
+        move |ws, now| {
+            let head = ws.head(branch).map_err(|_| ApiError::NotFound)?;
+            let moment = Moment {
+                branch,
+                seq: body.seq.unwrap_or(head.seq),
+            };
+            ws.checkpoint(&name, moment, who.id(), now)
+                .map_err(|e| refused(e, "`seq` is past the head of this Branch."))?;
+            Ok(name)
+        },
+        move |st, ws, name| {
+            let checkpoint = ws
+                .checkpoints(branch)
+                .into_iter()
+                .find(|c| c.name == name)
+                .cloned()
+                .ok_or_else(|| ApiError::internal("the new Checkpoint is missing"))?;
+            Hub::broadcast_checkpoint(st, branch, &checkpoint);
+            Ok(Json(json!({ "checkpoint": checkpoint })))
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -112,26 +115,30 @@ pub async fn restore(
 ) -> Result<Json<Value>, ApiError> {
     let branch = branch_id(&id)?;
 
-    let mut ws = st.workspace.write().await;
-    let before = ws.head(branch).map_err(|_| ApiError::NotFound)?;
-    let mut next = ws.clone();
-    let head = next
-        .restore(branch, body.to_seq, who.id(), st.clock.now())
-        .map_err(|e| refused(e, "`to_seq` is past the head of this Branch."))?;
     // Persisted even when no Change was appended: a Restore can also forget Merges,
     // which changes sync points on this and other Branches.
-    let next = crate::app::persist(&st, next).await?;
-    *ws = next;
-    let changes = ws
-        .branch(branch)
-        .and_then(|b| changes_after(b, before.seq))
-        .map(<[Change]>::to_vec)
-        .unwrap_or_default();
-    if !changes.is_empty() {
-        Hub::broadcast_changes(&st, branch, head.seq, &changes);
-    }
-    drop(ws);
-    Ok(Json(json!({ "seq": head.seq, "changes": changes })))
+    write_content(
+        &st,
+        move |ws, now| {
+            let before = ws.head(branch).map_err(|_| ApiError::NotFound)?;
+            let head = ws
+                .restore(branch, body.to_seq, who.id(), now)
+                .map_err(|e| refused(e, "`to_seq` is past the head of this Branch."))?;
+            Ok((before, head))
+        },
+        move |st, ws, (before, head)| {
+            let changes = ws
+                .branch(branch)
+                .and_then(|b| changes_after(b, before.seq))
+                .map(<[Change]>::to_vec)
+                .unwrap_or_default();
+            if !changes.is_empty() {
+                Hub::broadcast_changes(st, branch, head.seq, &changes);
+            }
+            Ok(Json(json!({ "seq": head.seq, "changes": changes })))
+        },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -148,23 +155,25 @@ pub async fn create_branch(
     let name = clean_name(&body.name, "Branch", MAX_BRANCH_NAME_CHARS)?;
     const NO_MOMENT: &str = "`from` is not a moment that exists.";
 
-    let mut ws = st.workspace.write().await;
-    let mut next = ws.clone();
-    let id = next
-        .fork(&name, body.from, who.id(), st.clock.now())
-        .map_err(|e| match e {
-            // Here an unknown Branch is part of the body, not of the path.
-            WsError::UnknownBranch(_) => ApiError::BadRequest(NO_MOMENT.to_string()),
-            other => refused(other, NO_MOMENT),
-        })?;
-    let next = crate::app::persist(&st, next).await?;
-    *ws = next;
-    let all: Vec<BranchInfo> = ws.branches().map(|b| BranchInfo::of(&ws, b)).collect();
-    Hub::broadcast_branches(&st, &all);
-    let created = ws
-        .branch(id)
-        .map(|b| BranchInfo::of(&ws, b))
-        .ok_or_else(|| ApiError::internal("the new Branch is missing"))?;
-    drop(ws);
-    Ok(Json(json!({ "branch": created })))
+    write_content(
+        &st,
+        move |ws, now| {
+            ws.fork(&name, body.from, who.id(), now)
+                .map_err(|e| match e {
+                    // Here an unknown Branch is part of the body, not of the path.
+                    WsError::UnknownBranch(_) => ApiError::BadRequest(NO_MOMENT.to_string()),
+                    other => refused(other, NO_MOMENT),
+                })
+        },
+        |st, ws, id| {
+            let all: Vec<BranchInfo> = ws.branches().map(|b| BranchInfo::of(ws, b)).collect();
+            Hub::broadcast_branches(st, &all);
+            let created = ws
+                .branch(id)
+                .map(|b| BranchInfo::of(ws, b))
+                .ok_or_else(|| ApiError::internal("the new Branch is missing"))?;
+            Ok(Json(json!({ "branch": created })))
+        },
+    )
+    .await
 }

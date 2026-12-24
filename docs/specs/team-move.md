@@ -76,27 +76,42 @@ workspace_move({ id: string, address: string }): void
   // Local only. Checks the address as workspace_connect does, writes a Workspace file of that
   // Workspace to a private temporary place, remembers a pending move { id, origin, file },
   // remembers the Team Workspace (as workspace_connect does) and opens it.
+workspace_move_cancel({ id: string }): void
+  // Forgets the pending move of that Local Workspace, with its file. The Workspace stays.
 ```
 
-`WorkspaceEntry` gains `movedTo: string | null` (the Team origin; local only). A moved entry opens read-only (`read_only: true`), and its row shows **Moved to <host>** with **Open on the server** (calls `workspace_connect` with that origin) in place of Open; Export…, Show in folder and Remove… stay.
+`WorkspaceEntry` gains `movedTo: string | null` (the Team origin; local only). A moved entry opens read-only (`read_only: true`), and its row shows **Moved to <host>** with **Open on the server** (calls `workspace_connect` with that origin) in place of Open; Export…, Show in folder and Remove… stay. It also gains `moveWaiting: string | null` (the Team origin of a pending move): the row says **Waiting to move to <host>**, and its menu has **Cancel the move**.
 
 Bridge (`window.infallDesktop`, main window, only on the origin of a pending move):
 
 ```ts
-moveHandover(): Promise<{ name: string; size: number } | null>
+moveHandover(): Promise<{ name: string; size: number; sent: boolean } | null>
   // The pending move's Workspace name and file size, or null when there is none for this origin.
+  // The file is made again first when the Workspace has changed since it was written. When that
+  // fails it rejects with a sentence, and the move stays pending.
+  // sent: a page already took the file of this move and has not said what became of it with
+  // moveDone (also across restarts of the app): it is not known whether the server has the
+  // Workspace. False otherwise. An app from before 24 December 2026 does not send the field.
+  // With sent: true the file is not made again here, so that cannot make it reject: the page
+  // needs the name to ask. It is made again, if it has to be, when the page calls moveFile().
 moveFile(): Promise<Uint8Array>
   // The file's bytes (the page then POSTs them to /api/workspace/import itself, with its session).
 moveDone(result: { ok: boolean }): Promise<void>
   // ok: the shell marks the Local Workspace movedTo = this origin, deletes the temporary file,
-  // and forgets the pending move. Not ok: keeps it, so the Admin can try again.
+  // and forgets the pending move. Not ok: keeps it, so the Admin can try again, and it is an
+  // ordinary waiting move again (sent: false).
+  // Either may come from a later page than the one that took the file: with sent: true, a page
+  // that finds out whether the Workspace arrived answers without calling moveFile() again.
 ```
 
-A pending move older than 7 days, or whose origin is forgotten, is dropped with its file.
+Between `moveFile()` and `moveDone` the server may have the Workspace: until the page answers, the Local Workspace does not open (a sentence says why), so nothing is changed in it unnoticed. The Member can open the server again, or cancel the move.
+
+A pending move older than 7 days (unless its file was taken and not answered for), or whose origin is forgotten, is dropped with its file.
 
 ## The web UI
 
-- **Empty Team server, Admin:** a first screen with **Start empty** and **Bring in a Workspace file…** (file picker; progress; the answer's members listed with "Invite" links when a Team file brought names; "Your earlier work as <name> is now yours."). With a pending desktop move (`moveHandover()` not null) it says "Bring in <name> from this computer (<size>)" and does it with one press, then `moveDone`. Non-Admins on an empty server see the ordinary empty Board.
+- **Empty Team server, Admin:** a first screen with **Start empty** and **Bring in a Workspace file…** (file picker; progress; the answer's members listed with "Invite" links when a Team file brought names; "Your earlier work as <name> is now yours."). With a pending desktop move (`moveHandover()` not null) it says "Bring in <name> from this computer (<size>)" and does it with one press, then `moveDone`. **Stop** is offered only while the file is being sent: once sent, the server brings it in whole whatever happens to the page. An answer from the server itself, a 500 included, is shown at once. If there is no answer after that (the connection is lost, a proxy answers 502, 503 or 504, or a success cannot be read), the page does not call it a failure: it asks the server whether it is still empty (at once, then after 1, 2, 4, 8 and 16 s). Not empty → the ordinary success, with the names read from the Members list (the earlier name of the Admin is not repeated). Still empty at the end, the last three times at least → the ordinary failure. Otherwise it says that it does not know, and offers **Look again**. `moveDone` is called only once the outcome is known. Non-Admins on an empty server see the ordinary empty Board.
+- **When the app has more to say:** if `moveHandover()` or `moveFile()` rejects, the first screen shows its sentence with **Try again**, the other choices staying. If it says `sent`, the first screen asks the server first, as after a lost answer (in → success; still empty → the move is offered again as usual). Anywhere else, the bar for a pending move says, with `sent`, that it is not known whether the Workspace arrived; an Admin can **Confirm it is here**, never offered while the server is empty (the page asks the server, then `moveDone({ ok: true })`; the bar says beforehand that the copy on the computer becomes read-only) or **Cancel the move**; anyone else only cancel.
 - **Settings → Workspace** (Team, Admin): **Export Workspace file…** (download / `saveFile`-like for binary — if the bridge has no binary save, the browser download path).
 - **Members:** unclaimed Members listed as "<name> — not signed in yet" with **Invite** (prefills the claim).
 - **Moved Local Workspace** (`read_only`): a quiet bar "Moved to <host>. This copy is read-only." with **Open on the server** when the bridge allows; editing controls disabled; Undo has nothing to do.

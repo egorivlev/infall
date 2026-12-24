@@ -132,7 +132,7 @@ No model ships with Infall, and Infall has no AI account of its own. A Member wh
 - **In a browser** (and optionally in the app), a Member adds their own OpenRouter key; the server stores it encrypted and sends the question there.
 - **Any AI app that speaks MCP** can be given an access token to read the Board and propose Suggestions as that Member.
 
-An AI can read Research Content and propose Sources and Connections as Suggestions; it never changes Research Content itself. A Member accepts a Suggestion, or Pins an answer into a Page, where it is marked as AI-generated until a Member marks it reviewed. Without any of the three, Infall works the same with no AI. Why it is built this way: [ADR 0003](docs/adr/0003-ai-through-subscriptions-and-a-shared-tool-layer.md).
+An AI can read Research Content and propose Suggestions: a Source for a Card, a Connection, a new Card, text for a Card's Page, a Visual, or a group of new Cards with the Connections among them. It never changes Research Content itself: nothing is added until a Member accepts it. Accepted Page text and Visuals, and answers a Member Pins into a Page, are marked as AI-generated until a Member marks them reviewed. Without any of the three, Infall works the same with no AI. Why it is built this way: [ADR 0003](docs/adr/0003-ai-through-subscriptions-and-a-shared-tool-layer.md).
 
 ## What Infall talks to
 

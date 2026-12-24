@@ -216,6 +216,30 @@ describe('staying current', () => {
     await settle()
     expect(graphGets().length).toBeGreaterThanOrEqual(2)
   })
+  it('forgets dots and words of Changes the server lost, also when their numbers are used again', async () => {
+    const ws = await openLive()
+    ws.receive(server.external([card('a', 'A')], ME.id))
+    ws.receive(server.external([card('b', 'B')], OTHER.id))
+    await graph.open()
+    await graph.need([0, 1])
+    const key = snap().layout!.rows[0]!.key
+    expect(graph.text.store.getState().lines.get(key)).toEqual(['Added Card B'])
+    ws.drop()
+    server.putBack(1)
+    server.graphGate = Promise.resolve() // the graph answers after the Board
+    timers.fireNext()
+    const next = FakeSocket.last()
+    next.open()
+    next.receive({ type: 'subscribed', branch: 'main-id', seq: 1 })
+    next.receive(server.external([card('x', 'X')], OTHER.id))
+    await settle()
+    next.receive(server.external([card('y', 'Y')], ME.id))
+    await settle()
+    expect(snap().graph).toEqual(server.graph())
+    expect(snap().layout!.rows[1]!.key).toBe(key) // the same place in the Branch…
+    await graph.need([0, 1])
+    expect(graph.text.store.getState().lines.get(key)).toEqual(['Added Card X']) // …and other Changes
+  })
   it('asks once at a time: what is asked meanwhile is one more request after', async () => {
     await graph.open()
     let release!: () => void
