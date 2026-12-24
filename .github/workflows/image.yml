@@ -50,6 +50,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: The tag, the code and CHANGELOG.md name the same version
+        if: env.PUSH == 'true'
+        run: bash scripts/check-release-version.sh "$GITHUB_REF_NAME"
+
       - name: Image name and version
         id: names
         env:
@@ -152,8 +156,5 @@ jobs:
           sources=()
           for d in *; do sources+=("$IMAGE@sha256:$d"); done
           [ "${#sources[@]}" -eq 2 ] || { echo "expected 2 digests, got ${#sources[@]}"; exit 1; }
-          tags=(-t "$IMAGE:$VERSION")
-          # A pre-release (v1.2.0-rc.1) does not move "latest".
-          [[ "$VERSION" == *-* ]] || tags+=(-t "$IMAGE:latest")
-          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools create -t "$IMAGE:$VERSION" "${sources[@]}"
           docker buildx imagetools inspect "$IMAGE:$VERSION"

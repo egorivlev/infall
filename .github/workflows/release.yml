@@ -2,13 +2,15 @@
 #
 #   check      the tag, desktop/src-tauri/Cargo.toml, tauri.conf.json and crates/server/Cargo.toml
 #              name the same version, and CHANGELOG.md has a section for it
+#              (scripts/check-release-version.sh, which image.yml runs too)
 #   packages   the installers for macOS (arm64, x64), Windows (x64) and Ubuntu (amd64, arm64),
-#              built by package.yml exactly as on every push
+#              built by package.yml as for a pull request, and with the updater
 #   release    SHA256SUMS of every file, and a draft GitHub Release with the files and notes made
 #              of the CHANGELOG section plus .github/release-notes-unsigned.md
 #
 # The release is left as a draft: a person runs the hand checks of docs/specs/release.md,
-# section 8, and then presses Publish. The container image is built by image.yml on the same tag.
+# section 8, and then presses Publish. The container image is built by image.yml on the same tag;
+# publishing moves the image tag "latest" (image-latest.yml).
 # Nothing is signed by Apple or Microsoft. When the repository has the variable
 # INFALL_UPDATE_PUBKEY, the apps are built with the updater and the release also carries what it
 # reads: latest.json, the macOS `.app.tar.gz` files and a `.sig` per file, signed with the update
@@ -44,31 +46,11 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - name: The tag and the code name the same version
+      - name: The tag, the code and CHANGELOG.md name the same version
         id: version
         env:
           TAG: ${{ github.ref_name }}
-        run: |
-          case "$TAG" in v[0-9]*) ;; *) echo "::error::$TAG is not a version tag (v1.2.3)"; exit 1 ;; esac
-          version="${TAG#v}"
-          package_version() {
-            awk '/^\[/ { p = ($0 == "[package]") } p && /^version[[:space:]]*=/ { gsub(/[" ]/, ""); sub(/^version=/, ""); print; exit }' "$1"
-          }
-          desktop="$(package_version desktop/src-tauri/Cargo.toml)"
-          server="$(package_version crates/server/Cargo.toml)"
-          conf="$(python3 -c 'import json; print(json.load(open("desktop/src-tauri/tauri.conf.json"))["version"])')"
-          echo "tag $version, desktop $desktop, tauri.conf.json $conf, server $server"
-          for v in "$desktop" "$conf" "$server"; do
-            [ "$v" = "$version" ] || { echo "::error::the tag says $version but the code says $desktop (desktop), $conf (tauri.conf.json), $server (server); bump the version first"; exit 1; }
-          done
-          { echo "tag=$TAG"; echo "version=$version"; } >>"$GITHUB_OUTPUT"
-      - name: CHANGELOG.md has a section for it
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          awk -v v="$VERSION" -f .github/changelog-section.awk CHANGELOG.md > notes.md
-          [ -s notes.md ] || { echo "::error::CHANGELOG.md has no '## [$VERSION]' section"; exit 1; }
-          cat notes.md
+        run: bash scripts/check-release-version.sh "$TAG"
 
   packages:
     name: Packages

@@ -1,0 +1,63 @@
+# The image tag "latest" (docs/specs/release.md, section 10.3): image.yml pushes <version>
+# alone on a tag; "latest" moves here, when a person publishes a release that is not a
+# pre-release, to the image of the newest published version. Nothing is built.
+#
+# The Latest build release (latest.yml, tag "latest") is a pre-release made with the
+# workflow's own token: it starts no workflow, and the condition below refuses it as well.
+# Run by hand to try again, for example after an image that came late.
+name: Image latest
+
+on:
+  release:
+    # Published and not a pre-release, or a pre-release made a release.
+    types: [released]
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  latest:
+    name: Move "latest"
+    if: github.event_name == 'workflow_dispatch' || (!github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    # One at a time; each looks up the newest release itself, so a run that replaces a
+    # waiting one does its work too. On the job: a skipped one must not take a place.
+    concurrency:
+      group: image-latest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Image name
+        id: names
+        env:
+          IMAGE_VAR: ${{ vars.INFALL_IMAGE }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          image="${IMAGE_VAR:-ghcr.io/$OWNER/infall}"
+          {
+            echo "image=${image,,}"
+            echo "registry=${image%%/*}"
+          } >>"$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ steps.names.outputs.registry }}
+          username: ${{ secrets.REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: Point "latest" at the newest published version
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/move-image-latest.sh
