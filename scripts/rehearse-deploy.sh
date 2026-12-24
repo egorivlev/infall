@@ -305,7 +305,13 @@ new_id() { cat /proc/sys/kernel/random/uuid; }
 # The last "id" in the response body.
 body_id() { sed -n 's/.*"id":"\([0-9a-f-]\{36\}\)".*/\1/p' "$R/body" | head -n 1; }
 body_has() { grep -qF -- "$1" "$R/body"; }
-health_ok() { [ "$(curl -fsS --cacert "$CA" "$ORIGIN/api/health" 2>/dev/null)" = '{"ok":true}' ]; }
+# {"ok":true,"version":"…"} (docs/specs/api.md).
+health_ok() {
+	case "$(curl -fsS --cacert "$CA" "$ORIGIN/api/health" 2>/dev/null)" in
+	'{"ok":true,"version":"'?*'"}') return 0 ;;
+	*) return 1 ;;
+	esac
+}
 wait_for_health() {
 	for _ in $(seq 1 30); do
 		if health_ok; then return 0; fi
@@ -413,7 +419,7 @@ PID="$(systemctl show -p MainPID --value infall)"
 check 'the server runs under the account infall' is "$(stat -c '%U:%G' "/proc/$PID")" infall:infall
 check 'caddy.service is active' is "$(systemctl is-active caddy)" active
 
-check '/api/health over HTTPS answers {"ok":true}' health_ok
+check '/api/health over HTTPS answers ok, with the version' health_ok
 
 curl -sS -I --cacert "$CA" "$ORIGIN/" 2>/dev/null | tr -d '\r' | tr 'A-Z' 'a-z' >"$R/head"
 check 'the page answers HTTP/2 200' grep -qx 'http/2 200 *' "$R/head"
@@ -749,14 +755,16 @@ SIZE="$(stat -c %s /var/lib/infall/infall.db)"
 head -c "$SIZE" /dev/urandom | sudo -u infall tee /var/lib/infall/infall.db >/dev/null
 sudo systemctl start infall
 sleep 3
-down() { ! health_ok; }
+# No successful answer at all, whatever its text.
+down() { ! curl -fsS -m 10 --cacert "$CA" -o /dev/null "$ORIGIN/api/health" 2>/dev/null; }
 check 'with the database destroyed the server does not answer' down
 exit 0
 EOF
 
 	say "B. Restore onto the server (guide: Test a restore, B)"
-	# scp restored.infall you@…:/tmp/restored.infall
-	docker exec "$LAPTOP" cat /root/laptop/restored.infall | docker exec -i "$MACHINE" sh -c 'cat >/tmp/restored.infall'
+	# ssh you@… 'install -d -m 700 infall-restore'   ·   scp restored.infall you@…:infall-restore/
+	docker exec "$LAPTOP" cat /root/laptop/restored.infall |
+		docker exec -i "$MACHINE" sh -c 'install -d -m 700 /root/infall-restore && cat >/root/infall-restore/restored.infall'
 	in_machine <<'EOF'
 . /root/rehearsal/lib.sh
 set -uo pipefail
@@ -767,20 +775,26 @@ STEP='Test a restore, B'
 # Admin (the guide types the password at a prompt; here it is handed over as in step 5), and
 # the file comes in under that Admin.
 sudo systemctl stop infall
-sudo mv /var/lib/infall/infall.db /var/lib/infall/infall.db.before-restore
-sudo rm -f /var/lib/infall/infall.db-wal /var/lib/infall/infall.db-shm
+# set the old database aside, with its -wal and -shm files under matching names
+old=/var/lib/infall/infall.db.before-restore-$(date -u +%Y%m%dT%H%M%SZ)
+for part in -wal -shm ""; do
+  if sudo test -e "/var/lib/infall/infall.db$part"; then
+    sudo mv "/var/lib/infall/infall.db$part" "$old$part"
+  fi
+done
+echo "$old" >"$R/set-aside"
 new_password >"$R/admin-password-after"
 INFALL_ADMIN_PASSWORD="$(cat "$R/admin-password-after")"
 export INFALL_ADMIN_PASSWORD
 sudo --preserve-env=INFALL_ADMIN_PASSWORD -u infall env INFALL_DB=/var/lib/infall/infall.db \
 	/opt/infall/infall-server create-admin --email admin@infall.test --name "Rehearsal Admin"
 unset INFALL_ADMIN_PASSWORD
-sudo install -o infall -g infall -m 600 /tmp/restored.infall /var/lib/infall/restored.infall
+sudo install -o infall -g infall -m 600 ~/infall-restore/restored.infall /var/lib/infall/restored.infall
 sudo -u infall env INFALL_DB=/var/lib/infall/infall.db \
 	/opt/infall/infall-server import-workspace /var/lib/infall/restored.infall --admin-email admin@infall.test \
 	>"$R/import.out" 2>&1
 echo "import-workspace: $?" >>"$R/import.out"
-sudo rm /tmp/restored.infall /var/lib/infall/restored.infall
+sudo rm /var/lib/infall/restored.infall && rm -r ~/infall-restore
 sudo systemctl start infall
 checking
 
@@ -789,8 +803,9 @@ check 'after the restore the server is active and healthy' back
 check 'import-workspace brought the file in' grep -q '^import-workspace: 0$' "$R/import.out"
 check 'import-workspace says whose work came in' grep -q '^Brought in /var/lib/infall/restored.infall\. The work of .* is now Rehearsal Admin'"'"'s\.$' "$R/import.out"
 check 'import-workspace names the second Member as not signed in yet' grep -q '^Not signed in yet (invite them from Members): .*Rehearsal Member' "$R/import.out"
+check 'the old database is set aside under its new name' test -s "$(cat "$R/set-aside")"
 check 'the new database file is infall:infall, mode 600' is "$(owner_mode /var/lib/infall/infall.db)" 'infall:infall 600'
-check 'the copied Workspace file is gone again' sh -c '[ ! -e /var/lib/infall/restored.infall ] && [ ! -e /tmp/restored.infall ]'
+check 'the copied Workspace file is gone again' sh -c '[ ! -e /var/lib/infall/restored.infall ] && [ ! -e /root/infall-restore ]'
 
 BRANCH="$(cat "$R/branch-id")"
 login "$R/admin-after.jar" admin@infall.test "$R/admin-password-after"

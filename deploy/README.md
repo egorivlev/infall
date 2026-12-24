@@ -16,13 +16,13 @@ Words used here: an **Admin** is a Member who also invites and removes people an
 - A Linux host (a VPS or your own machine) with **Docker Engine and the Compose plugin**. Check with `docker compose version`; if that fails, install Docker from [docs.docker.com/engine/install](https://docs.docker.com/engine/install/). 1 GB of memory is enough.
 - **A domain name** whose DNS record (`A`, and `AAAA` if the host has IPv6) points at the host. Check with `dig +short infall.example.org`: it must print the host's address.
 - **Ports 80 and 443** open to the internet on the host and in any provider firewall. Caddy needs both to get the certificate; nothing else on the host may use them. Cannot open them (a home network, a router that is not yours)? Use a Cloudflare Tunnel instead: [Without open ports](#without-open-ports-cloudflare-tunnel).
-- The image of the version you want, from your registry (`INFALL_IMAGE` below; "[Build the image yourself](#build-the-image-yourself)" if you have none).
+- Nothing to prepare for the image: the official one is `ghcr.io/egorivlev/infall`, pulled without signing in. Only with a fork or a registry of your own do you name another in `INFALL_IMAGE` ([Build the image yourself](#build-the-image-yourself)).
 
 Before the server holds anything, do the host checklist in [harden.md](harden.md) (firewall, key-only SSH, automatic updates). Docker publishes ports past `ufw`, so the only ports this setup publishes are 80 and 443.
 
 ### Steps
 
-1. **Copy this folder onto the host.** You need `compose.yaml`, `.env.example`, `container/Caddyfile` and `update.sh`, with the same layout. With git: `git clone YOUR_REPOSITORY_URL infall && cd infall/deploy`; a git checkout is what lets `update.sh` bring in newer deploy files later. Run every command below from inside this folder. If the image is in a private registry, log Docker in to it once first (for GitHub's: `docker login ghcr.io -u YOUR_GITHUB_NAME`, with a classic token that has `read:packages` as the password).
+1. **Copy this folder onto the host.** You need `compose.yaml`, `.env.example`, `container/Caddyfile` and `update.sh`, with the same layout. With git: `git clone https://github.com/egorivlev/infall.git && cd infall/deploy` (with a fork, its address instead); a git checkout is what lets `update.sh` bring in newer deploy files later. Run every command below from inside this folder. If your own image is in a private registry, log Docker in to it once first (for GitHub's: `docker login ghcr.io -u YOUR_GITHUB_NAME`, with a classic token that has `read:packages` as the password).
 
 2. **Write the settings.**
 
@@ -31,7 +31,7 @@ Before the server holds anything, do the host checklist in [harden.md](harden.md
    nano .env
    ```
 
-   Set `INFALL_DOMAIN` to your domain (no `https://`) and `INFALL_IMAGE` to the image's name. `INFALL_VERSION=latest` follows the newest release; put a number (`0.9.0`) there instead to stay on one version until you change it. Leave the rest as it is. `.env` is read by `docker compose` only; it holds no password.
+   Set `INFALL_DOMAIN` to your domain (no `https://`). `INFALL_IMAGE` already names the official image; change it only for a fork or your own registry. `INFALL_VERSION=latest` follows the newest published release; put a number (`0.9.3`) there instead to stay on one version until you change it. Leave the rest as it is. `.env` is read by `docker compose` only; it holds no password.
 
 3. **Start it.**
 
@@ -54,7 +54,7 @@ Before the server holds anything, do the host checklist in [harden.md](harden.md
 5. **Check it.**
 
    ```sh
-   curl -fsS https://infall.example.org/api/health      # prints {"ok":true}
+   curl -fsS https://infall.example.org/api/health      # prints {"ok":true,"version":"…"}
    ```
 
    Then open `https://infall.example.org` in a browser and sign in with the Admin's email and password.
@@ -87,7 +87,7 @@ Steps, instead of the open-ports route's step 2 (the others stay the same):
    nano .env
    ```
 
-   Set `INFALL_DOMAIN` to the full hostname from step 2 (for example `infall.example.org`) and `INFALL_IMAGE` as usual. In the **Without open ports** block, remove the `#` in front of its four lines and paste the token after `INFALL_CLOUDFLARE_TOKEN=`. The token lets anyone run your tunnel, which is why `.env` is private now.
+   Set `INFALL_DOMAIN` to the full hostname from step 2 (for example `infall.example.org`), and leave `INFALL_IMAGE` as usual. In the **Without open ports** block, remove the `#` in front of its four lines and paste the token after `INFALL_CLOUDFLARE_TOKEN=`. The token lets anyone run your tunnel, which is why `.env` is private now.
 
 Then start it as in step 3 of the open-ports route (or `./update.sh`). `docker compose ps` shows `cloudflared` as `(healthy)` once the tunnel is connected, and the tunnel's page in the dashboard says **Healthy**. `docker compose logs caddy` does not mention a certificate: Cloudflare has it. Check with `curl -fsS https://infall.example.org/api/health` as usual.
 
@@ -128,7 +128,7 @@ The server seals Members' OpenRouter keys (for the AI sidebar in a browser) with
 docker compose run --rm --no-deps --entrypoint cat server /data/secret-key
 ```
 
-Without it, a restored Workspace works fully, and each Member types their OpenRouter key again. To keep the key outside the volume instead, put it in `.env` as `INFALL_SECRET_KEY=`.
+Without it, a restored Workspace works fully, and each Member types their OpenRouter key again. To keep the key outside the volume instead, put it in `.env` as `INFALL_SECRET_KEY=`, and make the file readable by you alone: `chmod 600 .env`.
 
 ### Back up and restore
 
@@ -158,9 +158,16 @@ Copies in a volume on the same host do not survive losing the host. Copy them of
 
 #### Restore from a Workspace file (the usual way)
 
-Onto an empty server: a fresh setup on a new host, or this one with its data volume emptied. Everything made after that file is lost.
+Onto an empty server: a fresh setup on a new host, or this one with its database set aside. Everything made after that file is lost.
 
-1. If you are reusing this host: `docker compose down`, then `docker volume rm infall_data` (this deletes the database; the backups volume stays). On a new host: steps 1–3 of [Steps](#steps).
+1. On a new host: steps 1–3 of [Steps](#steps). If you are reusing this host, set the database aside:
+
+   ```sh
+   docker compose down
+   docker compose run --rm --no-deps --entrypoint sh server -c 'cd /data && old=set-aside-$(date -u +%Y%m%dT%H%M%SZ) && mkdir "$old" && for f in infall.db infall.db-wal infall.db-shm infall.db-journal; do if [ -e "$f" ]; then mv "$f" "$old/"; fi; done && ls "$old"'
+   ```
+
+   It moves the database, with its companion files, into a folder of its own in the data volume; delete that folder once you are sure. Do not remove the volume `infall_data` instead: it also holds the secret key (`secret-key`) and the copies made before upgrades (`pre-upgrade/`).
 2. `docker compose up -d`, then create the first Admin (step 4). Use your own email: you take over the work of whoever was Admin in the file.
 3. Bring the file in, from the backups volume or from outside Docker:
 
@@ -184,7 +191,7 @@ docker compose run --rm --no-deps backup restore infall-20260101T033000Z.db.gz
 docker compose up -d
 ```
 
-`restore` refuses while the server is running, and refuses a Workspace file (that would leave nobody able to sign in). It keeps the database it replaces as `infall.db.before-restore-<time>` in the data volume; delete it once you are sure. To restore a file from outside Docker, give `-` and send it on standard input:
+`restore` refuses while the server is running, and refuses a Workspace file (that would leave nobody able to sign in). It keeps the database it replaces as `infall.db.before-restore-<time>` in the data volume, together with its `-wal` and `-shm` files if it had any (after an unclean stop the latest work is in the `-wal`, so keep them together); delete them once you are sure. To restore a file from outside Docker, give `-` and send it on standard input:
 
 ```sh
 docker compose run --rm -T --no-deps backup restore - < infall-20260101T033000Z.db.gz
@@ -202,17 +209,31 @@ With `INFALL_VERSION=latest`, one command, from this folder:
 ./update.sh
 ```
 
-It brings in newer deploy files (`git pull --ff-only`, when this folder is a git checkout; it stops on your own edits to tracked files and never touches `.env`), makes a Workspace file with the version still running, pulls the image, recreates only what changed, and waits until the server is healthy. It prints the version now running at the end. If the server does not come up healthy, it shows the log and stops; go back as below. Without git (a copy of the folder), `./update.sh --no-pull` does the rest.
+It brings in newer deploy files (`git pull --ff-only`, when this folder is a git checkout; it stops on your own edits to tracked files and never touches `.env`), makes a Workspace file with the version still running, pulls the image, checks the Caddy settings on disk, recreates what changed, waits until the server is healthy, and then replaces the `caddy` container so that it reads those settings (every time; the site is unreachable for a second or two). It prints the version now running at the end. If a server does not come up healthy, it starts Caddy and the other Workspace's jobs all the same, shows the server's log and stops; go back as below. If the Caddy settings are not valid, it stops before anything is restarted, and the server and Caddy run on as before. If Caddy does not come up, it shows Caddy's log. Without git (a copy of the folder), first copy the `deploy` folder of the new version over yours (keeping `.env`): the compose files belong with the image they start. Then `./update.sh --no-pull` does the rest.
 
 With a version number in `.env`, set `INFALL_VERSION` to the new number first, then run `./update.sh`.
 
 Run it when a release is announced, while you can look at the result. It is deliberately not on a timer: a new version may migrate the database, and a failed start then needs someone to put it back.
 
-By hand, the same thing is: `docker compose run --rm backup backup`, then `docker compose pull`, `docker compose up -d` and `docker compose logs server | tail`.
+By hand, the same thing is, after `git pull` (with a second Workspace, make its Workspace file too: `backup2` in the first line):
+
+```sh
+docker compose exec backup infall backup   # first: by the version still running
+docker compose pull
+docker compose run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile   # stop here if it fails
+docker compose up -d
+docker compose up -d --no-deps --force-recreate caddy
+docker compose logs server | tail
+docker compose logs caddy | tail
+```
+
+`exec` asks the backup job that is running. `run` would start the new version and could replace the server before the Workspace file is made. If `docker compose up -d` fails because the server is not healthy, `docker compose logs server` says why; go back as below.
+
+The `--force-recreate` line is needed because Compose does not replace a container when only the content of a mounted file (`container/Caddyfile`, `container/second.caddy`) has changed: without it Caddy keeps the old settings.
 
 Before a different server opens the database, the image makes a database copy into `pre-upgrade/` in the data volume and says so in the log (`copying the database to /data/pre-upgrade/… first`). It keeps the last 3 such copies (`INFALL_UPGRADE_KEEP`). If that copy fails, the server does not start, and nothing has changed.
 
-This one is a database copy on purpose, not a Workspace file: a newer server may migrate the database in place, an older one cannot be relied on to open a migrated file, and an older server also refuses a Workspace file made by a newer one. Only the copy from before the upgrade takes you back. **To go back**, set the old version's number as `INFALL_VERSION` (with `latest`, the copy's name says which version it came from: `…-from-0.9.0-…`) and restore it:
+This one is a database copy on purpose, not a Workspace file: a newer server may migrate the database in place, an older one cannot be relied on to open a migrated file, and an older server also refuses a Workspace file made by a newer one. Only the copy from before the upgrade takes you back. **To go back**, set the old version's number as `INFALL_VERSION` (with `latest`, the copy's name says which version it came from: `…-from-0.9.2-…`) and restore it:
 
 ```sh
 docker compose stop server
@@ -240,7 +261,17 @@ To another host, or from this one to a fresh setup. Two ways, as for backups:
 
 Then point the domain's DNS at the new host. If the domain changes, change `INFALL_DOMAIN`: invite links already sent still name the old one.
 
-From the systemd route, the database copy way works with the database file itself: copy `/var/lib/infall/infall.db` with `sqlite3 /var/lib/infall/infall.db ".backup /tmp/infall.db"` and restore that file with `restore -` (a plain database file is taken as it is).
+From the systemd route, the database copy way works with the database file itself. Make a copy on the old server, in a folder only you can read:
+
+```sh
+sudo systemctl stop infall
+sudo -u infall sqlite3 /var/lib/infall/infall.db ".backup /var/lib/infall/move.db"
+install -d -m 700 ~/infall-move
+sudo install -o "$(id -un)" -m 600 /var/lib/infall/move.db ~/infall-move/infall.db
+sudo rm /var/lib/infall/move.db
+```
+
+Carry `~/infall-move/infall.db` to the new host, into a folder like it, and restore it there with `restore - < ~/infall-move/infall.db` (a plain database file is taken as it is). The file holds everything on the server, sign-ins included: delete it on both machines, and anywhere it passed through, once the new server works.
 
 **A Local Workspace onto this server** comes as a Workspace file, onto an empty server only. The desktop app's **Move to a Team server…** does it in one press after you sign in; from a browser, the Admin's first screen offers **Bring in a Workspace file…**; on the command line:
 
@@ -274,11 +305,11 @@ Then set `INFALL_IMAGE=infall` and `INFALL_VERSION=local` in `.env`. The image i
 - **`server` is not `(healthy)`:** `docker compose logs server`. A line starting `infall:` says what the image did or refused (for example a data folder it cannot write). A line `infall-server: …` is the server's own reason.
 - **The browser cannot connect, or warns about the certificate on a real domain:** `docker compose logs caddy`. Nearly always DNS not pointing at the host yet, or port 80 or 443 closed or taken (`sudo ss -tlnp | grep -E ':(80|443) '`). Caddy retries by itself; `docker compose restart caddy` retries now.
 - **Sign-in fails with "This request did not come from the Infall app":** the address in the browser is not exactly `https://` + `INFALL_DOMAIN`. With other ports, set `INFALL_PUBLIC_ORIGIN` with the port.
-- **`restore` says the server is still running:** `docker compose stop server` first.
+- **`restore` says the server is still running:** stop it first, with the command the message names (`docker compose stop server`, or `server2` for the second Workspace).
 - **`create-admin` says the email exists:** that Admin is there already; use `reset-password` if the password is lost.
 - **Disk full:** `docker system df`. Old images of earlier versions can go: `docker image prune`. Do not remove volumes.
 - **The backup service is `(unhealthy)`:** no Workspace file younger than 26 hours. `docker compose logs backup` says why.
-- **`import-workspace` says the Workspace is not empty:** a Workspace file goes only onto an empty server. Restore onto a fresh data volume ([Restore from a Workspace file](#restore-from-a-workspace-file-the-usual-way)), or use a database copy with `restore`.
+- **`import-workspace` says the Workspace is not empty:** a Workspace file goes only onto an empty server. Set the database aside first ([Restore from a Workspace file](#restore-from-a-workspace-file-the-usual-way)), or use a database copy with `restore`.
 - **After `import-workspace` the page says something went wrong when you change anything:** the server was running during the import; `docker compose restart server`.
 
 ## The systemd route
@@ -328,7 +359,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # accept defaul
 Install Node.js 22 or newer (the web build needs it; 20.19 or newer also works) from [nodejs.org](https://nodejs.org/en/download) or your preferred method. The `nodejs` package of Debian 12 is version 18, which is too old. Then:
 
 ```sh
-git clone YOUR_REPOSITORY_URL infall-src && cd infall-src
+git clone https://github.com/egorivlev/infall.git infall-src && cd infall-src   # or your fork's address
 cargo build --release --locked -p infall-server
 (cd web && npm ci && npm run build)
 ```
@@ -342,6 +373,7 @@ If `cargo` is killed for lack of memory on a 1 GB VPS, add swap first, or use 3b
 On a Linux machine with the same distribution family and the same kind of processor as the VPS, run the same two build commands (`cargo build --release --locked -p infall-server`, and `npm ci && npm run build` inside `web/`). Then copy the outputs and the kit files up:
 
 ```sh
+ssh you@infall.example.org 'rm -rf /tmp/infall-web /tmp/infall-deploy'   # left from last time: scp would copy into them
 scp target/release/infall-server you@infall.example.org:/tmp/
 scp -r web/dist you@infall.example.org:/tmp/infall-web
 scp -r deploy you@infall.example.org:/tmp/infall-deploy
@@ -437,7 +469,7 @@ There is no open sign-up: nobody gets an account without an invite. To remove so
 systemctl status infall                 # should say "active (running)"
 journalctl -u infall -n 50 --no-pager   # recent log lines; add -f to follow live
 systemctl status caddy
-curl -fsS https://infall.example.org/api/health   # must print {"ok":true}
+curl -fsS https://infall.example.org/api/health   # must print {"ok":true,"version":"…"}
 curl -I https://infall.example.org/
 ```
 
@@ -513,24 +545,30 @@ sqlite3 restored.infall 'PRAGMA integrity_check;'     # must print: ok
 **B. Restore onto the server.** A Workspace file goes onto an **empty** server: the database is set aside, a fresh one gets an Admin, and the file comes in under that Admin. Decrypt on the laptop as above, then:
 
 ```sh
-scp restored.infall you@infall.example.org:/tmp/restored.infall
+ssh you@infall.example.org 'install -d -m 700 infall-restore'      # a folder only you can read
+scp restored.infall you@infall.example.org:infall-restore/
 # on the VPS:
 sudo systemctl stop infall
-sudo mv /var/lib/infall/infall.db /var/lib/infall/infall.db.before-restore
-sudo rm -f /var/lib/infall/infall.db-wal /var/lib/infall/infall.db-shm
+# set the old database aside, with its -wal and -shm files under matching names
+old=/var/lib/infall/infall.db.before-restore-$(date -u +%Y%m%dT%H%M%SZ)
+for part in -wal -shm ""; do
+  if sudo test -e "/var/lib/infall/infall.db$part"; then
+    sudo mv "/var/lib/infall/infall.db$part" "$old$part"
+  fi
+done
 sudo -u infall env INFALL_DB=/var/lib/infall/infall.db \
   /opt/infall/infall-server create-admin --email you@example.org --name "Your Name"
-sudo install -o infall -g infall -m 600 /tmp/restored.infall /var/lib/infall/restored.infall
+sudo install -o infall -g infall -m 600 ~/infall-restore/restored.infall /var/lib/infall/restored.infall
 sudo -u infall env INFALL_DB=/var/lib/infall/infall.db \
   /opt/infall/infall-server import-workspace /var/lib/infall/restored.infall --admin-email you@example.org
-sudo rm /tmp/restored.infall /var/lib/infall/restored.infall
+sudo rm /var/lib/infall/restored.infall && rm -r ~/infall-restore
 sudo systemctl start infall
 systemctl status infall
 ```
 
-`import-workspace` prints whose work came in (it is now yours) and the names not signed in yet. Sign in, and on the Members screen **Invite** each of them again: the invite takes over that name and everything under it. The database runs in WAL mode, so it has companion `-wal`/`-shm` files; stale ones left from the old database would not match the new one, which is why they are removed. Everything made after the backup is lost; keep `infall.db.before-restore` until you are sure, then delete it.
+Delete `restored.infall` on your laptop too. `import-workspace` prints whose work came in (it is now yours) and the names not signed in yet. Sign in, and on the Members screen **Invite** each of them again: the invite takes over that name and everything under it. The database runs in WAL mode, so it has companion `-wal`/`-shm` files. After an unclean stop the latest work is only in the `-wal`, and one left in place would be applied to the new database: that is why they move with the old one. Everything made after the backup is lost; keep the `infall.db.before-restore-<time>` files together until you are sure, then delete them.
 
-**B′. Restore a database copy** (with `INFALL_BACKUP_DATABASE=yes`: this server exactly as it was, sign-ins included). Decrypt `infall-TIMESTAMP.db.gz.age` the same way into `restored.db`, check it with `PRAGMA integrity_check;`, then on the VPS stop the server, set the old database and its `-wal`/`-shm` aside as above, `sudo install -o infall -g infall -m 600 /tmp/restored.db /var/lib/infall/infall.db`, and start the server.
+**B′. Restore a database copy** (with `INFALL_BACKUP_DATABASE=yes`: this server exactly as it was, sign-ins included). Decrypt `infall-TIMESTAMP.db.gz.age` the same way into `restored.db`, check it with `PRAGMA integrity_check;`, copy it into a folder on the VPS that only you can read (`~/infall-restore`, made as in B), then on the VPS stop the server, set the old database and its `-wal`/`-shm` aside as above, `sudo install -o infall -g infall -m 600 ~/infall-restore/restored.db /var/lib/infall/infall.db`, start the server, and delete the copies of `restored.db` (on the VPS and on your laptop).
 
 ### 10. Updating to a new version
 
@@ -549,7 +587,37 @@ sudo systemctl start infall                           # 4. start
 systemctl status infall && journalctl -u infall -n 20 --no-pager
 ```
 
-(Build first as in step 3.) To roll back: stop, put `infall.db.before-update` back as `infall.db` (remove `infall.db-wal` and `infall.db-shm` first), put `infall-server.prev` back, start. The daily Workspace file is not the way back here: an older server refuses a Workspace file made by a newer one. Delete `infall.db.before-update` once the new version has run well for a while.
+(Build first as in step 3.)
+
+A new version can also bring new deploy files. They are not part of the program or `web/`, so install them again when they changed: the release's entry in [CHANGELOG.md](../CHANGELOG.md) may say so, and comparing tells you. Copy the new `deploy/` folder up as in step 3 (in 3b, with its first line: copied into a folder left from last time, the new files would land one folder deeper and you would compare the old ones) and run these inside it, with your domain in place of `YOUR.DOMAIN`. No output means no difference:
+
+```sh
+sed 's/infall\.example\.org/YOUR.DOMAIN/g' Caddyfile | diff /etc/caddy/Caddyfile -
+diff /opt/infall/backup.sh backup.sh
+diff /etc/systemd/system/infall.service infall.service
+diff /etc/systemd/system/infall-backup.service infall-backup.service
+diff /etc/systemd/system/infall-backup.timer infall-backup.timer
+```
+
+For each that differs (if you edited your copy yourself, carry your edits over):
+
+```sh
+# Caddyfile: validate the new one first, so a mistake never reaches the running Caddy
+sed 's/infall\.example\.org/YOUR.DOMAIN/g' Caddyfile >/tmp/Caddyfile.new
+sudo caddy validate --config /tmp/Caddyfile.new --adapter caddyfile &&
+  sudo install -o root -g root -m 644 /tmp/Caddyfile.new /etc/caddy/Caddyfile &&
+  sudo systemctl reload caddy && systemctl is-active caddy
+
+# backup.sh: used from the next backup on
+sudo install -o root -g root -m 755 backup.sh /opt/infall/backup.sh
+
+# units: install the changed ones, then
+sudo install -o root -g root -m 644 infall.service infall-backup.service infall-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl restart infall infall-backup.timer
+```
+
+To roll back: stop, put `infall.db.before-update` back as `infall.db` (remove `infall.db-wal` and `infall.db-shm` first), put `infall-server.prev` back, start. The daily Workspace file is not the way back here: an older server refuses a Workspace file made by a newer one. Delete `infall.db.before-update` once the new version has run well for a while.
 
 ## Upgrading from a pre-rename install
 
