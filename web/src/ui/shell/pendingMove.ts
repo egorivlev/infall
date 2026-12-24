@@ -17,15 +17,23 @@ export function resetPendingMove() {
   useDismissed.setState({ dismissed: false })
 }
 
-export function pendingMoveLine(name: string, admin: boolean): string {
+export type PendingMove = { name: string; /** The file was handed to a page that never told the outcome. */ sent: boolean }
+
+export function pendingMoveLine({ name, sent }: PendingMove, admin: boolean): string {
+  if (sent) {
+    const unknown = `It is not known whether ${name} from this computer arrived on this server.`
+    return admin
+      ? `${unknown} If you confirm that it is here, the copy on this computer becomes read-only.`
+      : `${unknown} An Admin can check and confirm it.`
+  }
   return admin
     ? `${name} from this computer was not brought in: a Workspace can only be moved onto an empty Team server.`
     : `${name} from this computer was not brought in: only an Admin of an empty Team server can bring it in.`
 }
 
-/** The name of the Workspace a pending move holds for this origin, while `active`; null when there is none or it was dismissed. */
-export function usePendingMove(active: boolean): string | null {
-  const [name, setName] = useState<string | null>(null)
+/** The pending move for this origin, while `active`; null when there is none or it was dismissed. */
+export function usePendingMove(active: boolean): PendingMove | null {
+  const [pending, setPending] = useState<PendingMove | null>(null)
   const dismissed = useDismissed((s) => s.dismissed)
   useEffect(() => {
     const bridge = active && !dismissed ? desktopMove() : null
@@ -33,13 +41,15 @@ export function usePendingMove(active: boolean): string | null {
     let stale = false
     bridge.handover().then(
       (h) => {
-        if (!stale && h && typeof h.name === 'string' && h.name.trim() !== '') setName(h.name)
+        if (stale) return
+        setPending(h && typeof h.name === 'string' && h.name.trim() !== '' ? { name: h.name, sent: h.sent === true } : null)
       },
       () => {},
     )
     return () => {
       stale = true
+      setPending(null) // what was held then may have been brought in since: ask again before saying anything
     }
   }, [active, dismissed])
-  return active && !dismissed ? name : null
+  return active && !dismissed ? pending : null
 }

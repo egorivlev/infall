@@ -1449,7 +1449,13 @@ export class FakeServer {
             if (step === 1 && gate) await gate
           }
           if (this.aborted) return
-          const res = await serverFetch(this.path, { method: this.method, body })
+          let res: Response
+          try {
+            res = await serverFetch(this.path, { method: this.method, body })
+          } catch {
+            if (!this.aborted) this.onerror?.() // the connection was lost after the body went out
+            return
+          }
           if (this.aborted) return
           this.status = res.status
           this.responseText = await res.text()

@@ -1,21 +1,16 @@
 // M18 (team-move.md, decision 4): an empty Team server greets its Admin with a choice — Start empty, or Bring in a
 // Workspace file. When the desktop app is handing over a move to this server, the file is already there: one press.
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
-import { board, branches, comments, forYou, todos, useMembers, workspace } from '../../lib'
+import { board, branches, comments, forYou, todos, useMembers, useSession, workspace } from '../../lib'
 import type { ImportResult } from '../../lib'
 import { desktopMove } from '../bridge'
 import { serverSentence } from './errorMessages'
 import { initials } from './initials'
 import { Link } from './Link'
 import { formatSize, useFirstScreen } from './moved'
+import type { ImportStage as Stage, WhyAsking } from './moved'
 import { navigate } from './router'
-
-type Stage =
-  | { kind: 'choose' }
-  | { kind: 'sending'; what: string; sent: number; total: number }
-  | { kind: 'failed'; text: string; fromDesktop: boolean }
-  | { kind: 'done'; result: ImportResult }
 
 /** After the file is in: the Board, its Branches, To-dos, Comments and mentions are fetched again. */
 function reloadEverything() {
@@ -26,9 +21,71 @@ function reloadEverything() {
   void Promise.resolve(forYou.reload()).catch(() => {})
 }
 
+/** Waits between the questions after a lost answer, in ms. */
+const CHECK_AFTER = [0, 1000, 2000, 4000, 8000, 16000]
+/** How many answers in a row must say "still empty" before the file counts as not brought in. */
+const EMPTY_ANSWERS = 3
+
+export const LOST_AND_EMPTY = 'The connection was lost, and the Workspace was not brought in.'
+export const UNANSWERED_AND_EMPTY = 'No answer came back, and the Workspace was not brought in.'
+
+/** What is said while the server is asked, and when it cannot be. */
+const ASKING: Record<WhyAsking, string> = {
+  earlier: 'It was sent from this computer before.',
+  connection: 'The connection was lost after the file was sent.',
+  answer: 'No answer to the sent file could be read.',
+}
+const NOT_ASKED: Record<WhyAsking, string> = {
+  earlier: 'was sent from this computer, and the server could not be asked whether it arrived.',
+  connection: 'was sent, but the connection was lost and the server could not be asked whether it arrived.',
+  answer: 'was sent, but no answer could be read and the server could not be asked whether it arrived.',
+}
+
+/** The sentence an app rejects with, or `otherwise`. */
+function appSentence(e: unknown, otherwise: string): string {
+  const sentence = e instanceof Error ? e.message : typeof e === 'string' ? e : ''
+  return sentence.trim() || otherwise
+}
+
+/** Asks until the Workspace is in, or has stayed empty; 'unknown' when the server cannot be asked. */
+async function learnOutcome(): Promise<ImportResult | 'empty' | 'unknown'> {
+  let empty = 0
+  for (const wait of CHECK_AFTER) {
+    await new Promise((done) => setTimeout(done, wait))
+    try {
+      const result = await workspace.checkImport()
+      if (result) return result
+      empty++
+    } catch {
+      empty = 0
+    }
+  }
+  return empty >= EMPTY_ANSWERS ? 'empty' : 'unknown'
+}
+
+/** For an app that rejects without a sentence. */
+const NOT_READY = 'The desktop app could not prepare the Workspace from this computer.'
+
+/** True when a failure after the file was sent does not say whether the Workspace is in. */
+function outcomeUnknown(e: unknown): boolean {
+  const { code, status } = (typeof e === 'object' && e !== null ? e : {}) as { code?: unknown; status?: unknown }
+  if (code === 'aborted') return false
+  // Any other status, a 500 included, is the server's own answer. 502, 503 and 504 come from a proxy in front of it.
+  return code === 'network' || status === 502 || status === 503 || status === 504 || (typeof status === 'number' && status >= 200 && status < 300)
+}
+
 export function FirstScreen() {
-  const [stage, setStage] = useState<Stage>({ kind: 'choose' })
+  const session = useSession()
+  const me = session.status === 'signed_in' ? session.member.id : ''
+  const bringing = useFirstScreen((s) => s.bringing)
+  const stage: Stage = bringing && bringing.by === me ? bringing.stage : { kind: 'choose' }
+  const setStage = (next: Stage) => useFirstScreen.setState({ bringing: { by: me, stage: next } })
+  const statusRef = useRef<HTMLParagraphElement>(null)
   const [handover, setHandover] = useState<{ name: string; size: number } | null>(null)
+  // The desktop app's sentence when it could not make the file again; the move stays with it.
+  const [unready, setUnready] = useState('')
+  const [asked, setAsked] = useState(0)
+  const moveRef = useRef<HTMLButtonElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const stop = useRef<AbortController | null>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
@@ -39,46 +96,107 @@ export function FirstScreen() {
   }, [])
   useEffect(() => () => stop.current?.abort(), [])
 
-  // A move started in the desktop app: ask once what it holds for this server.
+  useEffect(() => {
+    if (stage.kind === 'done' || stage.kind === 'failed' || stage.kind === 'unknown') headingRef.current?.focus({ preventScroll: true })
+  }, [stage.kind])
+  // "Stop" goes once the file is sent; if it had the keyboard, the words that say what happens now take it.
+  const sent = stage.kind === 'checking' || (stage.kind === 'sending' && stage.total > 0 && stage.sent >= stage.total)
+  useEffect(() => {
+    if (sent && document.activeElement === document.body) statusRef.current?.focus({ preventScroll: true })
+  }, [sent])
+
+  async function succeed(result: ImportResult, fromDesktop: boolean) {
+    if (fromDesktop) await move?.done({ ok: true }).catch(() => {})
+    useFirstScreen.setState({ imported: true })
+    setStage({ kind: 'done', result })
+    reloadEverything()
+  }
+
+  async function fail(text: string, fromDesktop: boolean) {
+    if (fromDesktop) await move?.done({ ok: false }).catch(() => {})
+    setStage({ kind: 'failed', text, fromDesktop })
+  }
+
+  // The answer was lost: nothing is said, to the person or to the desktop app, until the outcome is known.
+  async function check(what: string, fromDesktop: boolean, why: WhyAsking, failure: string | null) {
+    setStage({ kind: 'checking', what, why })
+    const outcome = await learnOutcome()
+    if (outcome === 'unknown') setStage({ kind: 'unknown', what, fromDesktop, why, failure })
+    else if (outcome !== 'empty') await succeed(outcome, fromDesktop)
+    else if (failure !== null) await fail(failure, fromDesktop)
+    else setStage({ kind: 'choose' }) // sent by an earlier page and not in: offered again, the app is told nothing
+  }
+
+  // A move started in the desktop app: ask what it holds for this server, again after "Try again".
+  const found = useEffectEvent((h: { name: string; size: number; sent?: boolean }) => {
+    setHandover({ name: h.name, size: Number(h.size) || 0 })
+    setUnready('')
+    if (h.sent === true && stage.kind === 'choose') void check(h.name, true, 'earlier', null)
+  })
+  // "Try again" goes with the row it was in: the offer takes its place, and the keyboard.
+  useEffect(() => {
+    if (handover && asked > 0) moveRef.current?.focus({ preventScroll: true })
+  }, [handover, asked])
   useEffect(() => {
     const bridge = desktopMove()
     if (!bridge) return
     let stale = false
     bridge.handover().then(
       (h) => {
-        if (!stale && h && typeof h.name === 'string') setHandover({ name: h.name, size: Number(h.size) || 0 })
+        if (stale) return
+        if (h && typeof h.name === 'string') found(h)
+        else setUnready('')
       },
-      () => {},
+      (e: unknown) => {
+        if (!stale) setUnready(appSentence(e, NOT_READY))
+      },
     )
     return () => {
       stale = true
     }
-  }, [])
-
-  useEffect(() => {
-    if (stage.kind === 'done' || stage.kind === 'failed') headingRef.current?.focus({ preventScroll: true })
-  }, [stage.kind])
+  }, [asked])
 
   async function send(what: string, file: () => Promise<Blob | Uint8Array>, fromDesktop: boolean) {
     const control = new AbortController()
     stop.current = control
+    let wasSent = false
     setStage({ kind: 'sending', what, sent: 0, total: 0 })
     try {
-      const bytes = await file()
+      let bytes: Blob | Uint8Array
+      try {
+        bytes = await file()
+      } catch (e) {
+        if (!fromDesktop) throw e
+        // The app's own sentence; the offer goes, so that "Try again" asks the app what it holds first.
+        await move?.done({ ok: false }).catch(() => {})
+        setHandover(null)
+        setUnready(appSentence(e, NOT_READY))
+        setStage({ kind: 'choose' })
+        return
+      }
       const total = bytes instanceof Uint8Array ? bytes.byteLength : bytes.size
       setStage({ kind: 'sending', what, sent: 0, total })
       const result = await workspace.importFile(bytes, {
         signal: control.signal,
-        onProgress: (sent, all) => !control.signal.aborted && setStage({ kind: 'sending', what, sent, total: all || total }),
+        onProgress: (sent, all) => {
+          if (control.signal.aborted) return
+          // The server has the whole file and finishes on its own: from here nothing in the page may abort.
+          if (sent >= (all || total)) {
+            wasSent = true
+            if (stop.current === control) stop.current = null
+          }
+          setStage({ kind: 'sending', what, sent, total: all || total })
+        },
       })
-      if (fromDesktop) await move?.done({ ok: true }).catch(() => {})
-      useFirstScreen.setState({ imported: true })
-      setStage({ kind: 'done', result })
-      reloadEverything()
+      await succeed(result, fromDesktop)
     } catch (e) {
-      if (fromDesktop) await move?.done({ ok: false }).catch(() => {})
-      if ((e as { code?: unknown } | null)?.code === 'aborted') return setStage({ kind: 'choose' })
-      setStage({ kind: 'failed', text: serverSentence(e), fromDesktop })
+      if (wasSent && outcomeUnknown(e)) {
+        const lost = (e as { code?: unknown }).code === 'network'
+        await check(what, fromDesktop, lost ? 'connection' : 'answer', lost ? LOST_AND_EMPTY : UNANSWERED_AND_EMPTY)
+      } else if ((e as { code?: unknown } | null)?.code === 'aborted') {
+        if (fromDesktop) await move?.done({ ok: false }).catch(() => {})
+        setStage({ kind: 'choose' })
+      } else await fail(serverSentence(e), fromDesktop)
     } finally {
       if (stop.current === control) stop.current = null
     }
@@ -92,11 +210,11 @@ export function FirstScreen() {
 
   const pick = () => fileRef.current?.click()
   const startEmpty = () => {
-    useFirstScreen.setState({ holding: false })
+    useFirstScreen.setState({ holding: false, bringing: undefined })
     workspace.startEmpty()
   }
   const goOn = () => {
-    useFirstScreen.setState({ holding: false })
+    useFirstScreen.setState({ holding: false, bringing: undefined })
     navigate('/')
   }
 
@@ -141,7 +259,7 @@ export function FirstScreen() {
                       <span className="q-first__who">
                         {m.name} <span className="q-first__unclaimed">· not signed in yet</span>
                       </span>
-                      <Link href={`/members?claim=${encodeURIComponent(m.id)}`} className="q-btn q-btn--sm q-btn--soft" aria-label={`Invite ${m.name}`} onClick={() => useFirstScreen.setState({ holding: false })}>
+                      <Link href={`/members?claim=${encodeURIComponent(m.id)}`} className="q-btn q-btn--sm q-btn--soft" aria-label={`Invite ${m.name}`} onClick={() => useFirstScreen.setState({ holding: false, bringing: undefined })}>
                         Invite
                       </Link>
                     </li>
@@ -155,6 +273,22 @@ export function FirstScreen() {
               </button>
             </div>
           </>
+        ) : stage.kind === 'unknown' ? (
+          <>
+            {where}
+            <h1 className="q-title q-first__title" ref={headingRef} tabIndex={-1}>
+              Is the Workspace in?
+            </h1>
+            <p className="q-first__text" role="alert">
+              {stage.what} {NOT_ASKED[stage.why]}
+              {stage.fromDesktop ? ' The move stays open, and this computer’s copy is unchanged, until that is known.' : ''}
+            </p>
+            <div className="q-first__actions">
+              <button type="button" className="q-btn q-btn--primary q-btn--lg" onClick={() => void check(stage.what, stage.fromDesktop, stage.why, stage.failure)}>
+                Look again
+              </button>
+            </div>
+          </>
         ) : (
           <>
             {where}
@@ -164,10 +298,10 @@ export function FirstScreen() {
             <p className="q-first__text">
               Nothing is here yet. Start with an empty Board, or bring in a Workspace you already have, from the desktop app or another server, as a Workspace file.
             </p>
-            {stage.kind === 'sending' ? (
+            {stage.kind === 'sending' || stage.kind === 'checking' ? (
               <div className="q-card q-progress q-first__progress">
-                <p className="q-progress__what q-first__sending" id="q-first-sending">
-                  Bringing in {stage.what}…
+                <p className="q-progress__what q-first__sending" id="q-first-sending" ref={statusRef} tabIndex={-1}>
+                  {stage.kind === 'checking' && stage.why === 'earlier' ? 'Looking for' : 'Bringing in'} {stage.what}…
                 </p>
                 <div
                   className={percent !== null && percent < 100 ? 'q-progress__bar' : 'q-progress__bar q-progress__bar--still'}
@@ -176,18 +310,29 @@ export function FirstScreen() {
                   aria-valuemin={0}
                   aria-valuemax={100}
                   aria-valuenow={percent ?? undefined}
-                  aria-valuetext={percent === null ? 'Starting' : percent >= 100 ? 'Sent; the server is reading the file' : `${percent} %`}
+                  aria-valuetext={sent ? 'Sent; waiting for the server' : percent === null ? 'Starting' : `${percent} %`}
                 >
                   {/* At 100 % the line is not left full: it becomes the still track, and the words say what happens. */}
                   {percent !== null && percent < 100 && <span className="q-progress__fill" style={{ width: `${percent}%` }} />}
                 </div>
                 <div className="q-progress__foot">
-                  <span className="q-progress__said" aria-hidden="true">
-                    {percent === null ? '…' : percent >= 100 ? 'Sent. The server is reading the file…' : `${formatSize(stage.sent)} of ${formatSize(stage.total)}`}
+                  <span className="q-progress__said" role="status">
+                    {stage.kind === 'checking'
+                      ? `${ASKING[stage.why]} Asking the server whether it is in…`
+                      : sent
+                        ? 'Sent. The server is reading the file…'
+                        : ''}
                   </span>
-                  <button type="button" className="q-btn q-btn--sm q-btn--soft q-first__stop" onClick={() => stop.current?.abort()}>
-                    Stop
-                  </button>
+                  {!sent && (
+                    <>
+                      <span className="q-progress__said" aria-hidden="true">
+                        {stage.kind === 'sending' && percent !== null ? `${formatSize(stage.sent)} of ${formatSize(stage.total)}` : '…'}
+                      </span>
+                      <button type="button" className="q-btn q-btn--sm q-btn--soft q-first__stop" onClick={() => stop.current?.abort()}>
+                        Stop
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             ) : (
@@ -205,6 +350,7 @@ export function FirstScreen() {
                         </p>
                       </div>
                       <button
+                        ref={moveRef}
                         type="button"
                         className="q-btn q-btn--primary q-btn--lg"
                         aria-label={`Bring in ${handover.name} from this computer (${formatSize(handover.size)})`}
@@ -212,6 +358,19 @@ export function FirstScreen() {
                         onClick={() => void send(handover.name, () => move!.file(), true)}
                       >
                         Bring in this Workspace
+                      </button>
+                    </div>
+                  )}
+                  {!handover && unready && (
+                    <div className="q-first__option">
+                      <div className="q-first__about">
+                        <p className="q-first__name-of">The Workspace from this computer</p>
+                        <p className="q-first__line" id="q-first-unready" role="alert">
+                          {unready}
+                        </p>
+                      </div>
+                      <button type="button" className="q-btn q-btn--soft q-btn--lg" aria-describedby="q-first-unready" onClick={() => setAsked((n) => n + 1)}>
+                        Try again
                       </button>
                     </div>
                   )}

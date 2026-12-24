@@ -177,6 +177,26 @@ export const workspace = {
   },
 
   /**
+   * M18: what became of an import whose file was sent but whose answer never came: asks the server whether it is still
+   * empty (it answers only once it has finished an import it is working on). Null: still empty. Else the Workspace is
+   * in, with the Members read again in place of the lost answer — `you_were` is not known any more, so `''`. Rejects
+   * when the server cannot be asked; locally 403 `forbidden`.
+   */
+  async checkImport(): Promise<ImportResult | null> {
+    const me = admin('bring in a Workspace file')
+    const info = await request<{ empty?: unknown }>('GET', '/api/workspace')
+    if (typeof info.empty !== 'boolean') throw new ApiError(200, 'internal', 'The server sent an unreadable response.')
+    if (info.empty) return null
+    const { members } = await request<{ members: Member[] }>('GET', '/api/members')
+    if (signedIn()?.id === me.id) {
+      const now = workspaceStore.getState()
+      if (now.empty) workspaceStore.setState({ ...now, empty: false }, true)
+      membersStore.setState({ members })
+    }
+    return { members: members.map((m) => ({ id: m.id, name: m.name, claimed: m.claimed !== false })), you_were: '' }
+  },
+
+  /**
    * M18: the Team Workspace as a Workspace file (`GET /api/workspace/export`), for an Admin. `name` is the server's
    * (`Content-Disposition`), else "Workspace.infall". Rejects with the ApiError; locally 403 `forbidden`.
    */
