@@ -188,6 +188,10 @@
     noticeText.textContent = text || '';
     notice.hidden = !text;
   }
+  // Said once by the app, whichever answer it comes with.
+  function showNoticeOf(view) {
+    if (view && typeof view.notice === 'string' && view.notice) showNotice(view.notice);
+  }
   $('notice-dismiss').addEventListener('click', function () {
     showNotice('');
     focusStart();
@@ -560,6 +564,7 @@
     var miRemove = li.querySelector('.mi-remove');
     var miMove = li.querySelector('.mi-move');
     var miCopy = li.querySelector('.mi-copy');
+    var miStay = li.querySelector('.mi-stay');
     var movedEl = li.querySelector('.entry-moved');
     var cta = li.querySelector('.entry-cta');
     var moveForm = li.querySelector('.move');
@@ -605,6 +610,10 @@
     // main action opens the server; the copy here opens read-only from its menu.
     var movedTo = local && typeof entry.movedTo === 'string' && entry.movedTo ? entry.movedTo : '';
     var movedText = movedTo ? 'Moved to ' + hostOf(movedTo) : '';
+    // A move of it waits for a Team server to take it (Contract C): the row says so, and its
+    // menu cancels it.
+    var waitsFor = local && !movedTo && typeof entry.moveWaiting === 'string' ? entry.moveWaiting : '';
+    var waitingText = waitsFor ? 'Waiting to move to ' + hostOf(waitsFor) : '';
     var uid = 'entry-' + index;
     var now = Date.now();
     var whenText = whenOpened(entry.lastOpened, now);
@@ -633,6 +642,12 @@
       whenEl.hidden = true;
       li.classList.add('moved');
     }
+    if (waitsFor) {
+      whereEl.textContent = '';
+      movedEl.textContent = waitingText;
+      movedEl.title = waitsFor;
+      movedEl.hidden = false;
+    }
     if (!whereEl.textContent) whereEl.hidden = true;
     whenEl.textContent = whenText;
     if (known(entry.lastOpened)) whenEl.title = 'Opened ' + fullDate(entry.lastOpened);
@@ -646,6 +661,7 @@
       ? 'Local Workspace' + (entry.preset ? ', ' + (PRESET_NAMES[entry.preset] || entry.preset) : '')
       : 'Team Workspace at ' + (entry.address || '');
     if (movedTo) kindWords = 'Local Workspace, ' + movedText + ', read-only here';
+    if (waitsFor) kindWords += ', ' + waitingText;
     var meta = li.querySelector('.entry-meta');
     open.setAttribute('aria-label', movedTo ? 'Open ' + entry.name + ' on the server' : 'Open ' + entry.name);
     open.setAttribute('aria-describedby', uid + '-meta');
@@ -670,13 +686,23 @@
       miCopy.parentNode.removeChild(miCopy);
       miCopy = null;
     }
+    if (waitsFor) {
+      miMove.parentNode.removeChild(miMove);
+      miMove = null;
+      miStay.hidden = false;
+    } else {
+      miStay.parentNode.removeChild(miStay);
+      miStay = null;
+    }
     if (!local) miMove = null;
     var items = Array.prototype.slice.call(menu.querySelectorAll('[role="menuitem"]'));
 
     moreBtn.setAttribute('aria-label', 'More for ' + entry.name);
     moreBtn.title = movedTo
       ? 'Open this copy, rename, export, show in folder, delete'
-      : 'Rename, ' + (local ? 'export, show in folder, move to a Team server, delete' : 'forget');
+      : 'Rename, ' + (local
+        ? 'export, show in folder, ' + (waitsFor ? 'cancel the move' : 'move to a Team server') + ', delete'
+        : 'forget');
 
     moveForm.id = uid + '-move';
     moveForm.setAttribute('aria-labelledby', uid + '-move-title');
@@ -1000,7 +1026,34 @@
       }));
     }
 
+    if (miStay) {
+      miStay.addEventListener('click', fromMenu(function () {
+        cancelMove();
+      }));
+    }
+
     // ---- move to a Team server ----
+
+    function cancelMove() {
+      if (busy) return;
+      row.showError('');
+      row.showStatus('');
+      setBusy(true);
+      invoke('workspace_move_cancel', { id: entry.id }).then(
+        function () {
+          setBusy(false);
+          announce('The move of ' + entry.name + ' was cancelled.');
+          reload(function () {
+            focusRow(entry.id, 'more');
+          });
+        },
+        function (reason) {
+          setBusy(false);
+          row.showError(sentence(reason, 'The move could not be cancelled. Try again.'));
+          moreBtn.focus();
+        }
+      );
+    }
 
     moveInput.addEventListener('input', function () {
       row.showMoveError('');
@@ -1321,6 +1374,7 @@
       function (view) {
         recentError.hidden = true;
         entries = newestFirst((view && Array.isArray(view.workspaces) && view.workspaces) || []);
+        showNoticeOf(view);
         render();
         if (then) then(view);
       },
@@ -1405,9 +1459,16 @@
 
   lookForUpdate();
   updateTimer = window.setInterval(lookForUpdate, 20000);
+  // The app says when it has changed: a version became ready, or was withdrawn.
+  window.addEventListener('infall-update', lookForUpdate);
 
-  reload(function (view) {
-    if (view && typeof view.notice === 'string' && view.notice) showNotice(view.notice);
-    focusStart();
+  // The app has something to say after this page asked: an update that could not be
+  // installed, say. Only the notice: a name being typed in a row stays.
+  window.addEventListener('infall-notice', function () {
+    invoke('start_view').then(showNoticeOf, function () {
+      reload();
+    });
   });
+
+  reload(focusStart);
 })();

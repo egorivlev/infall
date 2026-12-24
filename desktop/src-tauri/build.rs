@@ -29,6 +29,7 @@ fn main() {
             "workspace_reveal",
             // Moving a Local Workspace onto a Team server (docs/specs/team-move.md, Contract C).
             "workspace_move",
+            "workspace_move_cancel",
             // Updates (docs/specs/release.md, section 11): what is ready, and installing it.
             "update_view",
             "update_install",

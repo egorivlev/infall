@@ -91,7 +91,7 @@ pub fn move_workspaces(old: &Path, new: &Path) -> Moved {
     }
     let _ = fs::remove_dir(&from);
     // A pending move's file: moved the same way, or left (its move then has no file in the new
-    // folder, and the page is told there is nothing to hand over; moving again makes a new one).
+    // folder, and it is written again when the server's page asks: `moving`).
     let (moves_from, moves_to) = (old.join(MOVES_DIR), new.join(MOVES_DIR));
     for name in folder_names(&moves_from, false) {
         let target = moves_to.join(&name);
@@ -343,6 +343,25 @@ mod tests {
         assert_eq!(names.len(), 2);
         // Again: nothing to do.
         assert_eq!(move_workspaces(&r.old, &r.new), Moved::default());
+    }
+
+    /// The app takes the local folder (`folder_lock`) before the move, so it is already there.
+    #[test]
+    fn workspaces_move_into_a_local_folder_that_is_already_this_copys() {
+        use crate::folder_lock::{FolderLock, NotTaken};
+        use std::time::Duration;
+        let r = roots();
+        workspace(&r.old, "aaa", "first");
+        let _lock = FolderLock::take(&r.new, Duration::ZERO).unwrap();
+        let moved = move_workspaces(&r.old, &r.new);
+        assert_eq!(moved.moved, ["aaa"]);
+        assert!(moved.left.is_empty() && moved.stale.is_empty());
+        assert!(r.new.join(LOCAL_DIR).join("aaa/workspace.sqlite").is_file());
+        assert!(!r.old.join(LOCAL_DIR).exists());
+        assert!(matches!(
+            FolderLock::take(&r.new, Duration::ZERO),
+            Err(NotTaken::InUse)
+        ));
     }
 
     #[cfg(unix)]

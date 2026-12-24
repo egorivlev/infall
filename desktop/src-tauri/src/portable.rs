@@ -678,6 +678,6 @@ mod tests {
                 .map_err(|e| e.to_string())
         });
         assert!(refused.is_err());
-        assert_eq!(registry.list().len(), 3);
+        assert_eq!(registry.list().unwrap().len(), 3);
     }
 }

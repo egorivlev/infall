@@ -8,6 +8,8 @@ mod bridge;
 mod chrome;
 mod datadir;
 mod files;
+mod folder_lock;
+mod moving;
 mod portable;
 mod rename;
 mod server_version;

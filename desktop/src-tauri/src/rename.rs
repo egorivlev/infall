@@ -302,7 +302,7 @@ mod tests {
         assert!(entry_names(n).iter().all(|e| !e.ends_with(STAGING_SUFFIX)));
         // The Registry reads the moved list and finds the Workspace where it now is.
         let registry = crate::workspaces::Registry::new(n.clone(), n.clone());
-        assert_eq!(registry.list().len(), 1);
+        assert_eq!(registry.list().unwrap().len(), 1);
         assert_eq!(
             fs::read_to_string(registry.db_path("aaa")).unwrap(),
             "first"
@@ -347,6 +347,52 @@ mod tests {
                 .is_file()
         );
         assert!(!config_old.exists() && !data_old.exists());
+    }
+
+    /// The app takes the data folder (`folder_lock`) before the move, so the new folder is
+    /// already there, with the locked file in it.
+    #[test]
+    fn everything_moves_when_the_new_folder_is_already_this_copys() {
+        use crate::folder_lock::{FolderLock, NotTaken};
+        use std::time::Duration;
+
+        // macOS: one folder for everything.
+        let r = roots();
+        old_app(&r.old);
+        let lock = FolderLock::take(&r.new, Duration::ZERO).unwrap();
+        let before = entry_names(&r.new);
+        assert_eq!(before.len(), 1, "only the locked file: {before:?}");
+        let renamed = move_app_folders(&pairs(&r), &r.new);
+        assert_eq!(renamed.workspaces.moved, ["aaa", "bbb"]);
+        assert!(renamed.left.is_empty() && renamed.left_in.is_empty());
+        assert!(r.new.join("workspaces/aaa/workspace.sqlite").is_file());
+        assert!(r.new.join("runner.json").is_file() && r.new.join("moves/m.infall").is_file());
+        assert!(!r.old.exists() && !r.new.join(MARKER).exists());
+        let registry = crate::workspaces::Registry::new(r.new.clone(), r.new.clone());
+        assert_eq!(registry.list().unwrap().len(), 1);
+        // The folder is still this copy's: the move neither replaced nor removed the file.
+        assert!(r.new.join(&before[0]).is_file());
+        assert!(matches!(
+            FolderLock::take(&r.new, Duration::ZERO),
+            Err(NotTaken::InUse)
+        ));
+        drop(lock);
+
+        // Linux: the data folder is there, the config folder is not.
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = |kind: &str, id: &str| tmp.path().join(kind).join(id);
+        old_app(&folder("share", OLD_IDENTIFIER));
+        fs::create_dir_all(folder("config", OLD_IDENTIFIER)).unwrap();
+        fs::write(folder("config", OLD_IDENTIFIER).join("runner.json"), "{}").unwrap();
+        let _lock = FolderLock::take(&folder("share", NEW), Duration::ZERO).unwrap();
+        let pairs: Vec<_> = ["config", "share"]
+            .map(|kind| (folder(kind, OLD_IDENTIFIER), folder(kind, NEW)))
+            .into();
+        let renamed = move_app_folders(&pairs, &folder("config", NEW));
+        assert_eq!(renamed.workspaces.moved, ["aaa", "bbb"]);
+        assert!(renamed.left.is_empty());
+        assert!(!folder("share", OLD_IDENTIFIER).exists());
+        assert!(!folder("config", OLD_IDENTIFIER).exists());
     }
 
     #[test]

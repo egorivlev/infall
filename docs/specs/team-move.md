@@ -76,23 +76,37 @@ workspace_move({ id: string, address: string }): void
   // Local only. Checks the address as workspace_connect does, writes a Workspace file of that
   // Workspace to a private temporary place, remembers a pending move { id, origin, file },
   // remembers the Team Workspace (as workspace_connect does) and opens it.
+workspace_move_cancel({ id: string }): void
+  // Forgets the pending move of that Local Workspace, with its file. The Workspace stays.
 ```
 
-`WorkspaceEntry` gains `movedTo: string | null` (the Team origin; local only). A moved entry opens read-only (`read_only: true`), and its row shows **Moved to <host>** with **Open on the server** (calls `workspace_connect` with that origin) in place of Open; Export…, Show in folder and Remove… stay.
+`WorkspaceEntry` gains `movedTo: string | null` (the Team origin; local only). A moved entry opens read-only (`read_only: true`), and its row shows **Moved to <host>** with **Open on the server** (calls `workspace_connect` with that origin) in place of Open; Export…, Show in folder and Remove… stay. It also gains `moveWaiting: string | null` (the Team origin of a pending move): the row says **Waiting to move to <host>**, and its menu has **Cancel the move**.
 
 Bridge (`window.infallDesktop`, main window, only on the origin of a pending move):
 
 ```ts
-moveHandover(): Promise<{ name: string; size: number } | null>
+moveHandover(): Promise<{ name: string; size: number; sent: boolean } | null>
   // The pending move's Workspace name and file size, or null when there is none for this origin.
+  // The file is made again first when the Workspace has changed since it was written. When that
+  // fails it rejects with a sentence, and the move stays pending.
+  // sent: a page already took the file of this move and has not said what became of it with
+  // moveDone (also across restarts of the app): it is not known whether the server has the
+  // Workspace. False otherwise. An app from before 24 December 2026 does not send the field.
+  // With sent: true the file is not made again here, so that cannot make it reject: the page
+  // needs the name to ask. It is made again, if it has to be, when the page calls moveFile().
 moveFile(): Promise<Uint8Array>
   // The file's bytes (the page then POSTs them to /api/workspace/import itself, with its session).
 moveDone(result: { ok: boolean }): Promise<void>
   // ok: the shell marks the Local Workspace movedTo = this origin, deletes the temporary file,
-  // and forgets the pending move. Not ok: keeps it, so the Admin can try again.
+  // and forgets the pending move. Not ok: keeps it, so the Admin can try again, and it is an
+  // ordinary waiting move again (sent: false).
+  // Either may come from a later page than the one that took the file: with sent: true, a page
+  // that finds out whether the Workspace arrived answers without calling moveFile() again.
 ```
 
-A pending move older than 7 days, or whose origin is forgotten, is dropped with its file.
+Between `moveFile()` and `moveDone` the server may have the Workspace: until the page answers, the Local Workspace does not open (a sentence says why), so nothing is changed in it unnoticed. The Member can open the server again, or cancel the move.
+
+A pending move older than 7 days (unless its file was taken and not answered for), or whose origin is forgotten, is dropped with its file.
 
 ## The web UI
 
