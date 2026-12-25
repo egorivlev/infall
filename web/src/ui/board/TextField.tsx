@@ -1,10 +1,11 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import type { KeyboardEvent } from 'react'
+import type { FocusEvent, KeyboardEvent } from 'react'
 import { keyboardTaken, returnFocus } from './focus'
 import { typedIn } from './typedIn'
 import { UNSENT_MESSAGE, offerIfGone, offerUnsent } from './useBoardActions'
 import type { Typed } from './useBoardActions'
 import { useUnsent } from '../unsent'
+import { windowLeft } from '../windowLeft'
 
 type Props = {
   /** Which words these are, e.g. `title:<card id>`. */
@@ -118,7 +119,10 @@ export function TextField({ name, label, value, multiline, placeholder, classNam
       opened.current = value
       setDraft(value)
     },
-    onBlur: commit,
+    onBlur: (e: FocusEvent<HTMLElement>) => {
+      const emptied = held.current.draft?.trim() === '' && held.current.value !== ''
+      if (!emptied || !windowLeft(e.currentTarget)) commit()
+    },
     onKeyDown,
   }
   return (

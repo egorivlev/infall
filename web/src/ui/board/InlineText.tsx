@@ -4,6 +4,7 @@ import { keyboardTaken, returnFocus } from './focus'
 import { typedIn } from './typedIn'
 import { UNSENT_MESSAGE, offerIfGone, offerUnsent } from './useBoardActions'
 import { useUnsent } from '../unsent'
+import { windowLeft } from '../windowLeft'
 
 type Props = {
   initial: string
@@ -94,7 +95,9 @@ export function InlineText({ initial, draft, confirm, label, placeholder, classN
       placeholder={placeholder}
       rows={confirm === 'enter' ? 2 : 3}
       onKeyDown={onKeyDown}
-      onBlur={() => finish(true)}
+      onBlur={(e) => {
+        if (e.currentTarget.value.trim() !== '' || !windowLeft(e.currentTarget)) finish(true)
+      }}
       onMouseDown={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
     />

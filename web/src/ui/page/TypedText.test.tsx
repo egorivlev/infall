@@ -380,6 +380,54 @@ describe('an editor open while someone else changes the same words', () => {
     expect(sent()).toEqual([ops.remove('b1')])
   })
 
+  describe('when the window loses the keyboard', () => {
+    // The field stays the page's active element then, and still gets a blur.
+    const leaveWindow = (field: HTMLElement) => {
+      expect(field).toHaveFocus()
+      fireEvent.blur(field)
+    }
+
+    it('a Block that was emptied stays, open, and takes what is typed after', () => {
+      open()
+      const field = editBlock()
+      fireEvent.change(field, { target: { value: '' } })
+      leaveWindow(field)
+      expect(submit).not.toHaveBeenCalled()
+      expect(field).toBeInTheDocument()
+      fireEvent.change(field, { target: { value: 'Copied from over there' } })
+      act(() => field.blur())
+      expect(sent()).toEqual([ops.setBlockText('b1', 'Copied from over there')])
+    })
+
+    it('so does a new one that is still empty, until it is left', () => {
+      pageStore.setState({ blocks: [block('b1', 'a', '1', '')] })
+      open()
+      const field = editBlock()
+      leaveWindow(field)
+      expect(submit).not.toHaveBeenCalled()
+      act(() => field.blur())
+      expect(sent()).toEqual([ops.remove('b1')])
+    })
+
+    it('an emptied Block is removed when it is left in the page, with Undo', () => {
+      open()
+      const field = editBlock()
+      fireEvent.change(field, { target: { value: '' } })
+      leaveWindow(field)
+      act(() => field.blur())
+      expect(sent()).toEqual([ops.remove('b1')])
+      expect(toast()).toHaveTextContent('Undo')
+    })
+
+    it('what was typed is saved', () => {
+      open()
+      const field = editBlock()
+      fireEvent.change(field, { target: { value: 'Rewritten' } })
+      leaveWindow(field)
+      expect(sent()).toEqual([ops.setBlockText('b1', 'Rewritten')])
+    })
+  })
+
   it('Visual: Done without typing sends nothing', () => {
     pageStore.setState({ blocks: [visual('v1', 'a', '2', 'Bloch  sphere', '<p>one</p>\r\n<p>two</p>')] })
     open()

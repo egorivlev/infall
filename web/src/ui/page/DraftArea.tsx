@@ -4,6 +4,7 @@ import { keyboardTaken } from '../board/focus'
 import { typedIn } from '../board/typedIn'
 import { UNSENT_MESSAGE, offerUnsent } from '../board/useBoardActions'
 import { useUnsent } from '../unsent'
+import { windowLeft } from '../windowLeft'
 
 export type DraftResult = {
   /** false when the person pressed Esc. */
@@ -40,7 +41,8 @@ function grow(el: HTMLTextAreaElement) {
 /**
  * An in-place editor that owns its draft: the textarea is uncontrolled, so typing re-renders
  * nothing — not this component, not its siblings, not the Board — and remote updates to the same
- * text never overwrite what is being typed. Blur or the confirm key finishes, Esc cancels. If it
+ * text never overwrite what is being typed. Blur or the confirm key finishes (while it is empty, not a blur of
+ * the whole window), Esc cancels. If it
  * unmounts because the thing was removed elsewhere, nothing is reported.
  */
 export function DraftArea({ initial, label, confirm, selectAll, className, placeholder, describedBy, onFinish, draft, onAbandon }: Props) {
@@ -116,7 +118,9 @@ export function DraftArea({ initial, label, confirm, selectAll, className, place
       spellCheck
       onInput={(e) => grow(e.currentTarget)}
       onKeyDown={onKeyDown}
-      onBlur={() => finish(true, false)}
+      onBlur={(e) => {
+        if (e.currentTarget.value.trim() !== '' || !windowLeft(e.currentTarget)) finish(true, false)
+      }}
     />
   )
 }
