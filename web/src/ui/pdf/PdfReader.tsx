@@ -6,6 +6,7 @@ import type { KeyboardEvent } from 'react'
 import { pdfFiles, useBoard, useSession } from '../../lib'
 import { pagePanel } from '../bridge'
 import { toasts } from '../board/toastStore'
+import { letter } from '../keys'
 import { saveBytesFile } from '../page/files'
 import { desktopOpenExternally } from './desktop'
 import { hasNoText, openPdf } from './engine'
@@ -315,7 +316,7 @@ export function PdfReader({ target, full, onClose }: Props) {
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     const inField = e.target instanceof HTMLElement && e.target.closest('input, textarea, select') !== null
     const mod = (MAC ? e.metaKey : e.ctrlKey) && !e.altKey
-    if (mod && e.key.toLowerCase() === 'f') {
+    if (mod && letter(e) === 'f') {
       e.preventDefault()
       e.stopPropagation()
       openFind()
@@ -377,7 +378,7 @@ export function PdfReader({ target, full, onClose }: Props) {
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
       const mod = (MAC ? e.metaKey : e.ctrlKey) && !e.altKey
-      if (!mod || e.key.toLowerCase() !== 'f') return
+      if (!mod || letter(e) !== 'f') return
       const at = document.activeElement
       if (at && at !== document.body && !rootRef.current?.contains(at)) return
       e.preventDefault()

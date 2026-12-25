@@ -5,13 +5,16 @@ import { STATUS_LABEL } from './status'
 import type { BoardNode, CardNodeType, ConnectionEdgeType, FrameNodeType } from './types'
 import type { Transient } from './uiStore'
 
-type CardEntry = { vm: CardVM; selected: boolean; t: Transient | undefined; raised: boolean; readOnly: boolean; suggested: boolean; node: CardNodeType }
-type FrameEntry = { vm: FrameVM; selected: boolean; t: Transient | undefined; count: number; readOnly: boolean; node: FrameNodeType }
+type CardEntry = { vm: CardVM; selected: boolean; kept: boolean; t: Transient | undefined; raised: boolean; readOnly: boolean; suggested: boolean; node: CardNodeType }
+type FrameEntry = { vm: FrameVM; selected: boolean; kept: boolean; t: Transient | undefined; count: number; readOnly: boolean; node: FrameNodeType }
 type EdgeEntry = { vm: ConnectionVM; selected: boolean; from: string; to: string; edge: ConnectionEdgeType }
 
-// Cards are focused by the Board's own Tab handling (reading order), not by the browser's tab sequence.
+// Cards and Frames are focused by the Board's own keys (Tab in reading order, F), not by the browser's tab sequence.
 const CARD_DOM = { 'aria-roledescription': 'Card', tabIndex: -1 }
-const FRAME_DOM = { 'aria-roledescription': 'Frame' }
+// React Flow gives every node `pointer-events: all` inline, over any stylesheet. The inside of a Frame is the Board's:
+// only its title and corners take the pointer (board.css).
+const FRAME_STYLE = { pointerEvents: 'none' } as const
+const FRAME_DOM = { 'aria-roledescription': 'Frame', tabIndex: -1 }
 const EDGE_DOM = { 'aria-roledescription': 'Connection' }
 
 export type NodeInputs = {
@@ -19,6 +22,7 @@ export type NodeInputs = {
   frames: readonly FrameVM[]
   counts: ReadonlyMap<string, string[]>
   selected: ReadonlySet<string>
+  keeping?: boolean // Space keeps them selected: each gets a mark, and its name says so
   transient: ReadonlyMap<string, Transient>
   raised: string | null // a Card with an open menu or editor sits above its neighbours
   readOnly: boolean
@@ -38,26 +42,27 @@ export function createNodeBuilder() {
       const selected = i.selected.has(vm.id)
       const t = i.transient.get(vm.id)
       const count = i.counts.get(vm.id)?.length ?? 0
+      const kept = selected && i.keeping === true
       let e = frameCache.get(vm.id)
-      if (!e || e.vm !== vm || e.selected !== selected || e.t !== t || e.count !== count || e.readOnly !== i.readOnly) {
+      if (!e || e.vm !== vm || e.selected !== selected || e.kept !== kept || e.t !== t || e.count !== count || e.readOnly !== i.readOnly) {
         const node: FrameNodeType = {
           id: vm.id,
           type: 'frame',
           position: { x: t?.x ?? vm.x, y: t?.y ?? vm.y },
           width: t?.w ?? vm.w,
           height: t?.h ?? vm.h,
-          data: { frame: vm, count },
+          data: { frame: vm, count, kept },
           selected,
           draggable: !i.readOnly,
           dragHandle: '.qb-frame__label',
           connectable: false,
           deletable: false,
-          focusable: false,
           zIndex: -1,
-          ariaLabel: `Frame: ${vm.title || 'Untitled'}, ${count} ${count === 1 ? 'Card' : 'Cards'}`,
+          style: FRAME_STYLE,
+          ariaLabel: `Frame: ${vm.title || 'Untitled'}, ${count} ${count === 1 ? 'Card' : 'Cards'}${kept ? ', selected' : ''}`,
           domAttributes: FRAME_DOM,
         }
-        e = { vm, selected, t, count, readOnly: i.readOnly, node }
+        e = { vm, selected, kept, t, count, readOnly: i.readOnly, node }
       }
       nextFrames.set(vm.id, e)
       out.push(e.node)
@@ -67,11 +72,13 @@ export function createNodeBuilder() {
       const t = i.transient.get(vm.id)
       const raised = i.raised === vm.id
       const suggested = i.suggested?.has(vm.id) ?? false
+      const kept = selected && i.keeping === true
       let e = cardCache.get(vm.id)
       if (
         !e ||
         e.vm !== vm ||
         e.selected !== selected ||
+        e.kept !== kept ||
         e.t !== t ||
         e.raised !== raised ||
         e.readOnly !== i.readOnly ||
@@ -83,17 +90,17 @@ export function createNodeBuilder() {
           position: { x: t?.x ?? vm.x, y: t?.y ?? vm.y },
           width: vm.w,
           height: vm.h,
-          data: { card: vm },
+          data: { card: vm, kept },
           className: suggested ? 'is-suggested' : undefined,
           selected,
           draggable: !i.readOnly,
           connectable: !i.readOnly,
           deletable: false,
           zIndex: raised ? 10 : 0,
-          ariaLabel: `${vm.title || 'Untitled'} — ${STATUS_LABEL[vm.status]}`,
+          ariaLabel: `${vm.title || 'Untitled'} — ${STATUS_LABEL[vm.status]}${kept ? ', selected' : ''}`,
           domAttributes: CARD_DOM,
         }
-        e = { vm, selected, t, raised, readOnly: i.readOnly, suggested, node }
+        e = { vm, selected, kept, t, raised, readOnly: i.readOnly, suggested, node }
       }
       nextCards.set(vm.id, e)
       out.push(e.node)

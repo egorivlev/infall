@@ -357,6 +357,17 @@ describe('the keyboard', () => {
     expect(screen.getByText('Starts from now on main')).toBeInTheDocument()
   })
 
+  it('N is found by its place on a keyboard without Latin letters, and is no N with AltGr', async () => {
+    await show()
+    const box = list()
+    act(() => box.focus())
+    expect(fireEvent.keyDown(box, { key: 'ń', code: 'KeyN', ctrlKey: true, altKey: true })).toBe(true)
+    expect(box).toHaveFocus()
+    expect(fireEvent.keyDown(box, { key: 'т', code: 'KeyN' })).toBe(false)
+    expect(field()).toHaveFocus()
+    expect(field()).toHaveValue('')
+  })
+
   it('in the detail the keyboard keeps its place: a ◆ chosen, a Checkpoint added; Esc goes back to the graph', async () => {
     await show()
     const box = list()

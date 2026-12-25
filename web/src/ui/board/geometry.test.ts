@@ -2,9 +2,14 @@ import { describe, expect, it } from 'vitest'
 import {
   arrowPath,
   boundsOf,
+  edgeDelta,
+  firstCardIn,
   fitBounds,
+  frameAround,
   frameMembers,
+  frameToShow,
   isCramped,
+  moveEdges,
   nudge,
   nudgeDelta,
   readingOrder,
@@ -49,6 +54,49 @@ describe('readingOrder', () => {
       card('l3', 20, 200),
     ]
     expect(readingOrder(cards, [right, left])).toEqual(['l1', 'l2', 'l3', 'r1', 'loose'])
+  })
+})
+
+describe('a Card and its Frame', () => {
+  const outer = frame('outer', 0, 0, 1000, 800)
+  const inner = frame('inner', 400, 100, 400, 300)
+  const cards = [card('late', 420, 300), card('first', 20, 20), card('early', 420, 120), card('loose', 2000, 0)]
+
+  it('is the smallest Frame around its centre, or none', () => {
+    expect(frameAround(cards[0]!, [outer, inner])?.id).toBe('inner')
+    expect(frameAround(cards[1]!, [inner, outer])?.id).toBe('outer')
+    expect(frameAround(cards[3]!, [outer, inner])).toBeUndefined()
+  })
+
+  it('a Frame’s first Card is the first of its own in reading order', () => {
+    expect(firstCardIn(outer, cards, [outer, inner])).toBe('first')
+    expect(firstCardIn(inner, cards, [outer, inner])).toBe('early')
+    expect(firstCardIn(frame('empty', 0, 5000, 500, 500), cards, [outer])).toBeUndefined()
+  })
+})
+
+describe('what of a Frame to show', () => {
+  it('is all of it with its title where it fits, else as much as fits from its title on', () => {
+    expect(frameToShow(frame('f', 10, 100, 500, 300), 1000, 800)).toEqual({ x: 10, y: 60, w: 500, h: 340 })
+    expect(frameToShow(frame('f', 10, 100, 5000, 300), 1000, 800)).toEqual({ x: 10, y: 60, w: 900, h: 340 })
+    expect(frameToShow(frame('f', 10, 100, 500, 3000), 1000, 800)).toEqual({ x: 10, y: 60, w: 500, h: 720 })
+  })
+})
+
+describe('the edges of a Frame', () => {
+  it('Alt and arrows are 24 units, 8 with Shift', () => {
+    expect(edgeDelta('ArrowRight', false)).toEqual({ dx: 24, dy: 0 })
+    expect(edgeDelta('ArrowUp', true)).toEqual({ dx: 0, dy: -8 })
+    expect(edgeDelta('a', false)).toBeNull()
+  })
+
+  it('move right and down, never the place, down to the smallest size and no further', () => {
+    const f = frame('f', 5, 6, 200, 130)
+    expect(moveEdges([f], { dx: 24, dy: 0 })).toEqual([frame('f', 5, 6, 224, 130)])
+    expect(moveEdges([f], { dx: 0, dy: -24 })).toEqual([frame('f', 5, 6, 200, 120)])
+    const small = frame('s', 0, 0, 100, 90)
+    expect(moveEdges([small], { dx: -24, dy: 0 })).toEqual([small])
+    expect(moveEdges([small], { dx: 0, dy: 8 })).toEqual([frame('s', 0, 0, 100, 98)])
   })
 })
 

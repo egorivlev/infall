@@ -1,9 +1,9 @@
 // A run of arrow presses on the same selection (docs/specs/undo.md decision 3). Like a drag, it moves the Cards and
 // Frames at once on this screen only, and what it comes to is sent once, when it ends: one request and one step of
-// Undo, however long a key is held.
+// Undo, however long a key is held. With Alt the arrows move the edges of Frames instead: a run of the same kind.
 import { whileLeaving } from '../../lib/http'
-import { nudge, nudgeDelta } from './geometry'
-import type { Positioned } from './geometry'
+import { moveEdges, nudge, nudgeDelta } from './geometry'
+import type { Rect } from './geometry'
 import { ui } from './uiStore'
 
 /** A run ends this long after the last arrow key is let go. */
@@ -14,7 +14,10 @@ export const PAUSE_MS = 500
  */
 export const HELD_MS = 2500
 
-type Run = { items: Positioned[]; send: (items: readonly Positioned[]) => void }
+/** What the arrows change: where Cards and Frames are, or how large Frames are. */
+type What = 'place' | 'size'
+type Item = Rect & { id: string }
+type Run = { what: What; items: Item[]; send: (items: readonly Item[]) => void }
 
 let run: Run | null = null
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -29,7 +32,8 @@ function endIn(ms: number) {
   timer = setTimeout(() => end(), ms)
 }
 function onKeyDown(e: KeyboardEvent) {
-  if (!isArrow(e.key) && e.key !== 'Shift') end()
+  const ofTheRun = isArrow(e.key) || e.key === 'Shift' || (e.key === 'Alt' && run?.what === 'size')
+  if (!ofTheRun) end()
 }
 function onKeyUp(e: KeyboardEvent) {
   if (isArrow(e.key)) endIn(PAUSE_MS)
@@ -56,14 +60,18 @@ function end(e?: Event) {
 }
 
 export const arrowRun = {
-  /** One press: `items` are the selected Cards and Frames where the Board has them, `send` what sends their new places. */
-  press(items: readonly Positioned[], by: { dx: number; dy: number }, send: Run['send']) {
-    const before = run?.items
-    if (before && (before.length !== items.length || before.some((b, i) => b.id !== items[i]?.id))) end()
+  /** One press: `items` are the selected Cards and Frames as the Board has them, `send` what sends them as they are then. */
+  press(what: What, items: readonly Item[], by: { dx: number; dy: number }, send: Run['send']) {
+    const before = run
+    const same = before?.what === what && before.items.length === items.length && before.items.every((b, i) => b.id === items[i]?.id)
+    if (before && !same) end()
     if (!run) listen(true)
-    run = { items: nudge(run?.items ?? items, by), send }
-    ui.setTransient(new Map(run.items.map(({ id, x, y }) => [id, { x, y }])))
+    const from = run?.items ?? items
+    run = { what, items: what === 'size' ? moveEdges(from, by) : nudge(from, by), send }
+    ui.setTransient(new Map(run.items.map(({ id, x, y, w, h }) => [id, what === 'size' ? { w, h } : { x, y }])))
     endIn(HELD_MS)
   },
   end: () => end(),
+  /** A run is under way that nothing was sent of. */
+  waiting: () => run !== null,
 }

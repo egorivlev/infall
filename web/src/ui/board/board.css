@@ -40,13 +40,15 @@
 .qb-board .react-flow__node.draggable { cursor: grab; }
 .qb-board .react-flow__node.draggable.dragging { cursor: grabbing; }
 .qb-board .react-flow__node:focus { outline: none; }
-.qb-board .react-flow__node-card:focus-visible { outline: 2px solid var(--q-accent); outline-offset: 2px; border-radius: var(--q-r); }
+/* The ring is drawn in Board units: wider further out, or it could not be told there which Card has the focus. */
+.qb-board .react-flow__node:focus-visible > :is(.qb-card, .qb-frame) { outline: 2px solid var(--q-accent); outline-offset: 2px; }
+.qb-board .react-flow__node:focus-visible > :is(.qb-card--compact, .qb-frame--compact) { outline-width: 5px; outline-offset: 4px; }
+.qb-board .react-flow__node:focus-visible > :is(.qb-card--tile, .qb-frame--tile) { outline-width: 12px; outline-offset: 8px; }
 .qb-board .react-flow__nodesselection-rect { background: transparent; border: 1px dashed var(--q-line); }
 .qb-board .react-flow__edge { cursor: pointer; }
 
-/* Frames are passive: their body lets clicks through to the Board (pan, double-click, box select).
-   The title is the grip; corners resize. */
-.qb-board .react-flow__node-frame { pointer-events: none; }
+/* Frames are passive: their body lets the pointer through to the Board (pan, double-click, box select; elements.ts,
+   FRAME_STYLE). The title is the grip; corners resize. */
 .qb-board .react-flow__node-frame .qb-frame__label,
 .qb-board .react-flow__node-frame .react-flow__resize-control { pointer-events: all; }
 
@@ -76,6 +78,25 @@
   border-color: color-mix(in oklch, var(--st) 45%, var(--q-line-soft));
 }
 .qb-card.is-dead.is-selected { border-color: var(--q-accent); }
+
+/* Kept selected with Space: a tick on the corner of a Card, or before the title of a Frame. */
+.qb-kept {
+  --size: 16px;
+  position: absolute;
+  z-index: 1;
+  top: calc(var(--size) * -.45);
+  right: calc(var(--size) * -.45);
+  width: var(--size);
+  height: var(--size);
+  border-radius: 50%;
+  background: var(--q-accent);
+  color: var(--q-accent-ink);
+  pointer-events: none;
+}
+.qb-kept svg { display: block; width: 100%; height: 100%; }
+.qb-card--compact > .qb-kept { --size: 30px; }
+.qb-card--tile > .qb-kept { --size: 56px; }
+.qb-frame__label > .qb-kept { --size: 1.1em; position: static; align-self: center; flex: none; }
 
 .qb-card__status {
   display: inline-flex;

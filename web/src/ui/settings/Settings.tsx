@@ -1,9 +1,10 @@
 // Settings (route /settings/<section>): a list of sections on the left, the chosen section's controls on the right.
 // Every change applies at once. Appearance and Board are this device's (prefs.ts); AI access is the server's.
-import { useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import type { FormEvent, RefObject } from 'react'
 import { runs, session, useRuns, useWorkspace, workspace } from '../../lib'
 import type { Member } from '../../lib'
+import { isMac, undoKeys } from '../board/undoActions'
 import { desktopSwitchWorkspace } from '../bridge'
 import { saveBytesFile } from '../page/files'
 import { describeError, errorStatus, serverSentence } from '../shell/errorMessages'
@@ -183,7 +184,52 @@ function BoardSection({ headingRef }: HeadingProps) {
         <p className="q-hint">These keys work on the Board whenever you are not typing in a field.</p>
         </div>
       </div>
+      <BoardKeys />
     </section>
+  )
+}
+
+/** Every other key of the Board (ui/DESIGN.md, "Board", Keyboard; ui/board/index.tsx). */
+function BoardKeys() {
+  const mac = isMac()
+  const alt = mac ? 'Option' : 'Alt'
+  const keys: [keys: string[], does: string][] = [
+    [['Tab'], 'The next Card; with Shift the one before'],
+    [['Space'], 'Select it and keep it while Tab moves on; again to let it go'],
+    [['F'], 'From a Card to its Frame, from a Frame to its first Card'],
+    [['Enter'], 'Edit the title'],
+    [['O'], 'Open the Card’s Page'],
+    [['I'], 'Into the Card’s panel; Esc comes back'],
+    [['Arrows'], 'Move what is selected by 8; with Shift by 24'],
+    [[alt, 'Arrows'], 'Move a Frame’s right and bottom edges by 24; with Shift by 8'],
+    [['Delete'], 'Delete what is selected'],
+    [[mac ? '⌘A' : 'Ctrl+A'], 'Select all Cards'],
+    [[undoKeys('undo')], 'Undo'],
+    [[undoKeys('redo')], 'Redo'],
+    [['Esc'], 'Select nothing'],
+  ]
+  return (
+    <div className="q-card" role="group" aria-labelledby="q-set-keys-h">
+      <h2 className="q-subtitle" id="q-set-keys-h">
+        Keys on the Board
+      </h2>
+      <dl className="q-set-keys q-set-keys--list">
+        {keys.map(([names, does]) => (
+          <div key={does}>
+            <dt>
+              {names.map((name, i) => (
+                <Fragment key={name}>
+                  {i > 0 && ' + '}
+                  <kbd>{name}</kbd>
+                </Fragment>
+              ))}
+            </dt>
+            <dd>{does}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="q-hint">These keys work while the keyboard is on the Board itself or on a Card or Frame, not on a button or in a field.</p>
+    </div>
   )
 }
 

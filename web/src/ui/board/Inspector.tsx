@@ -133,13 +133,22 @@ function Connections({ card, connections, cards, readOnly, onSelectCard }: Pick<
 export function Inspector({ card, connections, cards, readOnly, onSelectCard, onDelete, onClose }: Props) {
   const actions = useBoardActions()
   const root = useRef<HTMLElement>(null)
-  useLostFocus(root, () => focusCard(card.id)) // ×, Delete Card, or the Card deleted by someone else
+  const back = () => focusCard(card.id)
+  useLostFocus(root, back) // ×, Delete Card, or the Card deleted by someone else
   const setStatus = (s: Status) => {
     if (s !== card.status) void actions.submit([ops.setStatus(card.id, s)])
   }
 
   return (
-    <aside ref={root} className="qb-inspector" data-testid="inspector" aria-label="Card inspector">
+    <aside
+      ref={root}
+      className="qb-inspector"
+      data-testid="inspector"
+      aria-label="Card inspector"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') back() // a field, a search or a Connection open in here has used its own
+      }}
+    >
       <header className="qb-inspector__head">
         <span className="q-caps">Card</span>
         <span className="qb-inspector__id q-mono" title={card.id}>
@@ -173,6 +182,7 @@ export function Inspector({ card, connections, cards, readOnly, onSelectCard, on
               value={card.title}
               placeholder="Untitled"
               onCommit={(t, typed) => void actions.submit([ops.setText(card.id, 'title', t)], { join: `new:${card.id}` }, typed)}
+              onLeave={back}
             />
             <TextField
               key={`${card.id}-summary`}
@@ -181,6 +191,7 @@ export function Inspector({ card, connections, cards, readOnly, onSelectCard, on
               value={card.summary}
               multiline
               onCommit={(t, typed) => void actions.submit([ops.setText(card.id, 'summary', t)], undefined, typed)}
+              onLeave={back}
             />
             <div className="q-field">
               <span className="q-label">Status</span>

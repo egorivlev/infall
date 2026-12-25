@@ -10,6 +10,10 @@ export type Transient = { x?: number; y?: number; w?: number; h?: number }
 
 type UiState = {
   selected: ReadonlySet<string>
+  /** Space keeps what is selected: Tab and F move only the focus then. Never true with nothing selected. */
+  keeping: boolean
+  /** What a screen reader hears of that, short. */
+  said: string
   editing: Editing
   statusMenu: string | null
   readOnly: boolean
@@ -21,6 +25,8 @@ const NO_TRANSIENT: ReadonlyMap<string, Transient> = new Map()
 
 export const useBoardUi = create<UiState>(() => ({
   selected: NONE,
+  keeping: false,
+  said: '',
   editing: null,
   statusMenu: null,
   readOnly: false,
@@ -36,11 +42,37 @@ function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>) {
   return true
 }
 
+/** `next` as the selection, whether Space keeps it, and what is said of the change. */
+function selection(next: ReadonlySet<string>, keeping: boolean): Pick<UiState, 'selected' | 'keeping' | 'said'> {
+  const was = get()
+  const n = next.size
+  if (keeping && n > 0) return { selected: next, keeping, said: n < was.selected.size ? `Not selected, ${n} left.` : `Selected, ${n} in all.` }
+  return { selected: n ? next : NONE, keeping: false, said: was.keeping && n === 0 ? 'Nothing selected.' : '' }
+}
+
 export const ui = {
-  select(ids: Iterable<string>) {
+  /** A new selection. `keeping`: it goes on from what Space keeps; otherwise that is over. */
+  select(ids: Iterable<string>, keeping = false) {
     const next = new Set(ids)
     const s = get()
-    if (!sameSet(s.selected, next)) set({ selected: next.size ? next : NONE, statusMenu: null })
+    if (!sameSet(s.selected, next) || s.keeping !== (keeping && next.size > 0)) set({ ...selection(next, keeping), statusMenu: null })
+  },
+  /**
+   * A click changed the selection. `adds`: one with Shift, ⌘ or Ctrl, which adds to what Space keeps or takes from it;
+   * any other starts over. Not to be told from `ids`: React Flow reports one click in two parts, the Cards and the
+   * Connections, and after the first part some of the old selection is still there.
+   */
+  clicked(ids: ReadonlySet<string>, adds: boolean) {
+    ui.select(ids, adds && get().keeping)
+  },
+  /** Space on a Card or Frame: keeps it selected with what is selected already; when it is kept, gives it back. */
+  keep(id: string) {
+    const s = get()
+    // Before the first Space the focus may be elsewhere than the selection: then only what has the focus counts.
+    const next = new Set(s.keeping || s.selected.has(id) ? s.selected : NONE)
+    if (s.keeping && next.has(id)) next.delete(id)
+    else next.add(id)
+    ui.select(next, true)
   },
   toggle(id: string, on: boolean) {
     const s = get().selected
@@ -48,10 +80,10 @@ export const ui = {
     const next = new Set(s)
     if (on) next.add(id)
     else next.delete(id)
-    set({ selected: next, statusMenu: null })
+    set({ ...selection(next, get().keeping), statusMenu: null })
   },
   clearSelection() {
-    if (get().selected.size || get().statusMenu) set({ selected: NONE, statusMenu: null })
+    if (get().selected.size || get().statusMenu) set({ ...selection(NONE, false), statusMenu: null })
   },
   /** Drops ids that no longer exist (deleted by someone else). */
   prune(exists: (id: string) => boolean) {
@@ -62,8 +94,7 @@ export const ui = {
       if (exists(id)) next.add(id)
       else changed = true
     }
-    const patch: Partial<UiState> = {}
-    if (changed) patch.selected = next
+    const patch: Partial<UiState> = changed ? selection(next, s.keeping) : {}
     if (s.editing && !exists(s.editing.id)) patch.editing = null
     if (s.statusMenu && !exists(s.statusMenu)) patch.statusMenu = null
     if (Object.keys(patch).length) set(patch)
@@ -103,6 +134,6 @@ export const ui = {
     if (next) set({ transient: next.size ? next : NO_TRANSIENT })
   },
   reset() {
-    set({ selected: NONE, editing: null, statusMenu: null, transient: NO_TRANSIENT })
+    set({ selected: NONE, keeping: false, said: '', editing: null, statusMenu: null, transient: NO_TRANSIENT })
   },
 }

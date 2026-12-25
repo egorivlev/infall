@@ -132,6 +132,19 @@ describe('BoardView', () => {
   })
 })
 
+describe('the inside of a Frame', () => {
+  // React Flow puts `pointer-events: all` on every node itself, where no stylesheet reaches it.
+  it('lets the pointer through to the Board, all but its title and corners', () => {
+    boardStore.setState({ frames: EARLIER.frames })
+    render(<BoardView />)
+    act(() => ui.select(['oldf']))
+    const frame = document.querySelector<HTMLElement>('.react-flow__node-frame')!
+    expect(frame.style.pointerEvents).toBe('none')
+    act(() => history.preview(3))
+    expect(document.querySelector<HTMLElement>('.react-flow__node-frame')!.style.pointerEvents).toBe('none')
+  })
+})
+
 describe('BoardView in preview', () => {
   it('renders the previewed Cards and Frames instead of the live Board', () => {
     render(<BoardView />)

@@ -97,6 +97,8 @@
 .q-set-keys dt, .q-set-keys dd, .q-set-facts dd { margin: 0; }
 .q-set-keys dd { color: var(--q-ink-2); }
 .q-set-keys kbd { display: inline-block; min-width: 20px; padding: 0 5px; border-radius: var(--q-r-chip); background: var(--q-hover); font: 500 calc(11px * var(--q-text, 1))/18px var(--q-mono); text-align: center; }
+.q-set-keys--list { flex-direction: column; flex-wrap: nowrap; gap: 6px; }
+.q-set-keys--list dt { width: calc(128px * var(--q-text, 1)); flex: none; }
 .q-set-facts { display: flex; flex-direction: column; gap: 6px; margin: 0; }
 .q-set-facts dt { width: 96px; flex: none; color: var(--q-ink-3); font-size: calc(12px * var(--q-text, 1)); }
 .q-set-facts dd { min-width: 0; }

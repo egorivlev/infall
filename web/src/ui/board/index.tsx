@@ -9,6 +9,7 @@ import {
   ReactFlowProvider,
   getViewportForBounds,
   useReactFlow,
+  useReactFlowStoreApi,
   useViewportStore,
 } from '@xyflow/react'
 import type { EdgeChangeset, NodeChangeset, OnConnectEnd, OnNodeDrag } from '@xyflow/react'
@@ -16,6 +17,7 @@ import { CARD_H, CARD_W, history, newId, ops, useBoard, useHistory, useSources }
 import type { CardVM, ConnectionVM, FrameVM, Kind, Op } from '../../lib'
 import { boardBridge, boardFocus, pagePanel, suggestionsPanel, useBoardRequest, useHistoryPanel, usePagePanel, useSuggestionsPanel } from '../bridge'
 import { HistoryPanel } from '../history'
+import { letter } from '../keys'
 import { prefs, stepBoardScale, usePrefs } from '../settings/prefs'
 import { PagePanel } from '../page'
 import { ImportBibtex } from '../page/bibtex/ImportBibtex'
@@ -36,8 +38,12 @@ import {
   NEW_FRAME_W,
   boundsOf,
   centre,
+  edgeDelta,
+  firstCardIn,
   fitBounds,
+  frameAround,
   frameMembers,
+  frameToShow,
   isCramped,
   nudgeDelta,
   readingOrder,
@@ -218,8 +224,11 @@ function placed(card: CardVM, transient: ReadonlyMap<string, Transient>): Rect {
 function BoardCanvas() {
   const snap = useBoard()
   const rf = useReactFlow<BoardNode, ConnectionEdgeType>()
+  const { optionsStore } = useReactFlowStoreApi()
   const actions = useBoardActions()
   const selected = useBoardUi((s) => s.selected)
+  const keeping = useBoardUi((s) => s.keeping)
+  const said = useBoardUi((s) => s.said)
   const transient = useBoardUi((s) => s.transient)
   const raised = useBoardUi((s) => s.statusMenu ?? s.editing?.id ?? null)
   const hasSize = useViewportStore((s) => s.width > 0 && s.height > 0)
@@ -286,8 +295,8 @@ function BoardCanvas() {
   const [buildNodes] = useState(createNodeBuilder)
   const [buildEdges] = useState(createEdgeBuilder)
   const nodes = useMemo(
-    () => buildNodes({ cards, frames, counts, selected, transient, raised, readOnly, suggested }),
-    [buildNodes, cards, frames, counts, selected, transient, raised, readOnly, suggested],
+    () => buildNodes({ cards, frames, counts, selected, keeping, transient, raised, readOnly, suggested }),
+    [buildNodes, cards, frames, counts, selected, keeping, transient, raised, readOnly, suggested],
   )
   const edges = useMemo(
     () => buildEdges(connections, cardsById, selected),
@@ -343,6 +352,15 @@ function BoardCanvas() {
       void rf.setCenter(c.x, c.y, { zoom: Math.max(zoom, minZoom), duration: 160 })
     },
     [rf, canvasSize],
+  )
+
+  const revealFrame = useCallback(
+    (f: Rect) => {
+      const { w, h } = canvasSize()
+      const { zoom } = rf.getViewport()
+      reveal(frameToShow(f, w / zoom, h / zoom))
+    },
+    [rf, canvasSize, reveal],
   )
 
   // The Board scale changed (Settings, or the keys below): keep the person's zoom and what is in the middle of the view.
@@ -541,12 +559,12 @@ function BoardCanvas() {
         if (c.resizing && c.dimensions) geo.set(c.id, { ...geo.get(c.id), w: c.dimensions.width, h: c.dimensions.height })
       }
     }
-    if (sel) ui.select(sel)
+    if (sel) ui.clicked(sel, optionsStore.getState().multiSelectionActive)
     if (geo.size) {
       arrowRun.end() // the pointer has them now, and goes on from where the arrows put them
       ui.setTransient(geo)
     }
-  }, [])
+  }, [optionsStore])
 
   const onEdgesChange = useCallback((changes: EdgeChangeset<ConnectionEdgeType>) => {
     let sel: Set<string> | null = null
@@ -556,8 +574,8 @@ function BoardCanvas() {
       if (c.selected) sel.add(c.id)
       else sel.delete(c.id)
     }
-    if (sel) ui.select(sel)
-  }, [])
+    if (sel) ui.clicked(sel, optionsStore.getState().multiSelectionActive)
+  }, [optionsStore])
 
   // At the end of a drag or of a run of arrow presses: one batch for everything that moved and is still there.
   const sendMoved = useCallback(
@@ -567,6 +585,18 @@ function BoardCanvas() {
       for (const { id, x, y } of items) {
         const vm: CardVM | FrameVM | undefined = s.cards.find((c) => c.id === id) ?? s.frames.find((f) => f.id === id)
         if (vm && (Math.round(x) !== vm.x || Math.round(y) !== vm.y)) batch.push(...ops.move(id, x, y))
+      }
+      if (batch.length) void actions.submit(batch)
+    },
+    [latest, actions],
+  )
+  // At the end of a run of Alt and arrows: the same for the sizes of Frames.
+  const sendResized = useCallback(
+    (items: readonly (Rect & { id: string })[]) => {
+      const batch: Op[] = []
+      for (const { id, w, h } of items) {
+        const frame = latest.current.frames.find((f) => f.id === id)
+        if (frame && (Math.round(w) !== frame.w || Math.round(h) !== frame.h)) batch.push(...ops.resize(id, w, h))
       }
       if (batch.length) void actions.submit(batch)
     },
@@ -638,44 +668,102 @@ function BoardCanvas() {
     else if (frames > 0) requestAnimationFrame(() => focusNode(id, frames - 1))
   }
 
+  /** To a Card or a Frame, as Tab and F go: the selection goes along, unless Space keeps one. */
+  const goTo = (id: string) => {
+    if (!useBoardUi.getState().keeping) ui.select([id])
+    focusNode(id)
+    const card = cardsById.get(id)
+    const frame = framesById.get(id)
+    if (card) reveal(card)
+    else if (frame) revealFrame(frame)
+  }
+
+  // Space held is also how React Flow pans: a press of the pointer while it is down takes back what it did here.
+  const takeSpaceBack = useRef<(() => void) | null>(null)
+  useEffect(() => {
+    const onPress = () => {
+      takeSpaceBack.current?.()
+      takeSpaceBack.current = null
+    }
+    const onRelease = () => {
+      takeSpaceBack.current = null
+    }
+    window.addEventListener('pointerdown', onPress, true)
+    window.addEventListener('keyup', onRelease, true)
+    window.addEventListener('blur', onRelease)
+    return () => {
+      window.removeEventListener('pointerdown', onPress, true)
+      window.removeEventListener('keyup', onRelease, true)
+      window.removeEventListener('blur', onRelease)
+    }
+  }, [])
+
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     // Keys from a dialog arrive here too: it is drawn elsewhere, but React hands them up to the Board.
     const target = e.target instanceof Element ? e.target : null
     if (!target) return
     const here = target === e.currentTarget || target.matches(ON_THE_BOARD)
     if (!here && !(e.key === 'Escape' && target.closest(ESC_ALSO_FROM)) && !(e.key === 'Tab' && target.matches(CARD_CONTROL))) return
+    if (!e.repeat) takeSpaceBack.current = null
     const s = latest.current
-    const sel = useBoardUi.getState().selected
+    const was = useBoardUi.getState()
+    const sel = was.selected
     const mod = e.metaKey || e.ctrlKey
+    const typed = letter(e)
+    const only = sel.size === 1 ? [...sel][0] : undefined
+    // Where the keyboard is: on a Card or Frame or, on the Board itself, at the only thing selected.
+    const at = target.closest(ON_THE_BOARD)?.getAttribute('data-id') ?? only
+    const atCard = at ? cardsById.get(at) : undefined
+    const atFrame = at ? framesById.get(at) : undefined
 
     if (e.key === 'Escape') {
-      if (useBoardUi.getState().statusMenu) ui.openStatusMenu(null)
+      if (was.statusMenu) ui.openStatusMenu(null)
       else ui.clearSelection()
       return
     }
-    if (mod && e.key.toLowerCase() === 'a') {
+    if (typed === 'a' && mod && !e.altKey) {
       e.preventDefault()
-      ui.select(s.cards.map((c) => c.id))
+      ui.select([...(was.keeping ? sel : []), ...s.cards.map((c) => c.id)], was.keeping)
       return
     }
     if (e.key === 'Tab' && !mod && !e.altKey) {
       const order = readingOrder(s.cards, s.frames)
-      const focusedId = target.closest('.react-flow__node-card')?.getAttribute('data-id')
-      const current = focusedId ?? (sel.size === 1 ? [...sel][0] : undefined)
+      // A Frame comes just before its first Card.
+      const current = atFrame ? firstCardIn(atFrame, s.cards, s.frames) : at
       const i = current ? order.indexOf(current) : -1
-      const nextId = order[i + (e.shiftKey ? -1 : 1)]
+      const nextId = order[e.shiftKey ? i - 1 : atFrame && i !== -1 ? i : i + 1]
       if (i === -1 && e.shiftKey) return
       if (!nextId) return // past the last Card: let focus leave the Board
       e.preventDefault()
-      ui.select([nextId])
-      focusNode(nextId)
-      const card = cardsById.get(nextId)
-      if (card) reveal(card)
+      goTo(nextId)
       return
     }
-    if (e.key.toLowerCase() === 'o' && !mod && !e.altKey && !previewing) {
+    const plain = !mod && !e.altKey && !e.shiftKey
+    if (e.key === ' ' && plain && at && (atCard || atFrame)) {
+      e.preventDefault()
+      if (e.repeat || readOnly) return
+      ui.keep(at)
+      takeSpaceBack.current = () => ui.select(sel, was.keeping)
+      return
+    }
+    if (typed === 'f' && plain) {
+      const to = atCard ? frameAround(atCard, s.frames)?.id : atFrame && firstCardIn(atFrame, s.cards, s.frames)
+      if (!to) return
+      e.preventDefault()
+      if (!e.repeat) goTo(to)
+      return
+    }
+    if (typed === 'i' && plain) {
+      // The inspector is there for the one selected Card only, and not beside that Card's own Page.
+      // Its × is in the header; what there is to do starts under it, with Open Page.
+      const first = wrapRef.current?.querySelector<HTMLElement>('.qb-inspector__body :is(button, input, textarea)')
+      if (!first) return
+      e.preventDefault()
+      first.focus()
+      return
+    }
+    if (typed === 'o' && !mod && !e.altKey && !previewing) {
       // O opens the Page of the one selected Card (Guests may read it too).
-      const only = sel.size === 1 ? [...sel][0] : undefined
       if (!only || !cardsById.has(only)) return
       e.preventDefault()
       pagePanel.open(only)
@@ -688,25 +776,31 @@ function BoardCanvas() {
       return
     }
     if (e.key === 'Enter' && !mod) {
-      const only = sel.size === 1 ? [...sel][0] : undefined
       const card = only ? cardsById.get(only) : undefined
-      if (!card) return
+      const frame = only ? framesById.get(only) : undefined
+      const it = card ?? frame
+      if (!it) return
       e.preventDefault()
-      reveal(card, 0.55) // titles are edited on full Cards
+      // Titles are edited on full Cards. A Frame's is above it, and as wide as its editor.
+      reveal(card ?? { x: it.x, y: it.y - FRAME_TITLE_SPACE, w: 320, h: FRAME_TITLE_SPACE }, 0.55)
       // An editor that opened again without the keyboard, with words that could not be saved: go into it.
-      const open = wrapRef.current?.querySelector<HTMLElement>(`.react-flow__node[data-id="${CSS.escape(card.id)}"] .qb-inline`)
+      const open = wrapRef.current?.querySelector<HTMLElement>(`.react-flow__node[data-id="${CSS.escape(it.id)}"] .qb-inline`)
       if (open) open.focus({ preventScroll: true })
-      else ui.edit(card.id, 'title')
+      else ui.edit(it.id, 'title')
       return
     }
-    const d = nudgeDelta(e.key, e.shiftKey)
-    if (d) {
+    const d = e.altKey ? edgeDelta(e.key, e.shiftKey) : nudgeDelta(e.key, e.shiftKey)
+    if (d && !(e.altKey && mod)) {
       const items = [...s.cards, ...s.frames].filter((it) => sel.has(it.id))
       if (!items.length) return
-      e.preventDefault()
+      e.preventDefault() // with Alt too: that is Back in some browsers
       // While the pointer drags or resizes something, where it lets go is what counts: the arrows do nothing.
       if (pointerHas.current) return
-      arrowRun.press(items, d, sendMoved)
+      if (!e.altKey) arrowRun.press('place', items, d, sendMoved)
+      else {
+        const edges = s.frames.filter((f) => sel.has(f.id)) // Alt moves the edges of Frames, and never a Card
+        if (edges.length) arrowRun.press('size', edges, d, sendResized)
+      }
     }
   }
 
@@ -828,6 +922,9 @@ function BoardCanvas() {
           Board {scaleNote.pct}%
         </div>
       )}
+      <div className="qb-sr" role="status" data-testid="board-spoken">
+        {said}
+      </div>
       {preview && <PreviewBanner branch={snap.branch?.name ?? 'main'} at={preview.at} onBack={backToNow} />}
 
       {loading && <LoadingNote />}

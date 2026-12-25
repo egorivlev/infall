@@ -184,6 +184,113 @@ describe('a run of presses', () => {
   })
 })
 
+describe('Alt with the arrows, on a Frame', () => {
+  const w = () => (server.entities.f!.fields.w as { Float: number }).Float
+  const h = () => (server.entities.f!.fields.h as { Float: number }).Float
+  const size = () => [node('f').style.width, node('f').style.height]
+  const alt = (key: string, init: KeyboardEventInit = {}) => tap(key, { altKey: true, ...init })
+
+  it('moves its right and bottom edges, by 24 or with Shift by 8: one request, one step, and no Card moves', async () => {
+    mount()
+    pick('f')
+    alt('ArrowRight')
+    expect(size()).toEqual(['724px', '300px'])
+    alt('ArrowDown', { shiftKey: true })
+    expect(size()).toEqual(['724px', '308px'])
+    alt('ArrowRight', { repeat: true })
+    await flush()
+    expect(sent()).toEqual([])
+    await wait(PAUSE_MS)
+    expect(sent()).toEqual([ops.resize('f', 748, 308)])
+    expect([x('f'), y('f'), x('a'), y('a'), x('b'), y('b')]).toEqual([-40, -40, 0, 0, 300, 0])
+    expect(steps()).toBe('Resize 1 Frame')
+    await act(async () => void (await undo.undo()))
+    expect([w(), h()]).toEqual([700, 300])
+    expect(steps()).toBeNull()
+  })
+
+  it('stops at the smallest size the pointer allows, and leaves a smaller Frame as it is', async () => {
+    mount()
+    pick('f')
+    for (let i = 0; i < 40; i++) {
+      alt('ArrowLeft')
+      alt('ArrowUp')
+    }
+    expect(size()).toEqual(['160px', '120px'])
+    await wait(PAUSE_MS)
+    expect([w(), h()]).toEqual([160, 120])
+    act(() => ws.receive(server.external(ops.resize('f', 100, 90), OTHER.id)))
+    alt('ArrowLeft')
+    alt('ArrowUp')
+    expect(size()).toEqual(['100px', '90px'])
+    alt('ArrowRight')
+    expect(size()).toEqual(['124px', '90px'])
+  })
+
+  it('goes on while Alt is let go and pressed again; the arrows alone are a step of their own', async () => {
+    mount()
+    pick('f')
+    alt('ArrowRight')
+    up('Alt')
+    down('Alt', { altKey: true })
+    alt('ArrowRight')
+    expect(sent()).toEqual([])
+    up('Alt')
+    tap('ArrowRight')
+    await flush()
+    expect(sent()).toEqual([ops.resize('f', 748, 300)])
+    down('Alt', { altKey: true }) // and Alt ends those
+    await flush()
+    expect(sent()).toEqual([ops.resize('f', 748, 300), ops.move('f', -32, -40)])
+  })
+
+  it('leaves the Cards selected with it where they are, and does nothing for Cards alone', async () => {
+    mount()
+    pick('a', 'f')
+    alt('ArrowDown')
+    expect(shownAt('a')).toEqual([0, 0])
+    await wait(PAUSE_MS)
+    expect(sent()).toEqual([ops.resize('f', 700, 324)])
+    pick('a')
+    alt('ArrowDown')
+    await wait(PAUSE_MS)
+    expect(sent()).toHaveLength(1)
+  })
+
+  it('is never Back in the browser there; with Ctrl or ⌘ too, or with nothing selected, it is not ours', async () => {
+    mount()
+    pick('f')
+    expect(down('ArrowLeft', { altKey: true })).toBe(false)
+    expect(down('ArrowLeft', { altKey: true, ctrlKey: true })).toBe(true)
+    act(() => ui.clearSelection())
+    expect(down('ArrowLeft', { altKey: true })).toBe(true)
+    await wait(HELD_MS)
+    expect(sent()).toEqual([ops.resize('f', 676, 300)])
+  })
+
+  it('is a word jump in a field: the Board does nothing', async () => {
+    mount()
+    pick('f')
+    down('Enter')
+    const field = screen.getByRole('textbox', { name: 'Frame title' })
+    expect(field).toHaveFocus()
+    expect(down('ArrowLeft', { altKey: true })).toBe(true)
+    await wait(HELD_MS)
+    expect(sent()).toEqual([])
+    expect(size()).toEqual(['700px', '300px'])
+  })
+
+  it('is sent also when the window closes within it', async () => {
+    mount()
+    pick('f')
+    alt('ArrowRight')
+    act(() => void window.dispatchEvent(new Event('pagehide')))
+    await flush()
+    expect(sent()).toEqual([ops.resize('f', 724, 300)])
+    expect(useBoardUi.getState().transient.size).toBe(0)
+  })
+})
+
 describe('a run ends early, and nothing of it is lost', () => {
   const run = () => {
     mount()
@@ -328,6 +435,7 @@ describe('with a pointer drag', () => {
     at('mousemove', document.body, 10)
     at('mousemove', document.body, 110)
     tap('ArrowRight')
+    tap('ArrowDown', { altKey: true })
     at('mouseup', document.body, 110)
     await wait(HELD_MS)
     expect(sent()).toHaveLength(1)
