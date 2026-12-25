@@ -558,6 +558,40 @@ async fn a_workspace_file_whose_client_hangs_up_mid_save_is_brought_in_whole() {
     eventually("no scratch file is left", || !scratch_in(w.dir.path())).await;
 }
 
+#[tokio::test]
+async fn an_admin_is_removed_only_after_the_file_they_are_bringing_in() {
+    let w = world().await;
+    let me = w.app.get("/api/me", Some(&w.admin)).await.body["member"]["id"].clone();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let file = workspace_file(elsewhere.path()).await;
+    let store = &*w.app.store;
+    infall_server::create_admin(store, "bo@example.org", "Bo", PASSWORD, START).unwrap();
+    let bo = w.app.login("bo@example.org", PASSWORD).await.cookie();
+
+    // The file is being brought in when the other Admin removes its sender.
+    w.gate.close();
+    let import = w.request(Method::POST, "/api/workspace/import", file);
+    let import = tokio::spawn(w.app.router.clone().oneshot(import));
+    w.gate.until("the save starts", |s| s.waiting == 1).await;
+    let mut removal = w.request(
+        Method::DELETE,
+        &format!("/api/members/{}", me.as_str().unwrap()),
+        Vec::new(),
+    );
+    let cookie = HeaderValue::from_str(&bo).unwrap();
+    removal.headers_mut().insert(header::COOKIE, cookie);
+    let removal = tokio::spawn(w.app.router.clone().oneshot(removal));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(w.gate.state().waiting, 1, "both are writing");
+    assert!(!removal.is_finished());
+
+    w.gate.open();
+    assert_eq!(import.await.unwrap().unwrap().status(), StatusCode::OK);
+    assert_eq!(removal.await.unwrap().unwrap().status(), StatusCode::OK);
+    let main = format!("/api/branches/{}/changes", w.main);
+    assert_eq!(w.app.get(&main, Some(&bo)).await.body["seq"], 1);
+}
+
 /// Whether a scratch file of the server is in `dir`, which holds its database.
 fn scratch_in(dir: &Path) -> bool {
     std::fs::read_dir(dir)

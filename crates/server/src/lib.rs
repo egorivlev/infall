@@ -14,6 +14,7 @@ pub mod error;
 pub mod files;
 pub mod graph;
 pub mod history;
+pub mod import_ticket;
 pub mod live;
 pub mod local;
 pub mod mcp;
@@ -142,6 +143,7 @@ pub(crate) fn assemble(
         hub: Hub::default(),
         throttle: Throttle::default(),
         tool_rate: tokens::RateLimit::default(),
+        import_tickets: import_ticket::ImportTickets::default(),
         lookup_rate: tokens::RateLimit::new(sources::LOOKUPS_PER_MINUTE),
         pdf_fetch_rate: tokens::RateLimit::new(files::FETCHES_PER_MINUTE),
         searching: files::SearchTurns::default(),

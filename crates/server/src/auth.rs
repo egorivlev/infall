@@ -266,6 +266,9 @@ impl<S: Send + Sync> FromRequestParts<S> for MemberOrAdmin {
     }
 }
 
+/// What anyone else is told where only an Admin may go.
+pub const ONLY_AN_ADMIN: &str = "Only an Admin can do this.";
+
 /// A signed-in Admin.
 pub struct Admin(pub SignedIn);
 
@@ -275,7 +278,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Admin {
     async fn from_request_parts(parts: &mut Parts, s: &S) -> Result<Self, ApiError> {
         let who = SignedIn::from_request_parts(parts, s).await?;
         if who.member.role != Role::Admin {
-            return Err(ApiError::Forbidden("Only an Admin can do this."));
+            return Err(ApiError::Forbidden(ONLY_AN_ADMIN));
         }
         Ok(Admin(who))
     }

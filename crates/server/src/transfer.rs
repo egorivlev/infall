@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::app::{AppState, Shared, blocking, to_its_end};
 use crate::auth::{Admin, normalize_email};
 use crate::error::ApiError;
+use crate::import_ticket::Importer;
 use crate::live::Hub;
 use crate::local::port::{
     Facts, check_header, copy_new, create_private, export_file, prepare_for_team, remove_scratch,
@@ -26,7 +27,7 @@ use crate::local::port::{
 use crate::local::{ExportOptions, PortError};
 use crate::store::{ImportOutcome, MemberRecord, Role, SqliteStore, Store, StoreError};
 
-const LOCAL_IMPORT: &str =
+pub(crate) const LOCAL_IMPORT: &str =
     "A Local Workspace is made from a Workspace file on the desktop app's start screen.";
 const LOCAL_EXPORT: &str = "A Local Workspace is exported from the desktop app's start screen.";
 
@@ -217,10 +218,12 @@ async fn receive(
 /// who exported it becomes the Admin, every other Member arrives as a name that cannot sign
 /// in (decision 7). One transaction: on any failure nothing changes. Then everyone connected
 /// catches up with the new Workspace. A client that goes away before the whole file was read
-/// ends it with nothing changed; one that goes away later does not.
+/// ends it with nothing changed; one that goes away later does not. The Admin is the one of
+/// the session, or of an import ticket (`Importer`), and must still be one when the file is
+/// brought in.
 pub async fn import(
     State(st): State<Shared>,
-    Admin(who): Admin,
+    who: Importer,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Json<Value>, ApiError> {
@@ -232,7 +235,7 @@ pub async fn import(
     let file = receive(&headers, body, scratch.path(), st.config.max_import_bytes).await?;
     // Nothing is awaited between the end of the body and this task, so from there on the
     // import no longer needs its client.
-    to_its_end(&st, import_from(st.clone(), file, scratch, who.id())).await
+    to_its_end(&st, import_from(st.clone(), file, scratch, who)).await
 }
 
 /// Brings in the Workspace file that was written whole to `file`, which is at `scratch`.
@@ -240,7 +243,7 @@ async fn import_from(
     st: Shared,
     mut file: tokio::fs::File,
     scratch: Scratch,
-    admin: MemberId,
+    who: Importer,
 ) -> Result<Json<Value>, ApiError> {
     use tokio::io::AsyncWriteExt;
     file.flush().await.map_err(ApiError::internal)?;
@@ -249,6 +252,11 @@ async fn import_from(
     // The write lock is held from the check to the new Workspace being in memory, so no
     // edit falls in between.
     let mut ws = st.workspace.write().await;
+    // Removing a Member takes this lock too, so whoever is an Admin here still is one when the
+    // work has become theirs.
+    let _order = st.hub.todo_order.lock().await;
+    who.check(&st).await?;
+    let admin = who.id();
     let team_main = main_of(&ws);
     let store = st.store.clone();
     let (facts, fresh) = tokio::task::spawn_blocking(move || {
