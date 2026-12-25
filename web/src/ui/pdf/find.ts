@@ -68,32 +68,40 @@ export const MARK_CLASS = 'qr-hit'
 export const ACTIVE_CLASS = 'is-active'
 
 /**
- * Marks every occurrence of the query inside the text layer's spans (an occurrence split across two spans is
- * found by the counter but not marked: the text layer has no shared text node for it). Returns the marks in order.
- * Marks made before are taken out first, so this can run again for another query.
+ * Marks every match of the query in a page's text layer. `spans` are the pieces it puts the page's text in, in order, a
+ * `<br>` after one that ends a line: together the text `findMatches` counts in, so the matches are the same ones. A match
+ * that goes over several pieces has a mark in each. Returns the marks of each match, in order. Marks made before are
+ * taken out first, so this can run again for another query.
  */
-export function markSpans(spans: readonly HTMLElement[], query: string): HTMLElement[] {
-  for (const span of spans) {
-    if (!span.querySelector(`mark.${MARK_CLASS}`)) continue
-    span.textContent = span.textContent ?? ''
-  }
-  const marks: HTMLElement[] = []
-  for (const span of spans) {
-    const text = span.textContent ?? ''
-    const places = placesOf(text, query)
-    if (places.length === 0) continue
+export function markSpans(spans: readonly HTMLElement[], query: string): HTMLElement[][] {
+  let page = ''
+  const pieces = spans.map((span) => {
+    if (span.querySelector(`mark.${MARK_CLASS}`)) span.textContent = span.textContent ?? ''
+    const piece = { span, text: span.textContent ?? '', from: page.length }
+    page += piece.text + (span.nextElementSibling?.tagName === 'BR' ? '\n' : '')
+    return piece
+  })
+  const places = placesOf(page, query)
+  const marks: HTMLElement[][] = places.map(() => [])
+  let next = 0 // the first place that ends in this piece or after it
+  for (const { span, text, from } of pieces) {
+    if (text === '') continue
+    while (next < places.length && places[next]!.end <= from) next++
     const doc = span.ownerDocument
     const parts: Node[] = []
     let at = 0
-    for (const { start, end } of places) {
+    for (let i = next; i < places.length && places[i]!.start < from + text.length; i++) {
+      const start = Math.max(places[i]!.start - from, 0)
+      const end = Math.min(places[i]!.end - from, text.length)
       if (start > at) parts.push(doc.createTextNode(text.slice(at, start)))
       const mark = doc.createElement('mark')
       mark.className = MARK_CLASS
       mark.textContent = text.slice(start, end)
       parts.push(mark)
-      marks.push(mark)
+      marks[i]!.push(mark)
       at = end
     }
+    if (parts.length === 0) continue
     if (at < text.length) parts.push(doc.createTextNode(text.slice(at)))
     span.replaceChildren(...parts)
   }

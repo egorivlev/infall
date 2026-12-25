@@ -26,6 +26,7 @@ What changed in Infall, newest first. The format follows [Keep a Changelog](http
 - **The inside of a Frame works like the rest of the Board.** Dragging or scrolling there moves the view, and a double-click makes a Card.
 - **Search Cards puts the Card you mean first, and says when there are more.** Exact titles and whole words come first, then titles that begin with it, other titles and summaries, with numbers in order. A list that is cut says how many more there are, for places in PDFs too. Accents, Unicode forms, extra spaces and the shape of apostrophes and dashes no longer matter, there and in **Connect to a Card…**: "schrodinger" finds "Schrödinger".
 - **Searching in PDFs ignores accents too**, by the same rules as Search Cards, and so does Find in an open PDF. A ligature is its letters: "field" finds "ﬁeld".
+- **Find in a PDF marks every match it counts.** Words that go over the end of a line, or that the PDF keeps apart, were counted and not marked, and another match could be shown as the current one.
 - **A Source without a URL or DOI can be corrected**, such as a book from a BibTeX file.
 - **What you write by hand for a Conflict is no longer lost** when the review is updated or you leave it before merging. "Edit by hand" also puts the cursor in its field.
 - **History and the Merge review fit a small window and a large interface scale.** History's buttons were covered, and Branch names in a Conflict ran down one letter per line.
