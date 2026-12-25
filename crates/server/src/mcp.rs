@@ -659,7 +659,7 @@ async fn run(
 ) -> Result<Value, Failure> {
     let args = Args::of(arguments)?;
     // Only ever the read lock: no tool can change the Workspace.
-    let ws = st.workspace.read().await;
+    let ws = st.workspace.clone().read_owned().await;
     if name == "list_branches" {
         return Ok(tools::list_branches(&ws));
     }
@@ -698,7 +698,7 @@ async fn run(
                 reason: args.required("reason")?.to_string(),
                 model: args.owned("model")?,
             };
-            let made = suggestions::propose(st, &ws, branch, who, hold, |board| {
+            let made = suggestions::propose(st, ws, branch, who, hold, |board| {
                 suggestions::draft_source(board, &input)
             })
             .await??;
@@ -713,7 +713,7 @@ async fn run(
                 reason: args.required("reason")?.to_string(),
                 model: args.owned("model")?,
             };
-            let made = suggestions::propose(st, &ws, branch, who, hold, |board| {
+            let made = suggestions::propose(st, ws, branch, who, hold, |board| {
                 suggestions::draft_connection(board, &input)
             })
             .await??;
@@ -730,7 +730,7 @@ async fn run(
                 reason: args.required("reason")?.to_string(),
                 model: args.owned("model")?,
             };
-            let made = suggestions::propose(st, &ws, branch, who, hold, |board| {
+            let made = suggestions::propose(st, ws, branch, who, hold, |board| {
                 suggestions::draft_card(board, &input)
             })
             .await??;
@@ -761,7 +761,7 @@ async fn run(
                 reason: args.required("reason")?.to_string(),
                 model: args.owned("model")?,
             };
-            let made = suggestions::propose(st, &ws, branch, who, hold, |board| {
+            let made = suggestions::propose(st, ws, branch, who, hold, |board| {
                 suggestions::draft_block(board, &input)
             })
             .await??;
@@ -769,7 +769,7 @@ async fn run(
         }
         "suggest_group" => {
             let input = group_of(&args)?;
-            let made = suggestions::propose(st, &ws, branch, who, hold, |board| {
+            let made = suggestions::propose(st, ws, branch, who, hold, |board| {
                 suggestions::draft_group(board, &input)
             })
             .await??;

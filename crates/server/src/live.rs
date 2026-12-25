@@ -946,7 +946,7 @@ pub(crate) mod tests {
         let st = Arc::new(AppState {
             config: Config::for_tests("."),
             store: Arc::new(MemoryStore::new()),
-            workspace: RwLock::new(workspace),
+            workspace: Arc::new(RwLock::new(workspace)),
             hub: Hub::default(),
             throttle: Throttle::default(),
             tool_rate: RateLimit::default(),

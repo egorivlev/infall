@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::app::{Shared, blocking, in_order};
+use crate::app::{Shared, blocking, in_order, to_its_end};
 use crate::auth::MemberOrAdmin;
 use crate::error::{ApiError, ApiJson};
 use crate::live::Hub;
@@ -295,16 +295,21 @@ pub async fn create(
         .copied()
         .filter(|m| *m != who.id())
         .collect();
-    let _order = st.hub.comment_order.lock().await;
-    blocking(&st, {
-        let comment = comment.clone();
-        let notify = notify.clone();
-        move |s| s.insert_comment(&comment, &notify, FOR_YOU_KEEP)
+    let own = st.clone();
+    to_its_end(&st, async move {
+        let st = own;
+        let _order = st.hub.comment_order.lock().await;
+        blocking(&st, {
+            let comment = comment.clone();
+            let notify = notify.clone();
+            move |s| s.insert_comment(&comment, &notify, FOR_YOU_KEEP)
+        })
+        .await?;
+        Hub::broadcast_comments(&st, card);
+        send_counts(&st, &notify).await?;
+        Ok((StatusCode::CREATED, Json(CommentView::from(&comment))))
     })
-    .await?;
-    Hub::broadcast_comments(&st, card);
-    send_counts(&st, &notify).await?;
-    Ok((StatusCode::CREATED, Json(CommentView::from(&comment))))
+    .await
 }
 
 #[derive(Deserialize)]
@@ -328,37 +333,42 @@ pub async fn edit(
         Some(raw) => Some(clean_mentions(&st, raw).await?),
         None => None,
     };
-    let _order = in_order(&st, &st.hub.comment_order).await?;
-    let mut comment = blocking(&st, move |s| s.comment(id))
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    if comment.author != who.id() {
-        return Err(ApiError::Forbidden("Only its author can change a Comment."));
-    }
-    let before: HashSet<MemberId> = comment.mentions.iter().copied().collect();
-    comment.text = text;
-    if let Some(m) = mentions {
-        comment.mentions = m;
-    }
-    comment.edited_at = Some(st.clock.now());
-    let notify: Vec<MemberId> = comment
-        .mentions
-        .iter()
-        .copied()
-        .filter(|m| !before.contains(m) && *m != who.id())
-        .collect();
-    let stored = blocking(&st, {
-        let comment = comment.clone();
-        let notify = notify.clone();
-        move |s| s.update_comment(&comment, &notify, FOR_YOU_KEEP)
+    let own = st.clone();
+    to_its_end(&st, async move {
+        let st = own;
+        let _order = in_order(&st, &st.hub.comment_order).await?;
+        let mut comment = blocking(&st, move |s| s.comment(id))
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        if comment.author != who.id() {
+            return Err(ApiError::Forbidden("Only its author can change a Comment."));
+        }
+        let before: HashSet<MemberId> = comment.mentions.iter().copied().collect();
+        comment.text = text;
+        if let Some(m) = mentions {
+            comment.mentions = m;
+        }
+        comment.edited_at = Some(st.clock.now());
+        let notify: Vec<MemberId> = comment
+            .mentions
+            .iter()
+            .copied()
+            .filter(|m| !before.contains(m) && *m != who.id())
+            .collect();
+        let stored = blocking(&st, {
+            let comment = comment.clone();
+            let notify = notify.clone();
+            move |s| s.update_comment(&comment, &notify, FOR_YOU_KEEP)
+        })
+        .await?;
+        if !stored {
+            return Err(ApiError::NotFound);
+        }
+        Hub::broadcast_comments(&st, comment.card);
+        send_counts(&st, &notify).await?;
+        Ok(Json(CommentView::from(&comment)))
     })
-    .await?;
-    if !stored {
-        return Err(ApiError::NotFound);
-    }
-    Hub::broadcast_comments(&st, comment.card);
-    send_counts(&st, &notify).await?;
-    Ok(Json(CommentView::from(&comment)))
+    .await
 }
 
 /// `DELETE /api/comments/{id}`: its author, or an Admin.
@@ -368,21 +378,26 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_id(&id)?;
-    let _order = in_order(&st, &st.hub.comment_order).await?;
-    let comment = blocking(&st, move |s| s.comment(id))
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    if comment.author != who.id() && who.member.role != Role::Admin {
-        return Err(ApiError::Forbidden(
-            "Only its author or an Admin can delete a Comment.",
-        ));
-    }
-    let had = blocking(&st, move |s| s.delete_comment(id))
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    Hub::broadcast_comments(&st, comment.card);
-    send_counts(&st, &had).await?;
-    Ok(Json(json!({})))
+    let own = st.clone();
+    to_its_end(&st, async move {
+        let st = own;
+        let _order = in_order(&st, &st.hub.comment_order).await?;
+        let comment = blocking(&st, move |s| s.comment(id))
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        if comment.author != who.id() && who.member.role != Role::Admin {
+            return Err(ApiError::Forbidden(
+                "Only its author or an Admin can delete a Comment.",
+            ));
+        }
+        let had = blocking(&st, move |s| s.delete_comment(id))
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        Hub::broadcast_comments(&st, comment.card);
+        send_counts(&st, &had).await?;
+        Ok(Json(json!({})))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -399,17 +414,22 @@ pub async fn set_resolved(
     ApiJson(body): ApiJson<Resolved>,
 ) -> Result<Json<Value>, ApiError> {
     let card = parse_id(&card)?;
-    let _order = in_order(&st, &st.hub.comment_order).await?;
-    let (was, comments) = blocking(&st, move |s| s.comments(card)).await?;
-    if comments.is_empty() {
-        return Err(ApiError::NotFound);
-    }
-    if was != body.resolved {
-        let (by, at, resolved) = (who.id(), st.clock.now(), body.resolved);
-        blocking(&st, move |s| s.set_thread_resolved(card, resolved, by, at)).await?;
-        Hub::broadcast_comments(&st, card);
-    }
-    Ok(Json(json!({ "resolved": body.resolved })))
+    let own = st.clone();
+    to_its_end(&st, async move {
+        let st = own;
+        let _order = in_order(&st, &st.hub.comment_order).await?;
+        let (was, comments) = blocking(&st, move |s| s.comments(card)).await?;
+        if comments.is_empty() {
+            return Err(ApiError::NotFound);
+        }
+        if was != body.resolved {
+            let (by, at, resolved) = (who.id(), st.clock.now(), body.resolved);
+            blocking(&st, move |s| s.set_thread_resolved(card, resolved, by, at)).await?;
+            Hub::broadcast_comments(&st, card);
+        }
+        Ok(Json(json!({ "resolved": body.resolved })))
+    })
+    .await
 }
 
 /// `GET /api/comments/counts`: for every Card with a thread, how many Comments it has
@@ -457,17 +477,22 @@ pub async fn seen(
 ) -> Result<Json<Value>, ApiError> {
     let me = who.id();
     let up_to = body.up_to;
-    let _order = st.hub.comment_order.lock().await;
-    if !blocking(&st, move |s| s.mark_for_you_seen(me, up_to)).await? {
-        return Err(ApiError::NotFound);
-    }
-    let unseen = blocking(&st, move |s| s.for_you(me))
-        .await?
-        .iter()
-        .filter(|e| !e.seen)
-        .count();
-    Hub::send_for_you(&st, me, unseen);
-    Ok(Json(json!({ "count": unseen })))
+    let own = st.clone();
+    to_its_end(&st, async move {
+        let st = own;
+        let _order = st.hub.comment_order.lock().await;
+        if !blocking(&st, move |s| s.mark_for_you_seen(me, up_to)).await? {
+            return Err(ApiError::NotFound);
+        }
+        let unseen = blocking(&st, move |s| s.for_you(me))
+            .await?
+            .iter()
+            .filter(|e| !e.seen)
+            .count();
+        Hub::send_for_you(&st, me, unseen);
+        Ok(Json(json!({ "count": unseen })))
+    })
+    .await
 }
 
 #[cfg(test)]

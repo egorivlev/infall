@@ -55,8 +55,9 @@ struct OwnSecurityHeaders;
 pub struct AppState {
     pub config: Config,
     pub store: Arc<dyn Store>,
-    /// The one Workspace, read from the store at start.
-    pub workspace: RwLock<Workspace>,
+    /// The one Workspace, read from the store at start. Shared, so that a write that runs
+    /// `to_its_end` can take a read guard along.
+    pub workspace: Arc<RwLock<Workspace>>,
     pub hub: Hub,
     pub throttle: Throttle,
     /// Requests per access token on the tool endpoint.

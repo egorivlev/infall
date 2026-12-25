@@ -154,16 +154,19 @@ async fn world_stopping_within(grace: Duration) -> World {
 
 impl World {
     async fn frame(&mut self) -> Value {
-        loop {
-            let msg = tokio::time::timeout(SOON, self.live.next())
-                .await
-                .expect("a frame in time")
-                .expect("the socket is open")
-                .unwrap();
-            if let Message::Text(t) = msg {
-                return serde_json::from_str(&t).unwrap();
-            }
-        }
+        next_frame(&mut self.live).await
+    }
+
+    /// A Member who has joined and is connected: their cookie, id and connection.
+    async fn joined(&self, email: &str) -> (String, String, Socket) {
+        let cookie = self.app.join(&self.admin, email, "member", None).await;
+        let me = self.app.get("/api/me", Some(&cookie)).await.body;
+        let id = me["member"]["id"].as_str().unwrap().to_string();
+        let mut live = connect(self.addr, &cookie).await;
+        // Answered with an error frame, so it is there before anything else happens.
+        live.send(Message::Text("ping?".into())).await.unwrap();
+        assert_eq!(next_frame(&mut live).await["type"], "error");
+        (cookie, id, live)
     }
 
     fn ops_path(&self) -> String {
@@ -185,8 +188,11 @@ impl World {
     /// Sends a write whose handling is dropped while the store is saving it, then lets the
     /// save go on and waits for it to be over.
     async fn dropped_mid_save(&self, method: Method, path: &str, body: Vec<u8>) {
+        self.dropped(self.request(method, path, body)).await;
+    }
+
+    async fn dropped(&self, req: Request<Body>) {
         self.gate.close();
-        let req = self.request(method, path, body);
         let handling = tokio::spawn(self.app.router.clone().oneshot(req));
         self.gate.until("the save starts", |s| s.waiting == 1).await;
         handling.abort();
@@ -255,6 +261,19 @@ impl World {
         let memory = content(&self.app, &self.admin).await;
         assert_eq!(memory, content(&restarted, &self.admin).await);
         memory
+    }
+}
+
+async fn next_frame(ws: &mut Socket) -> Value {
+    loop {
+        let msg = tokio::time::timeout(SOON, ws.next())
+            .await
+            .expect("a frame in time")
+            .expect("the socket is open")
+            .unwrap();
+        if let Message::Text(t) = msg {
+            return serde_json::from_str(&t).unwrap();
+        }
     }
 }
 
@@ -623,6 +642,20 @@ async fn a_pdf_whose_client_is_gone_while_it_is_fetched_leaves_no_scratch_file()
     eventually("no scratch file is left", || !scratch_in(w.dir.path())).await;
 }
 
+/// A body, and whether its end has been read.
+fn noticed(body: Vec<u8>) -> (Body, Arc<AtomicBool>) {
+    let read = Arc::new(AtomicBool::new(false));
+    let end = {
+        let read = read.clone();
+        futures_util::stream::poll_fn(move |_| {
+            read.store(true, Ordering::SeqCst);
+            Poll::Ready(None)
+        })
+    };
+    let body = futures_util::stream::iter([Ok::<_, std::io::Error>(body)]).chain(end);
+    (Body::from_stream(body), read)
+}
+
 /// Polls `handling` until `now` is true, and then drops it, as the server does when the
 /// client goes away; `now` is looked at before each poll.
 async fn dropped_when(handling: impl Future, now: impl Fn() -> bool) {
@@ -643,16 +676,7 @@ async fn a_workspace_file_that_arrived_whole_is_brought_in_when_its_client_leave
     let file = workspace_file(elsewhere.path()).await;
     let loaded = w.gate.state().loaded;
     // The client is gone as soon as the end of the file was read, before it is on the disk.
-    let read = Arc::new(AtomicBool::new(false));
-    let end = {
-        let read = read.clone();
-        futures_util::stream::poll_fn(move |_| {
-            read.store(true, Ordering::SeqCst);
-            Poll::Ready(None)
-        })
-    };
-    let body = futures_util::stream::iter([Ok::<_, std::io::Error>(file)]).chain(end);
-    let body = Body::from_stream(body);
+    let (body, read) = noticed(file);
     let req = w.request(Method::POST, "/api/workspace/import", body);
     let handling = w.app.router.clone().oneshot(req);
     dropped_when(handling, || read.load(Ordering::SeqCst)).await;
@@ -800,4 +824,286 @@ async fn a_to_do_is_changed_as_a_client_that_is_gone_left_it() {
     let list = w.app.get("/api/todos", Some(&w.admin)).await.body;
     assert_eq!(list["todos"][0]["text"], "New words");
     assert_eq!(list["todos"][0]["done"], true);
+}
+
+// ---------------------------------------------------------------- To-dos, Comments, Suggestions
+
+#[tokio::test]
+async fn a_to_do_written_by_a_client_that_is_gone_is_told_to_the_others() {
+    for what in ["added", "changed", "deleted"] {
+        let mut w = world().await;
+        let me = w.app.get("/api/me", Some(&w.admin)).await.body["member"]["id"].clone();
+        let todo = |text: &str| json!({ "owner": me, "text": text });
+        let first = w.app.post("/api/todos", Some(&w.admin), todo("First"));
+        let first = first.await.body["todo"]["id"].clone();
+        let of_first = format!("/api/todos/{}", first.as_str().unwrap());
+        assert_eq!(w.frame().await["todos"][0]["text"], "First");
+        // To-dos are listed by when they were made.
+        w.app.clock.advance(1);
+
+        let (method, path, body) = match what {
+            "added" => (Method::POST, "/api/todos", bytes(&todo("Second"))),
+            "changed" => (Method::PATCH, &*of_first, bytes(&json!({ "done": true }))),
+            _ => (Method::DELETE, &*of_first, Vec::new()),
+        };
+        // Over a real connection for one of them, as `hung_up_mid_save` says.
+        if what == "added" {
+            w.hung_up_mid_save(method, path, body).await;
+        } else {
+            w.dropped_mid_save(method, path, body).await;
+        }
+        let frame = w.frame().await;
+        assert_eq!(frame["type"], "todos", "{what}");
+        let list = w.app.get("/api/todos", Some(&w.admin)).await.body["todos"].clone();
+        assert_eq!(frame["todos"], list, "{what}");
+        match what {
+            "added" => assert_eq!(list[1]["text"], "Second"),
+            "changed" => assert_eq!(list[0]["done"], true),
+            _ => assert_eq!(list, json!([])),
+        }
+        // The next write comes after it, once.
+        w.app.clock.advance(1);
+        let res = w.app.post("/api/todos", Some(&w.admin), todo("Last"));
+        let last = res.await.body["todo"].clone();
+        let todos = w.frame().await["todos"].as_array().unwrap().clone();
+        assert_eq!(todos.last(), Some(&last), "{what}");
+        assert_eq!(todos.len(), list.as_array().unwrap().len() + 1, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_to_do_whose_client_leaves_while_it_waits_for_its_turn_is_written_and_told() {
+    let mut w = world().await;
+    let me = w.app.get("/api/me", Some(&w.admin)).await.body["member"]["id"].clone();
+    let todo = |text: &str| bytes(&json!({ "owner": me, "text": text }));
+    // The first is being saved, and has the turn.
+    w.gate.close();
+    let first = w.request(Method::POST, "/api/todos", todo("First"));
+    let first = tokio::spawn(w.app.router.clone().oneshot(first));
+    w.gate.until("the first is saved", |s| s.waiting == 1).await;
+
+    // The second goes as far as it can in the moment its body is there, which is to the
+    // place where it waits, and its client leaves.
+    w.app.clock.advance(1);
+    let (body, read) = noticed(todo("Second"));
+    let second = w.request(Method::POST, "/api/todos", body);
+    let second = w.app.router.clone().oneshot(second);
+    dropped_when(second, || read.load(Ordering::SeqCst)).await;
+    assert_eq!(w.gate.state().waiting, 1, "it did not wait");
+
+    w.gate.open();
+    assert_eq!(first.await.unwrap().unwrap().status(), StatusCode::OK);
+    let texts = |frame: Value| -> Vec<String> {
+        assert_eq!(frame["type"], "todos");
+        let todos = frame["todos"].as_array().unwrap().iter();
+        todos
+            .map(|t| t["text"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(texts(w.frame().await), ["First"]);
+    assert_eq!(texts(w.frame().await), ["First", "Second"]);
+}
+
+#[tokio::test]
+async fn a_suggestion_is_stored_before_the_board_it_was_checked_against_changes() {
+    let mut w = world().await;
+    let card = new_id();
+    let cards = json!([create_card(&card, "A")]);
+    w.app.ops(&w.admin, &w.main, cards).await;
+    let token = w.app.access_token(&w.admin, "tools").await;
+    let source = json!({ "card": card, "doi": "10.1/a", "reason": "Read it." });
+
+    // It is being stored, its client gone, when its Card is deleted.
+    w.gate.close();
+    let call = tool_call(&token, "suggest_source", source, false);
+    let call = tokio::spawn(w.app.router.clone().oneshot(call));
+    w.gate.until("it is being stored", |s| s.waiting == 1).await;
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    let body = bytes(&json!({ "ops": [delete_op(&card)] }));
+    let edit = w.request(Method::POST, &w.ops_path(), body);
+    let edit = tokio::spawn(w.app.router.clone().oneshot(edit));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let waiting = w.gate.state().waiting;
+    assert_eq!(waiting, 1, "the edit did not wait for it");
+    assert!(!edit.is_finished());
+
+    w.gate.open();
+    assert_eq!(edit.await.unwrap().unwrap().status(), StatusCode::OK);
+    for (kind, seq) in [("changes", 1), ("suggestions", 0), ("changes", 2)] {
+        let frame = w.frame().await;
+        assert_eq!(frame["type"], kind);
+        if seq > 0 {
+            assert_eq!(frame["seq"], seq);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_comment_written_by_a_client_that_is_gone_is_told_to_the_others() {
+    for what in ["written", "edited", "deleted", "resolved"] {
+        let mut w = world().await;
+        let (_, bea, mut hers) = w.joined("bea@example.org").await;
+        let card = new_id();
+        let thread = format!("/api/cards/{card}/comments");
+        // Bea is mentioned in what is deleted, and by what is written and edited.
+        let mentions = |now: bool| json!({ "text": "Look", "mentions": if now { vec![&bea] } else { vec![] } });
+        let first = w
+            .app
+            .post(&thread, Some(&w.admin), mentions(what == "deleted"))
+            .await;
+        assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+        let of_first = format!("/api/comments/{}", first.body["id"].as_str().unwrap());
+        let about_card = json!({ "type": "comments", "card": card });
+        assert_eq!(w.frame().await, about_card);
+        assert_eq!(next_frame(&mut hers).await, about_card);
+        if what == "deleted" {
+            assert_eq!(next_frame(&mut hers).await["count"], 1);
+        }
+
+        let resolved = format!("{thread}/resolved");
+        let (method, path, body, count) = match what {
+            "written" => (Method::POST, &thread, bytes(&mentions(true)), Some(1)),
+            "edited" => (Method::PATCH, &of_first, bytes(&mentions(true)), Some(1)),
+            "deleted" => (Method::DELETE, &of_first, Vec::new(), Some(0)),
+            _ => {
+                let body = bytes(&json!({ "resolved": true }));
+                (Method::PUT, &resolved, body, None)
+            }
+        };
+        w.dropped_mid_save(method, path, body).await;
+        assert_eq!(w.frame().await, about_card, "{what}");
+        assert_eq!(next_frame(&mut hers).await, about_card, "{what}");
+        if let Some(count) = count {
+            let told = json!({ "type": "for_you", "count": count });
+            assert_eq!(next_frame(&mut hers).await, told, "{what}");
+        }
+        let now = w.app.get(&thread, Some(&w.admin)).await.body;
+        let comments = now["comments"].as_array().unwrap();
+        match what {
+            "written" => assert_eq!(comments.len(), 2),
+            "edited" => assert_eq!(comments[0]["mentions"], json!([bea])),
+            "deleted" => assert!(comments.is_empty()),
+            _ => assert_eq!(now["resolved"], true),
+        }
+        // Told once: what comes next is about the next write.
+        let other = new_id();
+        let elsewhere = format!("/api/cards/{other}/comments");
+        w.app
+            .post(&elsewhere, Some(&w.admin), mentions(false))
+            .await;
+        assert_eq!(w.frame().await["card"], other, "{what}");
+        assert_eq!(next_frame(&mut hers).await["card"], other, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn what_a_client_that_is_gone_marked_seen_is_told_to_the_members_other_windows() {
+    let mut w = world().await;
+    let (bea, ..) = w.joined("bea@example.org").await;
+    let me = w.app.get("/api/me", Some(&w.admin)).await.body["member"]["id"].clone();
+    let thread = format!("/api/cards/{}/comments", new_id());
+    let comment = json!({ "text": "Look", "mentions": [me] });
+    let made = w.app.post(&thread, Some(&bea), comment).await.body;
+    assert_eq!(w.frame().await["type"], "comments");
+    assert_eq!(w.frame().await, json!({ "type": "for_you", "count": 1 }));
+
+    let seen = bytes(&json!({ "up_to": made["id"] }));
+    w.dropped_mid_save(Method::POST, "/api/for-you/seen", seen)
+        .await;
+    assert_eq!(w.frame().await, json!({ "type": "for_you", "count": 0 }));
+}
+
+/// A `tools/call` as an AI's client sends it, `held` for its Member or not.
+fn tool_call(token: &str, name: &str, arguments: Value, held: bool) -> Request<Body> {
+    let call = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": name, "arguments": arguments },
+    });
+    Request::post("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("x-infall-hold", if held { "1" } else { "0" })
+        .body(Body::from(call.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_suggestion_written_by_a_client_that_is_gone_is_told_to_the_others() {
+    for what in ["proposed", "held", "rejected", "reopened", "shared"] {
+        let mut w = world().await;
+        let card = new_id();
+        let cards = json!([create_card(&card, "A")]);
+        w.app.ops(&w.admin, &w.main, cards).await;
+        assert_eq!(w.frame().await["type"], "changes");
+        // Bea looks at `main` too.
+        let (_, _, mut hers) = w.joined("bea@example.org").await;
+        let subscribe = json!({ "type": "subscribe", "branch": w.main, "after": 1 });
+        hers.send(Message::Text(subscribe.to_string().into()))
+            .await
+            .unwrap();
+        for kind in ["subscribed", "presence", "editing"] {
+            assert_eq!(next_frame(&mut hers).await["type"], kind);
+        }
+        assert_eq!(w.frame().await["type"], "presence");
+        let token = w.app.access_token(&w.admin, "tools").await;
+        let source = |doi: &str| json!({ "card": card, "doi": doi, "reason": "Read it." });
+        let listed = format!("/api/suggestions?branch={}", w.main);
+
+        // What there is before the write that is interrupted.
+        let decision = ["rejected", "reopened", "shared"].contains(&what);
+        let mut of_first = String::new();
+        if decision {
+            let call = tool_call(&token, "suggest_source", source("10.1/a"), what == "shared");
+            assert_eq!(w.app.send(call).await.status, StatusCode::OK);
+            let first = w.frame().await["suggestions"][0]["id"].clone();
+            of_first = format!("/api/suggestions/{}", first.as_str().unwrap());
+            if what != "shared" {
+                assert_eq!(next_frame(&mut hers).await["type"], "suggestions");
+            }
+            if what == "reopened" {
+                let path = format!("{of_first}/reject");
+                w.app.post(&path, Some(&w.admin), json!({})).await;
+                assert_eq!(w.frame().await["suggestions"][0]["state"], "rejected");
+                assert_eq!(next_frame(&mut hers).await["type"], "suggestions");
+            }
+        }
+
+        let act = |name: &str| {
+            let path = format!("{of_first}/{name}");
+            w.request(Method::POST, &path, Vec::new())
+        };
+        let req = match what {
+            "rejected" => act("reject"),
+            "reopened" => act("reopen"),
+            "shared" => act("share"),
+            _ => tool_call(&token, "suggest_source", source("10.1/a"), what == "held"),
+        };
+        w.dropped(req).await;
+
+        let frame = w.frame().await;
+        assert_eq!(frame["type"], "suggestions", "{what}");
+        let list = w.app.get(&listed, Some(&w.admin)).await.body;
+        assert_eq!(frame["suggestions"], list["suggestions"], "{what}");
+        let one = &list["suggestions"][0];
+        let state = if what == "rejected" {
+            "rejected"
+        } else {
+            "pending"
+        };
+        assert_eq!(one["state"], state, "{what}");
+        assert_eq!(one["held"] == true, what == "held", "{what}");
+        if what != "held" {
+            assert_eq!(next_frame(&mut hers).await, frame, "{what}");
+        }
+
+        // Told once, and the next one comes after it. Bea learns nothing of the held one.
+        let call = tool_call(&token, "suggest_source", source("10.1/b"), false);
+        assert_eq!(w.app.send(call).await.status, StatusCode::OK);
+        let next = w.frame().await;
+        assert_eq!(next["suggestions"].as_array().unwrap().len(), 2, "{what}");
+        let seen = next_frame(&mut hers).await["suggestions"].clone();
+        let known = if what == "held" { 1 } else { 2 };
+        assert_eq!(seen.as_array().unwrap().len(), known, "{what}");
+    }
 }

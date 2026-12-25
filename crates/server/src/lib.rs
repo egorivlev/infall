@@ -138,7 +138,7 @@ pub(crate) fn assemble(
     let state = Arc::new(AppState {
         config,
         store,
-        workspace: RwLock::new(workspace),
+        workspace: Arc::new(RwLock::new(workspace)),
         hub: Hub::default(),
         throttle: Throttle::default(),
         tool_rate: tokens::RateLimit::default(),
