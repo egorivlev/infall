@@ -124,3 +124,13 @@ describe('the Tutorial’s progress', () => {
     await expect(workspace.loadTutorial()).resolves.toEqual({ v: 1, step: 'card' })
   })
 })
+
+describe('the server’s version', () => {
+  it('is what GET /api/health says, and null when an older server does not say', async () => {
+    expect(await workspace.serverVersion()).toBe('0.9.0')
+    server.version = null
+    expect(await workspace.serverVersion()).toBeNull()
+    vi.stubGlobal('fetch', () => Promise.reject(new TypeError('offline')))
+    await expect(workspace.serverVersion()).rejects.toMatchObject({ code: 'network' })
+  })
+})

@@ -35,7 +35,8 @@ export function errorFromBody(status: number, raw: string): ApiError {
   return errorFrom(status, parseJson(raw))
 }
 
-function errorFrom(status: number, json: unknown): ApiError {
+/** The same for a body read already. */
+export function errorFrom(status: number, json: unknown): ApiError {
   if (status === 401 && sessionStore.getState().status !== 'signed_out') {
     sessionStore.setState({ status: 'signed_out' }, true)
   }

@@ -37,6 +37,7 @@ import type {
   RunResult,
   RunUsage,
   RunnerLanguage,
+  SendMove,
   Value,
   ServerFrame,
   Suggestion,
@@ -455,6 +456,51 @@ export function fakeDesktop(options: { installed?: boolean; claudeVersion?: stri
   return out satisfies InfallDesktop
 }
 
+/**
+ * A fake `sendMove` (team-move.md, Contract C): sends `file` to `server` with the import ticket it is given, as the
+ * desktop app does, and tells the progress in four steps. `gate` holds it after the first. A stop before the last step
+ * ends it with nothing sent; a later one is too late. `fails` rejects with that sentence before anything is sent;
+ * `unanswered` sends the whole file and rejects with `sent: true`, whether the server took it (`arrives`) or not.
+ */
+export function fakeSendMove(server: FakeServer, file: Blob) {
+  const send = async (options: Parameters<SendMove>[0]): Promise<{ status: number; body: unknown }> => {
+    play.tickets.push(options.ticket)
+    const stopped = () => new Error('The sending was stopped; the server has nothing of this workspace.')
+    if (options.signal?.aborted) throw stopped()
+    if (play.fails !== null) throw new Error(play.fails)
+    for (let step = 1; step <= 4; step++) {
+      await Promise.resolve()
+      if (options.signal?.aborted) throw stopped()
+      options.onProgress?.(Math.round((file.size * step) / 4), file.size)
+      if (step === 1 && play.gate) await play.gate
+    }
+    const post = () =>
+      server.fetch('/api/workspace/import', { method: 'POST', body: file, headers: { 'X-Infall-Import-Ticket': options.ticket, 'X-Infall-Request': '1' } })
+    if (play.unanswered) {
+      if (play.unanswered === 'arrives') await post()
+      throw Object.assign(new Error('The file was sent, and no answer came.'), { sent: true })
+    }
+    const answer = await post()
+    const text = await answer.text()
+    let body: unknown = null
+    try {
+      body = JSON.parse(text)
+    } catch {
+      // not JSON: null
+    }
+    return { status: answer.status, body }
+  }
+  const play = {
+    send,
+    /** The tickets it was given, in order. */
+    tickets: [] as string[],
+    gate: null as Promise<void> | null,
+    fails: null as string | null,
+    unanswered: null as 'arrives' | 'vanishes' | null,
+  }
+  return play
+}
+
 /** One Branch inside the fake server. `base` is its Board at seq 0. */
 export type FakeBranch = {
   info: BranchInfo
@@ -607,12 +653,22 @@ export class FakeServer {
    * `moved`), `moved_to` (not in Contract B; the UI reads it when present).
    */
   workspace: { kind: 'team' | 'local'; preset: string | null; empty?: boolean; read_only?: boolean; moved_to?: string } | null = { kind: 'team', preset: null }
+  /** What `GET /api/health` says the server's version is; null plays one that does not say (before 28 November 2026). */
+  version: string | null = '0.9.0'
   /** M18: the bodies `POST /api/workspace/import` received, in order. */
   imported: unknown[] = []
   /** M18: what the next successful import answers; by default the actor's own name, claimed. */
   importAnswer: ImportResult | null = null
   /** M18: one scripted failure for the next import, e.g. `{ status: 400, code: 'not_a_workspace_file', message: '…' }`. */
   importFail: { status: number; code: string; message: string } | null = null
+  /** False plays a server from before 25 December 2026, which has no import tickets (404). */
+  importTickets = true
+  /** The largest file an import takes, in bytes (`INFALL_MAX_IMPORT_MB`), as a ticket says it. */
+  maxImport = 8192 * 1024 ** 2
+  /** How each import that came in was let in, in order. */
+  importedWith: ('session' | 'ticket')[] = []
+  /** The import tickets that wait to be used, at most one per Admin (their id). */
+  private tickets = new Map<string, { ticket: string; expires_at: number }>()
   /** M18: the file `GET /api/workspace/export` answers, and the name in its Content-Disposition. */
   exportBytes = new Uint8Array([0x51, 0x4f, 0x4f, 0x50, 1, 2, 3])
   exportName = 'Physics group.infall'
@@ -1254,10 +1310,24 @@ export class FakeServer {
 
   // ---- M18 (docs/specs/team-move.md, Contract B) ----
 
-  /** `POST /api/workspace/import` and `GET /api/workspace/export`. */
-  private async moveRoute(path: string, method: string, body: unknown): Promise<{ status: number; body: unknown } | Response> {
+  /** `POST /api/workspace/import` and its tickets, and `GET /api/workspace/export`. */
+  private async moveRoute(path: string, method: string, body: unknown, headers: Headers): Promise<{ status: number; body: unknown } | Response> {
     const team = this.workspace?.kind !== 'local'
+    if (path === '/api/workspace/import-ticket' && method === 'POST' && this.importTickets) {
+      if (this.actor.role !== 'admin' || !team) return fail(403, 'forbidden', 'Only an Admin can bring in a Workspace file.')
+      if (!this.workspace?.empty) return fail(409, 'not_empty', 'This server already holds work. A Workspace file can only go onto an empty one.')
+      const given = { ticket: `ticket-${this.n++}`, expires_at: this.now + 2 * 60 * 60 * 1000 }
+      this.tickets.set(this.actor.id, given)
+      return { status: 200, body: { ...given, max_bytes: this.maxImport } }
+    }
     if (path === '/api/workspace/import' && method === 'POST') {
+      // A ticket decides alone, and is used up whatever the answer is. (Two headers read as one text, which is no ticket.)
+      const ticket = headers.get('X-Infall-Import-Ticket')
+      if (ticket !== null) {
+        const [admin, given] = [...this.tickets].find(([, t]) => t.ticket === ticket) ?? []
+        if (admin !== undefined) this.tickets.delete(admin)
+        if (!given || given.expires_at <= this.now || admin !== this.actor.id || this.actor.role !== 'admin') return fail(401, 'not_signed_in', 'You are not signed in.')
+      }
       if (this.actor.role !== 'admin' || !team) return fail(403, 'forbidden', 'Only an Admin can bring in a Workspace file.')
       if (this.importFail) {
         const f = this.importFail
@@ -1265,7 +1335,12 @@ export class FakeServer {
         return fail(f.status, f.code, f.message)
       }
       if (!this.workspace?.empty) return fail(409, 'not_empty', 'This server already holds work. A Workspace file can only go onto an empty one.')
+      if (body instanceof Blob && body.size > this.maxImport) {
+        const mb = (bytes: number) => Math.ceil(bytes / 1024 ** 2)
+        return fail(413, 'too_large', `This Workspace file is ${mb(body.size)} MB; this server takes at most ${mb(this.maxImport)} MB. Its administrator can raise that with the setting INFALL_MAX_IMPORT_MB and restart the server.`)
+      }
       this.imported.push(body)
+      this.importedWith.push(ticket === null ? 'session' : 'ticket')
       const answer = this.importAnswer ?? { members: [{ id: this.actor.id, name: this.actor.name, claimed: true }], you_were: 'Me on my laptop' }
       for (const m of answer.members) {
         if (this.members.some((x) => x.id === m.id)) continue
@@ -1536,8 +1611,9 @@ export class FakeServer {
     const forbidden = fail(403, 'forbidden')
     // M18: a moved Local Workspace refuses every write (Contract A).
     if (this.workspace?.read_only && method !== 'GET' && method !== 'HEAD') return this.respond(fail(403, 'moved', MOVED_WORDS))
+    if (path === '/api/health') return this.json(200, this.version === null ? { ok: true } : { ok: true, version: this.version })
     if (path.startsWith('/api/workspace/')) {
-      const answer = await this.moveRoute(path, method, body)
+      const answer = await this.moveRoute(path, method, body, new Headers(init?.headers))
       return 'ok' in answer ? answer : this.respond(answer)
     }
     if (path.startsWith('/api/files/') || path === '/api/sources/fetch-pdf' || path.startsWith('/api/search/pdf')) {

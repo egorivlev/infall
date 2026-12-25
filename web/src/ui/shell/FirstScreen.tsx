@@ -5,10 +5,10 @@ import type { ChangeEvent } from 'react'
 import { board, branches, comments, forYou, todos, useMembers, useSession, workspace } from '../../lib'
 import type { ImportResult } from '../../lib'
 import { desktopMove } from '../bridge'
-import { serverSentence } from './errorMessages'
+import { errorCode, serverSentence } from './errorMessages'
 import { initials } from './initials'
 import { Link } from './Link'
-import { formatSize, useFirstScreen } from './moved'
+import { formatSize, tooLargeLine, useFirstScreen } from './moved'
 import type { ImportStage as Stage, WhyAsking } from './moved'
 import { navigate } from './router'
 
@@ -34,11 +34,13 @@ const ASKING: Record<WhyAsking, string> = {
   earlier: 'It was sent from this computer before.',
   connection: 'The connection was lost after the file was sent.',
   answer: 'No answer to the sent file could be read.',
+  error: 'The server reported an error after the file was sent.',
 }
 const NOT_ASKED: Record<WhyAsking, string> = {
   earlier: 'was sent from this computer, and the server could not be asked whether it arrived.',
   connection: 'was sent, but the connection was lost and the server could not be asked whether it arrived.',
   answer: 'was sent, but no answer could be read and the server could not be asked whether it arrived.',
+  error: 'was sent, but the server reported an error and could not be asked whether it is in.',
 }
 
 /** The sentence an app rejects with, or `otherwise`. */
@@ -47,14 +49,18 @@ function appSentence(e: unknown, otherwise: string): string {
   return sentence.trim() || otherwise
 }
 
-/** Asks until the Workspace is in, or has stayed empty; 'unknown' when the server cannot be asked. */
-async function learnOutcome(): Promise<ImportResult | 'empty' | 'unknown'> {
+/**
+ * Asks until the Workspace is in, or has stayed empty; 'unknown' when the server cannot be asked. `over`: the server's
+ * import has ended, so that its first answer is final.
+ */
+async function learnOutcome(over: boolean): Promise<ImportResult | 'empty' | 'unknown'> {
   let empty = 0
   for (const wait of CHECK_AFTER) {
     await new Promise((done) => setTimeout(done, wait))
     try {
       const result = await workspace.checkImport()
       if (result) return result
+      if (over) return 'empty'
       empty++
     } catch {
       empty = 0
@@ -70,8 +76,21 @@ const NOT_READY = 'The desktop app could not prepare the Workspace from this com
 function outcomeUnknown(e: unknown): boolean {
   const { code, status } = (typeof e === 'object' && e !== null ? e : {}) as { code?: unknown; status?: unknown }
   if (code === 'aborted') return false
-  // Any other status, a 500 included, is the server's own answer. 502, 503 and 504 come from a proxy in front of it.
-  return code === 'network' || status === 502 || status === 503 || status === 504 || (typeof status === 'number' && status >= 200 && status < 300)
+  if (code === 'network') return true
+  if (typeof status !== 'number') return false
+  // The server's own refusals and errors carry a code of its own (its 500: `ownError`). One without came from a proxy in
+  // front of it (502 to 504, Cloudflare's 520 to 526), which may have passed the file on.
+  const fromProxy = status >= 500 && (code === `http_${status}` || (status >= 502 && status <= 504))
+  return fromProxy || (status >= 200 && status < 300)
+}
+
+/**
+ * The server's own 5xx. Its import has ended, but it keeps the Workspace before it reads it back and lists the Members:
+ * an error can come after that, so only asking tells.
+ */
+function ownError(e: unknown): boolean {
+  const { status } = (typeof e === 'object' && e !== null ? e : {}) as { status?: unknown }
+  return typeof status === 'number' && status >= 500 && !outcomeUnknown(e)
 }
 
 export function FirstScreen() {
@@ -112,15 +131,23 @@ export function FirstScreen() {
     reloadEverything()
   }
 
-  async function fail(text: string, fromDesktop: boolean) {
+  async function fail(text: string, fromDesktop: boolean, advice?: string) {
     if (fromDesktop) await move?.done({ ok: false }).catch(() => {})
-    setStage({ kind: 'failed', text, fromDesktop })
+    setStage({ kind: 'failed', text, fromDesktop, advice })
   }
 
-  // The answer was lost: nothing is said, to the person or to the desktop app, until the outcome is known.
+  // The app's own sentence; the offer goes, so that "Try again" asks the app what it holds first.
+  async function notReady(e: unknown) {
+    await move?.done({ ok: false }).catch(() => {})
+    setHandover(null)
+    setUnready(appSentence(e, NOT_READY))
+    setStage({ kind: 'choose' })
+  }
+
+  // The answer was lost, or was an error: nothing is said, to the person or to the app, until the outcome is known.
   async function check(what: string, fromDesktop: boolean, why: WhyAsking, failure: string | null) {
     setStage({ kind: 'checking', what, why })
-    const outcome = await learnOutcome()
+    const outcome = await learnOutcome(why === 'error')
     if (outcome === 'unknown') setStage({ kind: 'unknown', what, fromDesktop, why, failure })
     else if (outcome !== 'empty') await succeed(outcome, fromDesktop)
     else if (failure !== null) await fail(failure, fromDesktop)
@@ -160,42 +187,48 @@ export function FirstScreen() {
     const control = new AbortController()
     stop.current = control
     let wasSent = false
+    const progress = (sent: number, total: number) => {
+      // The server has the whole file and finishes on its own: from here nothing in the page may abort.
+      if (sent >= total) {
+        wasSent = true
+        if (stop.current === control) stop.current = null
+      }
+      setStage({ kind: 'sending', what, sent, total })
+    }
     setStage({ kind: 'sending', what, sent: 0, total: 0 })
     try {
+      // The app sends the file from disk when it and the server can. A stop can come too late for it, so its progress counts still.
+      const size = handover?.size ?? 0
+      const sent = fromDesktop && move?.send ? await workspace.importFromApp({ size, send: move.send }, { signal: control.signal, onProgress: (n, all) => progress(n, all || size) }) : null
+      if (sent) return await succeed(sent, fromDesktop)
       let bytes: Blob | Uint8Array
       try {
         bytes = await file()
       } catch (e) {
         if (!fromDesktop) throw e
-        // The app's own sentence; the offer goes, so that "Try again" asks the app what it holds first.
-        await move?.done({ ok: false }).catch(() => {})
-        setHandover(null)
-        setUnready(appSentence(e, NOT_READY))
-        setStage({ kind: 'choose' })
-        return
+        return await notReady(e)
       }
       const total = bytes instanceof Uint8Array ? bytes.byteLength : bytes.size
       setStage({ kind: 'sending', what, sent: 0, total })
       const result = await workspace.importFile(bytes, {
         signal: control.signal,
-        onProgress: (sent, all) => {
-          if (control.signal.aborted) return
-          // The server has the whole file and finishes on its own: from here nothing in the page may abort.
-          if (sent >= (all || total)) {
-            wasSent = true
-            if (stop.current === control) stop.current = null
-          }
-          setStage({ kind: 'sending', what, sent, total: all || total })
+        onProgress: (n, all) => {
+          if (!control.signal.aborted) progress(n, all || total)
         },
       })
       await succeed(result, fromDesktop)
     } catch (e) {
-      if (wasSent && outcomeUnknown(e)) {
+      if (wasSent && ownError(e)) await check(what, fromDesktop, 'error', serverSentence(e))
+      else if (wasSent && outcomeUnknown(e)) {
         const lost = (e as { code?: unknown }).code === 'network'
         await check(what, fromDesktop, lost ? 'connection' : 'answer', lost ? LOST_AND_EMPTY : UNANSWERED_AND_EMPTY)
       } else if ((e as { code?: unknown } | null)?.code === 'aborted') {
         if (fromDesktop) await move?.done({ ok: false }).catch(() => {})
         setStage({ kind: 'choose' })
+      } else if (errorCode(e) === 'not_sent') await notReady(e)
+      else if (fromDesktop && errorCode(e) === 'too_large') {
+        const { size, limit } = ((e as { detail?: unknown }).detail ?? {}) as { size?: number; limit?: number }
+        await fail(size !== undefined && limit !== undefined ? tooLargeLine(what, size, limit) : serverSentence(e), true, 'Then try again.')
       } else await fail(serverSentence(e), fromDesktop)
     } finally {
       if (stop.current === control) stop.current = null
@@ -401,11 +434,11 @@ export function FirstScreen() {
                 {stage.kind === 'failed' && (
                   <p className="q-error q-first__error" role="alert">
                     {/* The app handed the file over: there was no file to choose, so only trying again is offered. */}
-                    {stage.text} {stage.fromDesktop ? 'Try again, or bring in a Workspace file exported from the desktop app.' : 'Choose another file, or try again.'}
+                    {stage.text} {stage.advice ?? (stage.fromDesktop ? 'Try again, or bring in a Workspace file exported from the desktop app.' : 'Choose another file, or try again.')}
                   </p>
                 )}
                 <p className="q-hint">
-                  A Workspace file brings every Branch, its history, Checkpoints, To-dos and Comments. Its Members come as names; you invite each person to take theirs over.
+                  A Workspace file brings every Branch, its history, Checkpoints, To-dos, Comments, Suggestions and, unless they were left out of it, the PDFs of Sources. Its Members come as names; you invite each person to take theirs over.
                 </p>
               </>
             )}
