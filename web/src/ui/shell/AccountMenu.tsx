@@ -1,26 +1,25 @@
 import { useCallback, useId, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
-import { session, useWorkspace } from '../../lib'
+import { useWorkspace } from '../../lib'
 import type { Member } from '../../lib'
 import { handsOn, tutorialHoldsTour, TUTORIAL_PRESET, useHandsOn } from '../tutorial'
 import { desktopSwitchWorkspace } from '../bridge'
-import { describeError } from './errorMessages'
+import { ConfirmRow } from '../kit'
 import { Icon } from './Icon'
 import { initials } from './initials'
 import { Link } from './Link'
 import { formatShortDate } from './dates'
 import { SETTINGS_KEYS, SETTINGS_PATH } from './router'
-import { clearSigningOut, noteSigningOut } from './sessionEnd'
 import { startTour, tourBlock } from '../tutorial/start'
 
 import { useDismiss } from './useDismiss'
+import { SIGN_OUT_LOSES, useSignOut } from './useSignOut'
 
 const ROLE_LABEL = { admin: 'Admin', member: 'Member', guest: 'Guest' } as const
 
 export function AccountMenu({ member }: { member: Member }) {
   const [open, setOpen] = useState(false)
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
+  const { buttonRef: signOutRef, ...out } = useSignOut()
   const ws = useWorkspace()
   const local = ws.kind === 'local' // one Member, no sign-in: nothing to sign out of, nobody to invite
   const tutorialWorkspace = local && ws.preset === TUTORIAL_PRESET
@@ -41,13 +40,14 @@ export function AccountMenu({ member }: { member: Member }) {
   }
 
   const toggle = () => {
-    setError('')
+    out.reset()
     setOpen((o) => !o)
     // focus the first item once it has rendered
     if (!open) window.setTimeout(() => focusItem(0), 0)
   }
 
   const onMenuKey = (e: KeyboardEvent) => {
+    if (out.asking) return // its two buttons are gone through with Tab
     const list = items()
     const at = list.indexOf(document.activeElement as HTMLElement)
     const to = e.key === 'ArrowDown' ? at + 1 : e.key === 'ArrowUp' ? at - 1 : e.key === 'Home' ? 0 : e.key === 'End' ? -1 : null
@@ -79,21 +79,6 @@ export function AccountMenu({ member }: { member: Member }) {
     setOpen(false)
     triggerRef.current?.focus()
     handsOn.resume()
-  }
-
-  async function signOut() {
-    if (busy) return
-    setBusy(true)
-    setError('')
-    noteSigningOut() // so the login screen does not tell a Guest their access ended
-    try {
-      await session.logout()
-    } catch (e) {
-      clearSigningOut()
-      setError(describeError(e))
-    } finally {
-      setBusy(false)
-    }
   }
 
   return (
@@ -181,14 +166,27 @@ export function AccountMenu({ member }: { member: Member }) {
               Switch workspace…
             </button>
           )}
-          {!local && (
-            <button type="button" role="menuitem" className="q-menu__item" aria-disabled={busy} onClick={signOut}>
-              {busy ? 'Signing out…' : 'Sign out'}
+          {!local && !out.asking && (
+            <button ref={signOutRef} type="button" role="menuitem" className="q-menu__item" aria-disabled={out.busy} onClick={out.signOut}>
+              {out.busy ? 'Signing out…' : 'Sign out'}
             </button>
           )}
-          {error && (
+          {out.asking && (
+            <ConfirmRow
+              question="Sign out?"
+              detail={SIGN_OUT_LOSES}
+              keepLabel="Stay"
+              confirmLabel="Sign out"
+              busyLabel="Signing out…"
+              busy={out.busy}
+              error={out.error}
+              onConfirm={out.signOutAnyway}
+              onKeep={out.stay}
+            />
+          )}
+          {out.error && !out.asking && (
             <p className="q-error q-menu__error" role="alert">
-              {error}
+              {out.error}
             </p>
           )}
         </div>

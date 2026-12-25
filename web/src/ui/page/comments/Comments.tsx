@@ -1,9 +1,10 @@
 // M18 (team-move.md, decision 9): the thread of one Card, in its Page under Sources and To-dos. Outside versioning
 // like To-dos: the same on every Branch, never an Undo step, kept when the Card is removed. Members only.
-import { Fragment, memo, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { Fragment, memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { comments, findMentions, MAX_COMMENT, mentionRanges, members as people, useMembers, useSession, useThread, useWorkspace } from '../../../lib'
 import type { Comment, Member } from '../../../lib'
+import { UNSENT_MESSAGE, offerUnsent } from '../../board/useBoardActions'
 import { usePagePanel } from '../../bridge'
 import { formatWhen } from '../../history/format'
 import { serverSentence } from '../../shell/errorMessages'
@@ -12,6 +13,7 @@ import { initials } from '../../shell/initials'
 import { renderInline } from '../markdown'
 import { memberName } from '../people'
 import './comments.css'
+import { changeOf, drafts, newOn, useDraft } from './drafts'
 import { MentionField } from './MentionField'
 import { mentionable } from './model'
 
@@ -65,7 +67,7 @@ export function Comments({ card, removed = false }: Props) {
   const session = useSession()
   const me = session.status === 'signed_in' ? session.member : null
   if (!me || me.role === 'guest') return null // Guests see none of it
-  return <Thread card={card} removed={removed} me={me} />
+  return <Thread key={`${me.id}:${card}`} card={card} removed={removed} me={me} />
 }
 
 function Thread({ card, removed, me }: { card: string; removed: boolean; me: Member }) {
@@ -85,6 +87,14 @@ function Thread({ card, removed, me }: { card: string; removed: boolean; me: Mem
   useEffect(() => {
     if (!hasMembers) void Promise.resolve(people.reload()).catch(() => {})
   }, [hasMembers])
+
+  // Words no field here shows any more: the Comment they were to change is gone, or nothing may be written now.
+  useEffect(() => {
+    if (thread.status !== 'ready' && !readOnly) return
+    const there = new Set(thread.comments.map((c) => changeOf(c.id)))
+    const lost = drafts.take(me.id, card, (field) => readOnly || (field !== newOn(card) && !there.has(field)))
+    for (const text of lost) offerUnsent(text, () => UNSENT_MESSAGE)
+  }, [thread, readOnly, me.id, card])
 
   const candidates = useMemo(() => mentionable(list, me, local), [list, me, local])
   const count = thread.comments.length
@@ -165,7 +175,7 @@ function Thread({ card, removed, me }: { card: string; removed: boolean; me: Mem
       {count > 0 && !collapsed && (
         <ol className="qc-list" ref={listRef}>
           {thread.comments.map((c) => (
-            <CommentRow key={c.id} comment={c} me={me} people={list} candidates={candidates} readOnly={readOnly} lit={lit === c.id} />
+            <CommentRow key={c.id} card={card} comment={c} me={me} people={list} candidates={candidates} readOnly={readOnly} lit={lit === c.id} />
           ))}
         </ol>
       )}
@@ -174,27 +184,33 @@ function Thread({ card, removed, me }: { card: string; removed: boolean; me: Mem
           {failure}
         </p>
       )}
-      {!readOnly && !(thread.resolved && collapsed) && <WriteBox card={card} candidates={candidates} empty={count === 0} />}
+      {!readOnly && !(thread.resolved && collapsed) && <WriteBox me={me} card={card} candidates={candidates} empty={count === 0} />}
       {!readOnly && thread.resolved && collapsed && <p className="q-hint">Reopen the thread to add a Comment.</p>}
     </section>
   )
 }
 
-type RowProps = { comment: Comment; me: Member; people: readonly Member[]; candidates: Member[]; readOnly: boolean; lit: boolean }
+type RowProps = { card: string; comment: Comment; me: Member; people: readonly Member[]; candidates: Member[]; readOnly: boolean; lit: boolean }
 
-const CommentRow = memo(function CommentRow({ comment: c, me, people: list, candidates, readOnly, lit }: RowProps) {
+const CommentRow = memo(function CommentRow({ card, comment: c, me, people: list, candidates, readOnly, lit }: RowProps) {
   const author = memberName(list, c.author)
   const who = c.author === me.id ? me : list.find((m) => m.id === c.author)
   const mine = c.author === me.id
   const canDelete = !readOnly && (mine || me.role === 'admin')
-  const [editing, setEditing] = useState(false)
-  const [draft, setDraft] = useState(c.text)
+  const field = changeOf(c.id)
+  const kept = useDraft(me.id, field)
+  const draft = kept?.text ?? c.text
+  const changing = kept?.sending !== undefined
+  const setDraft = (text: string | null) => drafts.keep(me.id, field, card, text === c.text ? null : text)
+  // Open when "Edit" was pressed, which gives it the keyboard, or with what was left in it when the Page was closed.
+  const [opened, setOpened] = useState(false)
+  const editing = !readOnly && (opened || kept !== undefined)
   const [confirming, setConfirming] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const editRef = useRef<HTMLButtonElement>(null)
   const refocus = useRef(false)
-  if (editing && readOnly) setEditing(false)
+  if (opened && readOnly) setOpened(false)
 
   useEffect(() => {
     if (editing || !refocus.current) return
@@ -202,30 +218,20 @@ const CommentRow = memo(function CommentRow({ comment: c, me, people: list, cand
     editRef.current?.focus({ preventScroll: true })
   }, [editing])
 
+  const stop = () => {
+    refocus.current = true
+    setDraft(null)
+    setOpened(false)
+  }
+
   const finish = () => {
-    if (busy) return
+    if (changing) return
     const n = length(draft)
-    if (n === 0) return setError('Write something, or delete the Comment.')
-    if (n > MAX_COMMENT) return setError(`Shorten it by ${group(n - MAX_COMMENT)} characters.`)
-    if (draft.trim() === c.text) {
-      refocus.current = true
-      return setEditing(false)
-    }
-    setBusy(true)
-    setError('')
-    Promise.resolve()
-      .then(() => comments.edit(c.id, draft, findMentions(draft, candidates)))
-      .then(
-        () => {
-          setBusy(false)
-          refocus.current = true
-          setEditing(false)
-        },
-        (e: unknown) => {
-          setBusy(false)
-          setError(`The change could not be made. ${serverSentence(e)}`)
-        },
-      )
+    if (n === 0) return drafts.fail(me.id, field, card, 'Write something, or delete the Comment.')
+    if (n > MAX_COMMENT) return drafts.fail(me.id, field, card, `Shorten it by ${group(n - MAX_COMMENT)} characters.`)
+    if (draft.trim() === c.text) return stop()
+    const post = async () => comments.edit(c.id, draft, findMentions(draft, candidates))
+    void drafts.send(me.id, field, post, (e) => `The change could not be made. ${serverSentence(e)}`).then((taken) => taken && stop())
   }
 
   const remove = () => {
@@ -270,34 +276,22 @@ const CommentRow = memo(function CommentRow({ comment: c, me, people: list, cand
             <MentionField
               value={draft}
               onChange={(t) => {
+                setOpened(true) // typed back to what it was, it stays open
                 setDraft(t)
-                if (error) setError('')
               }}
               members={candidates}
               label="Your Comment"
               showLabel={false}
-              autoFocus
+              autoFocus={opened}
               onSubmit={finish}
-              onCancel={() => {
-                refocus.current = true
-                setDraft(c.text)
-                setEditing(false)
-              }}
+              onCancel={stop}
             />
             <Counter text={draft} />
             <div className="qc-actions">
-              <button type="submit" className="q-btn q-btn--sm q-btn--primary" aria-disabled={busy}>
-                {busy ? 'Changing…' : 'Done'}
+              <button type="submit" className="q-btn q-btn--sm q-btn--primary" aria-disabled={changing}>
+                {changing ? 'Changing…' : 'Done'}
               </button>
-              <button
-                type="button"
-                className="q-btn q-btn--sm"
-                onClick={() => {
-                  refocus.current = true
-                  setDraft(c.text)
-                  setEditing(false)
-                }}
-              >
+              <button type="button" className="q-btn q-btn--sm" onClick={stop}>
                 Cancel
               </button>
             </div>
@@ -326,8 +320,8 @@ const CommentRow = memo(function CommentRow({ comment: c, me, people: list, cand
                     className="qc-link"
                     aria-label="Edit your Comment"
                     onClick={() => {
-                      setDraft(c.text)
-                      setEditing(true)
+                      setError('')
+                      setOpened(true)
                     }}
                   >
                     Edit
@@ -342,9 +336,9 @@ const CommentRow = memo(function CommentRow({ comment: c, me, people: list, cand
             )}
           </div>
         )}
-        {error && (
+        {(kept?.failure || error) && (
           <p className="q-error" role="alert">
-            {error}
+            {kept?.failure || error}
           </p>
         )}
       </div>
@@ -365,44 +359,37 @@ function Counter({ text, id }: { text: string; id?: string }) {
   )
 }
 
-function WriteBox({ card, candidates, empty }: { card: string; candidates: Member[]; empty: boolean }) {
-  const [text, setText] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
+function WriteBox({ me, card, candidates, empty }: { me: Member; card: string; candidates: Member[]; empty: boolean }) {
+  const field = newOn(card)
+  const kept = useDraft(me.id, field)
+  const text = kept?.text ?? ''
+  const busy = kept?.sending !== undefined
+  const error = kept?.failure
+  const fieldRef = useRef<HTMLTextAreaElement>(null)
+  const addRef = useRef<HTMLButtonElement>(null)
   const hintId = useId()
   const counterId = useId()
   const n = length(text)
-  const blocked = n === 0 || n > MAX_COMMENT || busy
+  const unusable = n === 0 || n > MAX_COMMENT
+
+  // Once the Comment is in, the button cannot be used on the empty field: the keyboard would be nowhere.
+  useLayoutEffect(() => {
+    if (unusable && document.activeElement === addRef.current) fieldRef.current?.focus({ preventScroll: true })
+  }, [unusable])
 
   const submit = (e?: FormEvent) => {
     e?.preventDefault()
-    if (blocked) return
-    const value = text
-    setBusy(true)
-    setError('')
-    Promise.resolve()
-      .then(() => comments.post(card, value, findMentions(value, candidates)))
-      .then(
-        () => {
-          setBusy(false)
-          // Something new typed meanwhile stays.
-          setText((now) => (now === value ? '' : now))
-        },
-        (err: unknown) => {
-          setBusy(false)
-          setError(`The Comment could not be added. ${serverSentence(err)}`)
-        },
-      )
+    if (unusable) return
+    const post = async () => comments.post(card, text, findMentions(text, candidates))
+    void drafts.send(me.id, field, post, (err) => `The Comment could not be added. ${serverSentence(err)}`)
   }
 
   return (
     <form className="qc-write" onSubmit={submit}>
       <MentionField
+        fieldRef={fieldRef}
         value={text}
-        onChange={(t) => {
-          setText(t)
-          if (error) setError('')
-        }}
+        onChange={(t) => drafts.keep(me.id, field, card, t || null)}
         members={candidates}
         label={empty ? 'Start the thread' : 'Add a Comment'}
         placeholder={empty ? 'A question or a remark about this Card…' : undefined}
@@ -414,7 +401,7 @@ function WriteBox({ card, candidates, empty }: { card: string; candidates: Membe
           @ to mention a Member · Markdown and $math$ · ⌘Enter to add
         </span>
         <Counter text={text} id={counterId} />
-        <button type="submit" className="q-btn q-btn--sm q-btn--primary" aria-disabled={blocked} title={n > MAX_COMMENT ? `A Comment can be at most ${group(MAX_COMMENT)} characters long.` : undefined}>
+        <button ref={addRef} type="submit" className="q-btn q-btn--sm q-btn--primary" disabled={unusable} aria-disabled={busy || undefined} title={n > MAX_COMMENT ? `A Comment can be at most ${group(MAX_COMMENT)} characters long.` : undefined}>
           {busy ? 'Adding…' : 'Add Comment'}
         </button>
       </div>

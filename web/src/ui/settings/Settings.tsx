@@ -2,10 +2,11 @@
 // Every change applies at once. Appearance and Board are this device's (prefs.ts); AI access is the server's.
 import { Fragment, useEffect, useRef, useState } from 'react'
 import type { FormEvent, RefObject } from 'react'
-import { runs, session, useRuns, useWorkspace, workspace } from '../../lib'
+import { runs, useRuns, useWorkspace, workspace } from '../../lib'
 import type { Member } from '../../lib'
 import { isMac, undoKeys } from '../board/undoActions'
 import { desktopSwitchWorkspace } from '../bridge'
+import { ConfirmRow } from '../kit'
 import { saveBytesFile } from '../page/files'
 import { describeError, errorStatus, serverSentence } from '../shell/errorMessages'
 import { Field } from '../shell/Field'
@@ -13,7 +14,7 @@ import { Link } from '../shell/Link'
 import { movedWords } from '../shell/moved'
 import { SETTINGS_KEYS, settingsPath } from '../shell/router'
 import type { SettingsSection } from '../shell/router'
-import { clearSigningOut, noteSigningOut } from '../shell/sessionEnd'
+import { SIGN_OUT_LOSES, useSignOut } from '../shell/useSignOut'
 import { handsOn, startTour, tourBlock, tutorialHoldsTour, TUTORIAL_PRESET, useHandsOn } from '../tutorial'
 import { AiAccess } from './AiAccess'
 import { ScalePic, ScaleSelect, SectionHead, Segmented, SettingRow } from './controls'
@@ -325,22 +326,7 @@ function WorkspaceSection({ member, headingRef }: { member: Member } & HeadingPr
   const ws = useWorkspace()
   const local = ws.kind === 'local'
   const switchWorkspace = desktopSwitchWorkspace()
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
-
-  async function signOut() {
-    if (busy) return
-    setBusy(true)
-    setError('')
-    noteSigningOut()
-    try {
-      await session.logout()
-    } catch (e) {
-      clearSigningOut()
-      setError(describeError(e))
-      setBusy(false)
-    }
-  }
+  const { buttonRef: signOutRef, ...out } = useSignOut()
 
   return (
     <section className="q-settings__inner q-set-section">
@@ -371,16 +357,29 @@ function WorkspaceSection({ member, headingRef }: { member: Member } & HeadingPr
               Switch workspace…
             </button>
           )}
-          {!local && (
-            <button type="button" className="q-btn q-btn--md q-btn--soft" aria-disabled={busy} onClick={signOut}>
-              {busy ? 'Signing out…' : 'Sign out'}
+          {!local && !out.asking && (
+            <button ref={signOutRef} type="button" className="q-btn q-btn--md q-btn--soft" aria-disabled={out.busy} onClick={out.signOut}>
+              {out.busy ? 'Signing out…' : 'Sign out'}
             </button>
           )}
         </div>
+        {out.asking && (
+          <ConfirmRow
+            question="Sign out?"
+            detail={SIGN_OUT_LOSES}
+            keepLabel="Stay"
+            confirmLabel="Sign out"
+            busyLabel="Signing out…"
+            busy={out.busy}
+            error={out.error}
+            onConfirm={out.signOutAnyway}
+            onKeep={out.stay}
+          />
+        )}
         {local && !switchWorkspace && <p className="q-hint">Other Workspaces open from the start screen of the Infall app.</p>}
-        {error && (
+        {out.error && !out.asking && (
           <p className="q-error" role="alert">
-            {error}
+            {out.error}
           </p>
         )}
       </div>

@@ -3,6 +3,7 @@ import type { KeyboardEvent } from 'react'
 import { keyboardTaken } from '../board/focus'
 import { typedIn } from '../board/typedIn'
 import { UNSENT_MESSAGE, offerUnsent } from '../board/useBoardActions'
+import { useUnsent } from '../unsent'
 
 export type DraftResult = {
   /** false when the person pressed Esc. */
@@ -83,6 +84,14 @@ export function DraftArea({ initial, label, confirm, selectAll, className, place
     if (!commit && start.restored && typedIn(text, initial)) offerUnsent(text, () => UNSENT_MESSAGE)
     onFinish({ commit, text, typed: isTyped(text), keyboard })
   }
+  useUnsent({
+    words: () => {
+      const text = ref.current?.value
+      return text !== undefined && !finished.current && isTyped(text) && typedIn(text, initial) ? text : null
+    },
+    send: () => finish(true, false),
+    failed: () => start.restored,
+  })
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     e.stopPropagation() // the panel's own Esc must not see keys typed here

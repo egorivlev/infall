@@ -166,6 +166,10 @@
 
 /* ---- Branches screen: since M15b the Branch Graph, styled in ui/branches/branches.css ---- */
 
+/* "Sign out?" in the account menu: too narrow for the question beside its buttons. */
+.q-menu .q-confirm-row { grid-template-columns: minmax(0, 1fr); padding: 6px 8px; }
+.q-menu .q-confirm-row__text { margin: 0; }
+
 @media (prefers-reduced-motion: no-preference) {
   .q-menu, .q-search__pop, .q-pop { animation: q-pop 140ms var(--q-ease); }
   @keyframes q-pop { from { opacity: 0; transform: translateY(-2px); } to { opacity: 1; transform: none; } }

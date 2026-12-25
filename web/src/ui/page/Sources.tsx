@@ -6,6 +6,7 @@ import { attachFailure, attachOps, pdfFacts, pdfStep, readyFrom } from '../pdf/a
 import type { PreparedPdf } from '../pdf/attach'
 import { keyboardTaken } from '../board/focus'
 import { UNSENT_MESSAGE, lockedMessage, offerUnsent, useBoardActions } from '../board/useBoardActions'
+import { useUnsent } from '../unsent'
 import { ImportBibtex } from './bibtex/ImportBibtex'
 import { toBibtex } from './bibtex/write'
 import { exportFile } from './export/exportFile'
@@ -15,6 +16,7 @@ import { identifierText, parseIdentifier, sourceLink } from './sourceId'
 import { PdfLine } from './SourcePdf'
 import { usePdfDrop, usePdfWork } from './sourcePdfWork'
 import type { PdfWorkApi } from './sourcePdfWork'
+import { useTabOut } from './tabOut'
 
 const NEEDS_ID = 'This needs a URL starting with http:// or https://, or a DOI such as 10.1103/PhysRevA.52.R2493.'
 
@@ -45,6 +47,7 @@ const SourceRow = memo(function SourceRow({ source, cardId, canEdit, onEdit, onR
       ) : (
         <span />
       )}
+      {source.note.trim() && <span className="qp-source__note">{source.note}</span>}
       {canEdit && (
         <span className="qp-source__actions">
           <button type="button" className="qp-link" data-edit aria-label={`Edit Source: ${name}`} onClick={() => onEdit(source.id)}>
@@ -81,12 +84,16 @@ type Fetch =
   | { kind: 'ready'; id: string; pdf: PreparedPdf }
   | { kind: 'failed'; id: string; text: string }
 
-type SourceWords = { idText: string; title: string; authors: string; year: string }
+type SourceWords = { idText: string; title: string; authors: string; year: string; note: string }
+/** The fields beside the identifier. */
+const DETAILS = ['title', 'authors', 'year', 'note'] as const
+/** The fields that hold something the form did not open with. */
+const typedInto = (now: SourceWords, opened: SourceWords) => (['idText', ...DETAILS] as const).filter((k) => now[k] !== opened[k])
 /** What a Member typed into the form, with what it opened with and a fetched PDF that was to go with it. */
 type SourceDraft = SourceWords & { opened: SourceWords; fetchPdf: Fetch }
 
 const sourceText = (d: SourceDraft) =>
-  [d.idText, d.title, d.authors, d.year]
+  [d.idText, d.title, d.authors, d.year, d.note]
     .map((v) => v.trim())
     .filter(Boolean)
     .join('\n')
@@ -116,6 +123,7 @@ function SourceForm({ cardId, attached, editing, onDone, draft, onRestore, onAba
     title: editing?.title ?? '',
     authors: editing?.authors ?? '',
     year: editing?.year ?? '',
+    note: editing?.note ?? '',
   }))
   // Put back after a failure: what was typed, and in the other fields what is there now.
   const first = (k: keyof SourceWords) => (draft && draft[k] !== draft.opened[k] ? draft[k] : start[k])
@@ -123,7 +131,9 @@ function SourceForm({ cardId, attached, editing, onDone, draft, onRestore, onAba
   const [title, setTitle] = useState(() => first('title'))
   const [authors, setAuthors] = useState(() => first('authors'))
   const [year, setYear] = useState(() => first('year'))
+  const [note, setNote] = useState(() => first('note'))
   const [touched, setTouched] = useState(false)
+  const idLeft = useTabOut(() => setTouched(true))
   const [look, setLook] = useState<Look>({ kind: 'idle' })
   // A fetch still on its way belonged to the form that is gone: it is offered again.
   const [fetchPdf, setFetchPdf] = useState<Fetch>(() => {
@@ -145,10 +155,10 @@ function SourceForm({ cardId, attached, editing, onDone, draft, onRestore, onAba
 
   // A form that goes away unfinished hands over what was typed.
   const done = useRef(false)
-  const typedNow = useRef<SourceDraft>({ idText, title, authors, year, opened: start, fetchPdf })
+  const typedNow = useRef<SourceDraft>({ idText, title, authors, year, note, opened: start, fetchPdf })
   const abandon = useRef(onAbandon)
   useLayoutEffect(() => {
-    typedNow.current = { idText, title, authors, year, opened: start, fetchPdf }
+    typedNow.current = { idText, title, authors, year, note, opened: start, fetchPdf }
     abandon.current = onAbandon
   })
   const formRef = useRef<HTMLFormElement>(null)
@@ -156,10 +166,16 @@ function SourceForm({ cardId, attached, editing, onDone, draft, onRestore, onAba
     const el = formRef.current
     return () => {
       const now = typedNow.current
-      const changed = (['idText', 'title', 'authors', 'year'] as const).some((k) => now[k] !== start[k])
-      if (el && !done.current && changed) abandon.current(now, el)
+      if (el && !done.current && typedInto(now, start).length > 0) abandon.current(now, el)
     }
   }, [start])
+  // Not saved by leaving it, so not by leaving the page either.
+  useUnsent({
+    words: () => {
+      const typed = done.current ? [] : typedInto(typedNow.current, start)
+      return typed.length === 0 ? null : typed.map((k) => typedNow.current[k]).join('\n')
+    },
+  })
   const finish = () => {
     done.current = true
     onDone()
@@ -246,6 +262,9 @@ function SourceForm({ cardId, attached, editing, onDone, draft, onRestore, onAba
   }
 
   const parsed = useMemo(() => parseIdentifier(idText), [idText])
+  // A Source that came without a URL or DOI (a book in a .bib file) is corrected without having to get one.
+  const without = editing !== undefined && start.idText === ''
+  const refused = !parsed && !(without && idText.trim() === '')
   const found = parsed ? page.findSource(parsed) : undefined
   // Adding: the same Source is already on this Branch — attach that one. Editing: it would become a duplicate.
   const existing = !editing ? found : undefined
@@ -253,30 +272,29 @@ function SourceForm({ cardId, attached, editing, onDone, draft, onRestore, onAba
   const clash = editing && found && found.id !== editing.id ? found : undefined
   const error = clash
     ? `Another Source in Infall already has this URL or DOI: ${clash.title || 'Untitled Source'}.`
-    : touched && !parsed
+    : touched && refused
       ? NEEDS_ID
       : null
 
   const submit = (e: FormEvent) => {
     e.preventDefault()
-    if (!parsed || clash) {
+    if (refused || clash) {
       setTouched(true)
       idRef.current?.focus()
       return
     }
-    const typed: SourceDraft = { idText, title, authors, year, opened: start, fetchPdf }
+    const typed: SourceDraft = { idText, title, authors, year, note, opened: start, fetchPdf }
     const carried = { field: `source:${editing?.id ?? `new:${cardId}`}`, text: sourceText(typed), restore: () => onRestore(typed) }
     if (editing) {
       const batch: Op[] = []
-      if (idText.trim() !== start.idText.trim()) {
+      if (parsed && idText.trim() !== start.idText.trim()) {
         const doi = 'doi' in parsed ? parsed.doi : ''
         const url = 'url' in parsed ? parsed.url : ''
         if (doi !== editing.doi) batch.push(ops.setSourceField(editing.id, 'doi', doi))
         if (url !== editing.url) batch.push(ops.setSourceField(editing.id, 'url', url))
       }
-      const fields = { title, authors, year } as const
-      for (const field of ['title', 'authors', 'year'] as const) {
-        const value = fields[field].trim()
+      for (const field of DETAILS) {
+        const value = typed[field].trim()
         if (value !== start[field].trim() && value !== editing[field]) batch.push(ops.setSourceField(editing.id, field, value))
       }
       if (fetchPdf.kind === 'ready') {
@@ -289,10 +307,8 @@ function SourceForm({ cardId, attached, editing, onDone, draft, onRestore, onAba
       if (!onThisCard) void actions.submit([ops.attach({ card: cardId, source: existing.id })], undefined, carried)
     } else {
       const id = newId()
-      const details: { title?: string; authors?: string; year?: string } = {}
-      if (title.trim()) details.title = title.trim()
-      if (authors.trim()) details.authors = authors.trim()
-      if (year.trim()) details.year = year.trim()
+      const details: Partial<Record<(typeof DETAILS)[number], string>> = {}
+      for (const field of DETAILS) if (typed[field].trim()) details[field] = typed[field].trim()
       // One batch: the Source, its place on this Card (and its PDF, when one was fetched) arrive together or not at all.
       const batch = [ops.createSource({ id, ...parsed, ...details }), ops.attach({ card: cardId, source: id })]
       if (fetchPdf.kind === 'ready') batch.push(...attachOps(id, fetchPdf.pdf))
@@ -321,7 +337,7 @@ function SourceForm({ cardId, attached, editing, onDone, draft, onRestore, onAba
             id={idInputId}
             className="q-input qp-source-form__id"
             value={idText}
-            required
+            required={!without}
             autoComplete="off"
             spellCheck={false}
             placeholder="https://arxiv.org/abs/… or 10.1103/…"
@@ -339,7 +355,7 @@ function SourceForm({ cardId, attached, editing, onDone, draft, onRestore, onAba
                 setFetchPdf({ kind: 'none' })
               }
             }}
-            onBlur={() => setTouched(idText.trim() !== '')}
+            {...idLeft}
           />
           {!existing && (
             <button
@@ -435,6 +451,10 @@ function SourceForm({ cardId, attached, editing, onDone, draft, onRestore, onAba
               <input className="q-input" value={year} inputMode="numeric" maxLength={9} onChange={(e) => setYear(e.target.value)} />
             </label>
           </div>
+          <label className="q-field">
+            <span className="q-label">Note</span>
+            <input className="q-input" value={note} onChange={(e) => setNote(e.target.value)} />
+          </label>
         </>
       )}
       {shared > 1 && <p className="q-hint">This Source is on {shared} Cards; the changes show on all of them.</p>}
@@ -491,7 +511,7 @@ export function Sources({ cardId, cardTitle, sources, canEdit, locked = lockedMe
         const same =
           saved &&
           draft.idText.trim() === identifierText(saved) &&
-          (['title', 'authors', 'year'] as const).every((k) => draft[k].trim() === saved[k])
+          DETAILS.every((k) => draft[k].trim() === saved[k].trim())
         return same ? null : now.locked
       }
       return el.isConnected ? null : UNSENT_MESSAGE // still there: it was only drawn again
