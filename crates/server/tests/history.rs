@@ -65,7 +65,7 @@ async fn the_board_can_be_read_at_any_moment_up_to_the_head() {
     assert_eq!(at0.status, StatusCode::OK, "{}", at0.text);
     assert_eq!(
         at0.body,
-        json!({ "branch": main, "seq": 0, "entities": {} })
+        json!({ "branch": main, "seq": 0, "last": null, "entities": {} })
     );
     let at1 = board(&app, &admin, &main, Some(1)).await;
     assert_eq!(at1.body["seq"], 1);

@@ -87,6 +87,102 @@ async fn the_board_includes_deleted_entities() {
 }
 
 #[tokio::test]
+async fn the_board_names_the_change_it_ends_with() {
+    let app = TestApp::new();
+    let admin = app.admin().await;
+    let main = app.main_branch(&admin).await;
+    let board = async |branch: &str, at: &str| {
+        let path = format!("/api/branches/{branch}/board{at}");
+        let res = app.get(&path, Some(&admin)).await;
+        assert_eq!(res.status, StatusCode::OK, "{path}: {}", res.text);
+        assert!(res.body.as_object().unwrap().contains_key("last"), "{path}");
+        res.body
+    };
+    // No Change of its own yet: said, not left out.
+    assert_eq!(board(&main, "").await["last"], Value::Null);
+
+    let ops = json!([create_card(&new_id(), "A"), create_card(&new_id(), "B")]);
+    let made = app.ops(&admin, &main, ops).await.body["changes"].clone();
+    let head = board(&main, "").await;
+    assert_eq!(head["seq"], 2);
+    assert_eq!(head["last"], made[1]["id"]);
+    // At an earlier moment, the Change at that moment.
+    assert_eq!(board(&main, "?at=2").await["last"], made[1]["id"]);
+    assert_eq!(board(&main, "?at=1").await["last"], made[0]["id"]);
+    assert_eq!(board(&main, "?at=0").await["last"], Value::Null);
+
+    // What a Branch has from its parent is not its own.
+    let fork = json!({ "name": "side", "from": { "branch": main, "seq": 2 } });
+    let res = app.post("/api/branches", Some(&admin), fork).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+    let side = res.body["branch"]["id"].as_str().unwrap().to_string();
+    let forked = board(&side, "").await;
+    assert_eq!(forked["entities"].as_object().unwrap().len(), 2);
+    assert_eq!(forked["last"], Value::Null);
+    let ops = json!([create_card(&new_id(), "C")]);
+    let own = app.ops(&admin, &side, ops).await.body["changes"][0]["id"].clone();
+    assert_eq!(board(&side, "").await["last"], own);
+    assert_eq!(board(&side, "?at=0").await["last"], Value::Null);
+    assert_eq!(board(&main, "").await["last"], made[1]["id"]);
+
+    // A Guest has no history, and is not given the id of a Change.
+    let guest = app
+        .join(&admin, "g@example.org", "guest", Some(START + 1000))
+        .await;
+    let path = format!("/api/branches/{main}/board");
+    let seen = app.get(&path, Some(&guest)).await.body;
+    assert_eq!(seen["seq"], 2);
+    assert!(seen.get("last").is_none(), "{seen}");
+}
+
+#[tokio::test]
+async fn the_board_names_the_change_a_restore_or_a_merge_ends_with() {
+    let app = TestApp::new();
+    let admin = app.admin().await;
+    let main = app.main_branch(&admin).await;
+    let post = async |path: String, body: Value| {
+        let res = app.post(&path, Some(&admin), body).await;
+        assert_eq!(res.status, StatusCode::OK, "{path}: {}", res.text);
+        res.body
+    };
+    // The id at the head of `branch`, after checking that `changes` are what it ends with.
+    let ends_with = async |branch: &str, changes: &Value| {
+        let path = format!("/api/branches/{branch}/board");
+        let board = app.get(&path, Some(&admin)).await.body;
+        let made = changes.as_array().unwrap();
+        assert!(made.len() > 1, "{changes}");
+        assert_eq!(board["last"], made.last().unwrap()["id"]);
+        let log = format!(
+            "/api/branches/{branch}/changes?after={}",
+            board["seq"].as_u64().unwrap() - 1
+        );
+        let log = app.get(&log, Some(&admin)).await.body;
+        assert_eq!(board["last"], log["changes"][0]["id"]);
+        board["last"].clone()
+    };
+    let cards = |titles: [&str; 2]| json!(titles.map(|t| create_card(&new_id(), t)));
+    app.ops(&admin, &main, cards(["A", "B"])).await;
+
+    let restored = post(
+        format!("/api/branches/{main}/restore"),
+        json!({ "to_seq": 0 }),
+    )
+    .await;
+    let restored = ends_with(&main, &restored["changes"]).await;
+
+    let fork = json!({ "name": "side", "from": { "branch": main, "seq": 4 } });
+    let side = post("/api/branches".to_string(), fork).await["branch"]["id"].clone();
+    let side = side.as_str().unwrap();
+    app.ops(&admin, side, cards(["C", "D"])).await;
+    let plan = format!("/api/merges/plan?source={side}&target={main}");
+    let plan = app.get(&plan, Some(&admin)).await.body["plan"].clone();
+    let merge = json!({ "plan": plan, "decisions": [] });
+    let merged = post("/api/merges".to_string(), merge).await;
+    let merged = ends_with(&main, &merged["changes"]).await;
+    assert_ne!(merged, restored);
+}
+
+#[tokio::test]
 async fn a_rejected_op_applies_nothing_and_reports_the_core_error() {
     let app = TestApp::new();
     let admin = app.admin().await;

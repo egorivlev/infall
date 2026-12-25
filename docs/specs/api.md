@@ -172,7 +172,7 @@ Server → client:
   - **A head is never older than the question.** `seq` in `subscribed`, in `GET …/changes` and in `GET …/board` (without `at`) is the Branch's head at a moment after the request arrived; nothing between client and server may answer these from a cache. A write that makes Changes (`POST …/ops`, a Restore, a Merge, an accepted Suggestion) answers with exactly the Changes it made, and with the head right after them.
   - **A Change keeps its id and its place** in its Branch, and an id is never used for another Change.
   - **Changes are only added.** A head falls, or another Change stands in the place of a known one, only when the server was put back from a backup. The server was restarted then, so every connection has been dropped.
-  - `subscribe` with an `after` past the head is answered with `subscribed` and no `changes` frame; the lower `seq` is how the client learns of it. `GET …/board` does not name its last Change, so a client that has seen no Change since it fetched the Board cannot tell a server that was put back and has reached the same head again.
+  - `subscribe` with an `after` past the head is answered with `subscribed` and no `changes` frame; the lower `seq` is how the client learns of it. `GET …/board` names the Change its Board ends with (`last`, §6), so a client that has seen no Change since it fetched the Board can still tell a server that was put back and has reached the same head again. A server from before 25 December 2026 does not send `last`.
 - `presence` is re-sent to a Branch's subscribers whenever its set changes. A Member connected twice appears once.
 - The server pings every 30 s and drops a connection that misses two.
 
@@ -192,7 +192,7 @@ type Checkpoint = { name: string; moment: Moment; author: string; at: number };
 
 | Method, path | Body | 200 response |
 |---|---|---|
-| `GET /api/branches/{id}/board?at={seq}` | — | same shape as the Board response, but at the moment `seq` (0 = the Branch as it was when created; for a forked Branch that is its parent's Board at the fork moment). `seq` in the response is the requested one. `400 bad_request` if `at` is past the head. Without `at`: the head, as in M1 (Guests allowed on `main` only without `at`) |
+| `GET /api/branches/{id}/board?at={seq}` | — | same shape as the Board response, but at the moment `seq` (0 = the Branch as it was when created; for a forked Branch that is its parent's Board at the fork moment). `seq` in the response is the requested one, and `last` the id of the Change at it (null at 0). `400 bad_request` if `at` is past the head. Without `at`: the head, as in M1 (Guests allowed on `main` only without `at`) |
 | `GET /api/branches/{id}/checkpoints` | — | `{ checkpoints: Checkpoint[] }` ordered by moment, then name |
 | `POST /api/branches/{id}/checkpoints` | `{ name: string, seq?: number }` | `{ checkpoint: Checkpoint }` — names the moment `seq` (default: the head). `400 bad_request` for an empty name (after trimming), a name over 80 characters, or a `seq` past the head; `409 name_taken` if the Branch already has a Checkpoint with that name |
 | `POST /api/branches/{id}/restore` | `{ to_seq: number }` | `{ seq: number, changes: Change[] }` — appends the Changes that return the Branch to its Board at `to_seq` (core `restore`), authored by the caller, `origin: Restore`. `changes` may be empty when the Board already matches. `400 bad_request` if `to_seq` is past the head |
@@ -408,7 +408,7 @@ To render again the parent reloads the iframe. A Visual receives nothing about t
 ### Guests — nothing but the present main Branch
 The glossary says a Guest reads the Research Content of `main` and nothing else: no history, no other Branches. From M6 the server enforces all of it:
 
-- `GET /api/branches/{main}/board` for a Guest returns only **visible** entities (live, and everything they refer to live) — no tombstones. `seq` is still the head.
+- `GET /api/branches/{main}/board` for a Guest returns only **visible** entities (live, and everything they refer to live) — no tombstones. `seq` is still the head; `last` is left out, being the id of a Change.
 - `GET /api/branches/{id}/changes` → `403 forbidden` for Guests (this ends the M1 exception).
 - `GET /api/branches` for a Guest lists only `main`, with `checkpoints: 0`.
 - WebSocket for a Guest: `subscribe` on `main` is answered with `subscribed`; after that the only frame a Guest ever receives is `{ type: "refresh", branch: string, seq: number }` — sent whenever `main` gains Changes (coalesced: at most one per 500 ms), and once right after `subscribed` if the `after` they sent is not the head. No `changes`, `presence`, `editing`, `checkpoint`, `branches`, `todos` or `suggestions` frames. On `refresh` the client fetches the Board again.
