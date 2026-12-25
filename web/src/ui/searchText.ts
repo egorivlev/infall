@@ -1,11 +1,16 @@
-// What a search takes as the same text, for Cards (Search Cards, Connect to a Card…). The search in PDFs is the server's.
+// What a search takes as the same text: for Cards (Search Cards, Connect to a Card…), for Find in a PDF, and to mark what
+// was found. The server searches all PDFs by the same rule (crates/server/src/fold.rs); docs/specs/search-text.json holds
+// both to it.
 
 /** A text as searches compare it: `plain` as it was typed, but for case and white space; `folded` without accents too. */
 export type SearchText = { readonly plain: string; readonly folded: string }
 
 // Letters with a mark that makes them another letter of their alphabet: й is not и, nor ї an і. (ё is not among them: it
-// is often written е.) Signs that would say something else as ordinary digits: 10² is not 102, nor 3½ 31/2.
-const KEPT = /([йўїѓќЙЎЇЃЌ]|\d[⁰¹²³⁴-⁹⁺⁻₀-₉₊₋]+|[¼-¾⅐-⅞↉])/u
+// is often written е.) And fractions, which would say something else as ordinary digits: 3½ is not 31/2.
+const KEPT = /^[йўїѓќЙЎЇЃЌ¼-¾⅐-⅞↉]/u
+
+// After a digit these would make another number of it as ordinary digits: 10² is not 102.
+const RAISED = /^[⁰¹²³⁴-⁹⁺⁻₀-₉₊₋]/u
 
 // Marks over or under a letter that can be left out when typing: accents, stress, arrows and dots of formulas, the points
 // of Hebrew and Arabic. Not strokes through a sign (≠ is = with one), and not what is part of the word: the vowel signs
@@ -26,15 +31,91 @@ const asKeyed = (text: string) =>
 // By way of the capitals: ß is SS, and the Turkish ı an I.
 const caseless = (text: string) => text.toUpperCase().toLowerCase()
 
-function foldPart(part: string, i: number): string {
-  if (i % 2 === 1) return caseless(part) // one of KEPT
-  return caseless(asKeyed(part).normalize('NFKD').replace(MARKS, '')).replace(/[łøđæœς]/g, (c) => TYPED_AS[c]!)
+const fold = (text: string) =>
+  caseless(asKeyed(text).normalize('NFKD').replace(MARKS, ''))
+    .replace(/[łøđæœς]/g, (c) => TYPED_AS[c]!)
+    // Composed again, so that no part of a letter or of a Korean syllable is found by itself.
+    .normalize('NFC')
+
+// A letter with its marks, a Korean syllable written in its parts, or any other character. No letter has more than 30
+// marks (Unicode's own limit for text to be worked on in parts): putting a run of thousands in order takes too long.
+const PIECE = /[\u{1100}-\u{115f}][\u{1160}-\u{11a7}][\u{11a8}-\u{11ff}]?|\P{M}\p{M}{0,30}|\p{M}{1,30}/uy
+
+// Folded pieces: they are few and come again and again.
+const pieces = new Map<string, string>()
+
+function foldPiece(piece: string): string {
+  let out = pieces.get(piece)
+  if (out === undefined) {
+    const composed = piece.normalize('NFC')
+    out = KEPT.test(composed) ? caseless(composed[0]!) + fold(composed.slice(1)) : fold(composed)
+    out = out.replace(/[\s\p{Cc}]+/gu, ' ')
+    if (piece.length < 8) pieces.set(piece, out)
+  }
+  return out
+}
+
+/**
+ * A text folded, each run of white space as one space, and where in it each UTF-16 unit of `folded` comes from: the
+ * piece from `start[i]` to `end[i]`.
+ */
+export type Folded = { readonly folded: string; readonly start: Uint32Array; readonly end: Uint32Array }
+
+/** `afterNumber`: whether what stands before `text` is a digit. */
+export function foldText(text: string, afterNumber = false): Folded {
+  let folded = ''
+  let space = false // whether it ends with one
+  const start: number[] = []
+  const end: number[] = []
+  for (let at = 0; at < text.length; ) {
+    let piece = text[at]!
+    // A mark can only follow from U+0300 on: most characters are a piece by themselves.
+    if (piece >= '\u{300}' || text.charCodeAt(at + 1) >= 0x300) {
+      PIECE.lastIndex = at
+      piece = PIECE.exec(text)![0]
+    }
+    const raised = afterNumber && RAISED.test(piece)
+    if (!raised) afterNumber = piece.length === 1 && piece >= '0' && piece <= '9'
+    const out = raised ? piece.replace(MARKS, '') : foldPiece(piece)
+    for (let k = 0; k < out.length; k++) {
+      if (out[k] === ' ' && space) continue
+      space = out[k] === ' '
+      folded += out[k]
+      start.push(at)
+      end.push(at + piece.length)
+    }
+    at += piece.length
+  }
+  return { folded, start: Uint32Array.from(start), end: Uint32Array.from(end) }
 }
 
 export function searchText(text: string): SearchText {
   const plain = text.normalize('NFC').toLowerCase().replace(/\s+/gu, ' ').trim()
-  if (/^\p{ASCII}*$/u.test(plain)) return { plain, folded: asKeyed(plain) }
-  // Composed again at the end, so that no part of a letter or of a Korean syllable is found by itself.
-  const folded = text.normalize('NFC').split(KEPT).map(foldPart).join('').normalize('NFC')
-  return { plain, folded: folded.replace(/\s+/gu, ' ').trim() }
+  return { plain, folded: /^[ -~]*$/.test(plain) ? asKeyed(plain) : foldText(text).folded.trim() }
 }
+
+export type Place = { start: number; end: number }
+
+/** Every place where `query` stands in a text, from the left and none over another: from `start` to `end` in the text. */
+export function placesIn({ folded, start, end }: Folded, query: string, limit = Infinity): Place[] {
+  // A raised digit it begins with may follow a digit in the text (10²) or not (x²).
+  const queries = [...new Set([true, false].map((after) => foldText(query.trim(), after).folded.trim()))].filter((q) => q !== '')
+  const next = queries.map((q) => folded.indexOf(q))
+  const places: Place[] = []
+  while (places.length < limit) {
+    const first = next.reduce((best, at, i) => (at >= 0 && (best < 0 || at < next[best]!) ? i : best), -1)
+    if (first < 0) break
+    const at = next[first]!
+    let after = at + queries[first]!.length
+    const place = { start: start[at]!, end: end[after - 1]! }
+    places.push(place)
+    // A character that is several letters is taken whole: what is left of it is not looked at again.
+    while (after < folded.length && start[after]! < place.end) after++
+    queries.forEach((q, i) => {
+      if (next[i]! >= 0 && next[i]! < after) next[i] = folded.indexOf(q, after)
+    })
+  }
+  return places
+}
+
+export const placesOf = (text: string, query: string, limit?: number): Place[] => placesIn(foldText(text), query, limit)

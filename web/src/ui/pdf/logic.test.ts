@@ -114,6 +114,34 @@ describe('find in document', () => {
     expect(findMatches(pages, '1%.')).toHaveLength(1)
   })
 
+  it('finds with and without accents, and marks the words as they stand', () => {
+    const text = 'Schrödinger’s equation, Schro\u0308dinger, the ﬁeld'
+    expect(findMatches([text], 'schrodinger').map((m) => text.slice(m.index, m.index + m.length))).toEqual(['Schrödinger', 'Schro\u0308dinger'])
+    expect(findMatches(['Erwin Schrodinger'], 'Schrödinger')).toHaveLength(1)
+    expect(findMatches([text], "schrodinger's")).toHaveLength(1)
+    const span = document.createElement('span')
+    span.textContent = text
+    expect(markSpans([span], 'field').map((m) => m.textContent)).toEqual(['ﬁeld'])
+    expect(span.textContent).toBe(text)
+  })
+
+  it('leaves the text as it is when matches would overlap, however often it is marked', () => {
+    const span = document.createElement('span')
+    span.textContent = '…… and more……'
+    for (const query of ['..', '...', '....', '..']) {
+      markSpans([span], query)
+      expect(span.textContent).toBe('…… and more……')
+    }
+  })
+
+  it('folds a page once, not at every key', () => {
+    let read = 0
+    const pages = ['']
+    Object.defineProperty(pages, 0, { get: () => (read++, 'Учёт ошибок и коды') })
+    for (const query of ['к', 'ко', 'код']) expect(findMatches(pages, query).length).toBeGreaterThan(0)
+    expect(read).toBe(1)
+  })
+
   it('steps round the ends, starts from the reader’s page, counts per page', () => {
     const m = findMatches(pages, 'threshold')
     expect(stepMatch(4, 3, 1)).toBe(0)

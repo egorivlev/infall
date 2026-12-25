@@ -72,6 +72,8 @@ A search itself took 0.5 s before and takes 0.1 to 0.5 s after, depending on the
 
 Since 25 December 2026 accents, ligatures and the shape of quotation marks make no difference in it ([api.md §20](api.md)), so every page is folded before it is looked at. The same library (9 000 pages, 29 million characters), old and new in turn, one search that reads every page: 13 → 29 ms for its English text, 25 → 70–240 ms with ligatures, accents and curly quotes put into every sixth word, 130 → 120–420 ms with every letter Cyrillic. The machine was in use, hence the ranges; folding alone takes 14 to 90 ms for all pages, by the script (a table of the first plane, made at the first search).
 
+Find in an open PDF follows the same rule in the browser. It folds each page once, when it is first looked through: 50 ms for 600 pages in English, 160 ms in Russian (Node on a Mac), then about 1 ms at every further key.
+
 ### Browser
 
 | | before, window | after, window | before, headless | after, headless |
