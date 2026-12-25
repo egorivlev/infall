@@ -613,7 +613,13 @@
     // A move of it waits for a Team server to take it (Contract C): the row says so, and its
     // menu cancels it.
     var waitsFor = local && !movedTo && typeof entry.moveWaiting === 'string' ? entry.moveWaiting : '';
-    var waitingText = waitsFor ? 'Waiting to move to ' + hostOf(waitsFor) : '';
+    // Sent there, and nobody has said what became of it: the server may have it.
+    var wasSent = !!waitsFor && entry.moveSent === true;
+    var waitingText = !waitsFor
+      ? ''
+      : wasSent
+        ? 'Sent to ' + hostOf(waitsFor) + '; not known whether it arrived'
+        : 'Waiting to move to ' + hostOf(waitsFor);
     var uid = 'entry-' + index;
     var now = Date.now();
     var whenText = whenOpened(entry.lastOpened, now);
@@ -645,7 +651,7 @@
     if (waitsFor) {
       whereEl.textContent = '';
       movedEl.textContent = waitingText;
-      movedEl.title = waitsFor;
+      movedEl.title = wasSent ? waitingText : waitsFor;
       movedEl.hidden = false;
     }
     if (!whereEl.textContent) whereEl.hidden = true;
@@ -1045,6 +1051,14 @@
           announce('The move of ' + entry.name + ' was cancelled.');
           reload(function () {
             focusRow(entry.id, 'more');
+            // This copy opens again, and the server may have one too.
+            if (wasSent && rows[entry.id]) {
+              rows[entry.id].showStatus(
+                'The move was cancelled. If this workspace did arrive on ' +
+                  hostOf(waitsFor) +
+                  ', it stays there as well, and what you change here does not reach it.'
+              );
+            }
           });
         },
         function (reason) {
@@ -1468,6 +1482,16 @@
     invoke('start_view').then(showNoticeOf, function () {
       reload();
     });
+  });
+
+  // The server a file was sent to has answered while this screen shows. Not while something
+  // is being typed or asked in a row: the next look shows it.
+  window.addEventListener('infall-moves', function () {
+    var inUse = Object.keys(rows).some(function (id) {
+      var row = rows[id];
+      return row.renaming || row.confirming || row.moving || row.exporting;
+    });
+    if (!busy && !inUse) reload();
   });
 
   reload(focusStart);

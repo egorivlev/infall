@@ -110,7 +110,8 @@ sendMove(options: { ticket: string; onProgress?: (sent: number, total: number) =
 moveDone(result: { ok: boolean }): Promise<void>
   // ok: the shell marks the Local Workspace movedTo = this origin, deletes the temporary file,
   // and forgets the pending move. Not ok: keeps it, so the Admin can try again, and it is an
-  // ordinary waiting move again (sent: false).
+  // ordinary waiting move again (sent: false), unless a file that the app sent whole is not
+  // answered for: then it stays sent.
   // Either may come from a later page than the one that took the file: with sent: true, a page
   // that finds out whether the Workspace arrived answers without calling moveFile() again.
 ```

@@ -8,7 +8,11 @@
 //! the first version whose page does not need it, and older servers are refused with a
 //! sentence that says to update them.
 
+use std::cmp::Ordering;
+
 use semver::Version;
+
+use crate::transfer::{self, MAX_MOVE_BYTES};
 
 /// The oldest Team server this app still works with. `None`: every server so far, including
 /// the ones from before servers named their version.
@@ -16,6 +20,11 @@ use semver::Version;
 /// **Raise this in the same change that removes or changes a bridge method** (or anything
 /// else an older server's page relies on), to the first server version that does not need it.
 pub const OLDEST_SERVER: Option<&str> = None;
+
+/// The last version of the server that gives out no import tickets (docs/specs/api.md, §19).
+/// The file of a move to it, or to an older one, goes through its page, which holds it in
+/// memory: at most [`MAX_MOVE_BYTES`]. To a newer one the app sends it from disk (`sending`).
+const LAST_WITHOUT_TICKETS: Version = Version::new(0, 9, 3);
 
 /// How a Team server's version stands to this app's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +50,7 @@ pub fn parse(text: &str) -> Option<Version> {
 /// A server that names no version is from before servers did: older than any that does.
 /// Build numbers are not compared: a server has none.
 pub fn standing(app: &Version, oldest: Option<&Version>, server: Option<&Version>) -> Standing {
-    use std::cmp::Ordering::Less;
+    use Ordering::Less;
     match (server, oldest) {
         (None, Some(_)) => Standing::TooOld,
         (None, None) => Standing::Outdated,
@@ -49,6 +58,24 @@ pub fn standing(app: &Version, oldest: Option<&Version>, server: Option<&Version
         (Some(server), _) if server.cmp_precedence(app) == Less => Standing::Outdated,
         (Some(_), _) => Standing::Current,
     }
+}
+
+/// Whether a move of `bytes` can go to the server `host`, by its version; the start screen's
+/// sentence when it cannot. How much a newer server takes is its own setting, which it says
+/// itself.
+pub fn takes(bytes: u64, host: &str, server: Option<&Version>) -> Result<(), String> {
+    let gives_tickets =
+        server.is_some_and(|v| v.cmp_precedence(&LAST_WITHOUT_TICKETS) == Ordering::Greater);
+    if gives_tickets || bytes <= MAX_MOVE_BYTES {
+        return Ok(());
+    }
+    Err(format!(
+        "This workspace is {}, and {host} {}, which takes at most {} from this app; ask an \
+         Admin of that server to update it, then move the workspace again.",
+        transfer::said(bytes),
+        runs(server),
+        transfer::said(MAX_MOVE_BYTES)
+    ))
 }
 
 fn runs(server: Option<&Version>) -> String {
@@ -137,6 +164,39 @@ mod tests {
             standing(&app, Some(&oldest), Some(&v("0.9.2"))),
             Standing::Current
         );
+    }
+
+    #[test]
+    fn only_an_older_server_is_too_small_for_a_large_workspace() {
+        let (at_most, more) = (MAX_MOVE_BYTES, MAX_MOVE_BYTES + 1);
+        let versions = [
+            (None, false),
+            (Some("0.9.1"), false),
+            (Some("0.9.3-rc.1"), false),
+            (Some("0.9.3"), false),
+            // The first that gives out import tickets, whatever it is called.
+            (Some("0.9.4-rc.1"), true),
+            (Some("0.9.4"), true),
+            (Some("0.10.0"), true),
+            (Some("1.0.0"), true),
+        ];
+        for (version, takes_more) in versions {
+            let version = version.map(v);
+            assert_eq!(takes(at_most, "x", version.as_ref()), Ok(()), "{version:?}");
+            assert_eq!(
+                takes(more, "x", version.as_ref()).is_ok(),
+                takes_more,
+                "{version:?}"
+            );
+        }
+        assert_eq!(
+            takes(700 << 20, "lab.example.org", Some(&v("0.9.3"))).unwrap_err(),
+            "This workspace is 700 MB, and lab.example.org runs Infall 0.9.3, which takes at \
+             most 512 MB from this app; ask an Admin of that server to update it, then move the \
+             workspace again."
+        );
+        let unnamed = takes(more, "lab.example.org", None).unwrap_err();
+        assert!(unnamed.contains("is 513 MB, and lab.example.org runs an older version of Infall"));
     }
 
     #[test]

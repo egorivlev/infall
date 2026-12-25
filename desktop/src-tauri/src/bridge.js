@@ -448,12 +448,114 @@
     );
   }
 
+  // The app sends the file itself, from disk, with the import ticket this page got from the
+  // server; the file never comes here. `onProgress` hears how much has gone, the whole of it
+  // last; `signal` stops it until then, and does nothing after.
+  var SEND_STOPPED = 'The sending was stopped before the whole file had gone.';
+  var NOT_SENT = 'The file could not be sent. Try again.';
+
+  // What the app says when there is no answer: `{ message, sent }`, or a sentence when it did
+  // not take the call at all.
+  function sendFailure(said) {
+    var known = !!said && typeof said.message === 'string' && said.message !== '';
+    var error = new Error(known ? said.message : typeof said === 'string' && said !== '' ? said : NOT_SENT);
+    if (known && said.sent === true) error.sent = true;
+    return error;
+  }
+
+  function sendMove(options) {
+    var ticket = options ? options.ticket : null;
+    var onProgress = options ? options.onProgress : null;
+    var signal = options ? options.signal : null;
+    if (typeof ticket !== 'string' || ticket === '') return Promise.reject(new Error(NOT_SENT));
+    if (signal && signal.aborted) return Promise.reject(new Error(SEND_STOPPED));
+    var tauri = window.__TAURI_INTERNALS__;
+    if (!tauri || typeof tauri.transformCallback !== 'function') {
+      return Promise.reject(new Error('The desktop app is not reachable.'));
+    }
+    // This page's name for the sending, so that a stop is for this one.
+    var id = Date.now().toString(36) + Math.random().toString(36).slice(2);
+    return new Promise(function (resolve, reject) {
+      var over = false;
+      var latest = -1; // the app's packets are numbered; an older one never wins
+      var progress = tauri.transformCallback(function (packet) {
+        if (!packet || typeof packet.index !== 'number') return;
+        if (packet.end) {
+          if (typeof tauri.unregisterCallback === 'function') tauri.unregisterCallback(progress);
+          return;
+        }
+        if (over || packet.index <= latest || !Array.isArray(packet.message)) return;
+        latest = packet.index;
+        if (typeof onProgress !== 'function') return;
+        try {
+          onProgress(packet.message[0], packet.message[1]);
+        } catch (error) {
+          console.error(error);
+        }
+      });
+
+      function end(settle, value) {
+        if (over) return;
+        over = true;
+        if (signal) signal.removeEventListener('abort', stop);
+        settle(value);
+      }
+
+      function stop() {
+        call('move_send_stop', { id: id }).then(
+          function (inTime) {
+            if (inTime === true) end(reject, new Error(SEND_STOPPED));
+          },
+          function () {}
+        );
+      }
+
+      if (signal) signal.addEventListener('abort', stop);
+      call('move_send', { id: id, ticket: ticket, onProgress: '__CHANNEL__:' + progress }).then(
+        function (answer) {
+          end(resolve, { status: answer.status, body: answer.body });
+        },
+        function (said) {
+          end(reject, sendFailure(said));
+        }
+      );
+    });
+  }
+
   function moveDone(result) {
     // `cancel` only with `ok: false`: the server can never take it, so the move is dropped.
     var ok = !!(result && result.ok === true);
     var cancel = !ok && !!(result && result.cancel === true);
     return call('move_done', { ok: ok, cancel: cancel }).then(function () {});
   }
+
+  // Leaving with something typed (desktop.md). A page of the app's window gets none of the
+  // events a browser gives before a page goes, so the app asks here before it closes the window,
+  // quits or leaves the Workspace. The page's own `window.__infallUnsent.leave()` finishes what
+  // leaving saves and says whether words would be lost; that one word goes to the app, with the
+  // number it asked with. A page from before that has no such object: `null`.
+  window.addEventListener('infall-leaving', function (event) {
+    var ticket = event ? event.detail : null;
+    if (typeof ticket !== 'number') return;
+    function say(lost) {
+      call('leaving_said', { ticket: ticket, lost: lost }).catch(function () {});
+    }
+    var unsent = window.__infallUnsent;
+    if (!unsent || typeof unsent.leave !== 'function') {
+      say(null);
+      return;
+    }
+    new Promise(function (resolve) {
+      resolve(unsent.leave());
+    }).then(
+      function (said) {
+        say(!(said && said.lost === false));
+      },
+      function () {
+        say(true);
+      }
+    );
+  });
 
   // `window.print()` opens the system's print dialog for this page.
   if (OWN_PRINT) {
@@ -623,6 +725,7 @@
       saveBinaryFile: saveBinaryFile,
       moveHandover: moveHandover,
       moveFile: moveFile,
+      sendMove: sendMove,
       moveDone: moveDone,
       pickFolder: pickFolder,
       readFileIn: readFileIn,

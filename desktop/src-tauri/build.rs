@@ -38,6 +38,8 @@ fn main() {
             "claude_send",
             "claude_cancel",
             "switch_workspace",
+            // What the page says when it is asked before the Workspace is left (desktop.md).
+            "leaving_said",
             // Saving a file and printing the page (docs/specs/portability.md, Contract D).
             "save_file",
             "print_page",
@@ -51,6 +53,8 @@ fn main() {
             // the page made (docs/specs/team-move.md, Contract C; desktop.md, M18).
             "move_handover",
             "move_file_chunk",
+            "move_send",
+            "move_send_stop",
             "move_done",
             "save_binary_begin",
             "save_binary_chunk",

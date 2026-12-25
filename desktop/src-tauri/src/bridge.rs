@@ -759,7 +759,8 @@ mod tests {
             "version: VERSION,\n      claude: claude,\n      runner: runner,\n      \
              switchWorkspace: switchWorkspace,\n      saveFile: saveFile,\n      \
              saveBinaryFile: saveBinaryFile,\n      moveHandover: moveHandover,\n      \
-             moveFile: moveFile,\n      moveDone: moveDone,\n      pickFolder: pickFolder,\n      \
+             moveFile: moveFile,\n      sendMove: sendMove,\n      moveDone: moveDone,\n      \
+             pickFolder: pickFolder,\n      \
              readFileIn: readFileIn,\n      openExternally: openExternally,\n      \
              fullscreen: fullscreen,\n      chromeScale: chromeScale\n    }"
         ));
@@ -790,7 +791,7 @@ mod tests {
 
     #[test]
     fn the_interface_scale_is_taken_only_from_the_main_windows_page() {
-        // `chrome_scale` is checked like every bridge command: the main window, on the open
+        // `chrome_scale` is checked like every bridge command, `leaving_said` too: the main window, on the open
         // Workspace's origin, with the key. Another window or server moves nothing.
         let page = url("https://infall.example.org/board/1");
         assert!(check_caller("main", Some(&page), Some(ORIGIN), KEY, KEY).is_ok());
@@ -975,6 +976,8 @@ mod tests {
         for command in [
             "move_handover",
             "move_file_chunk",
+            "move_send",
+            "move_send_stop",
             "move_done",
             "save_binary_begin",
             "save_binary_chunk",
@@ -1010,10 +1013,33 @@ mod tests {
         assert!(!js.contains("workspace_move"));
     }
 
+    /// The script itself, in Node with a window and an app made up for it (bridge.test.js).
+    #[test]
+    fn the_script_does_what_the_contract_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let test = at("bridge.test.js", include_str!("bridge.test.js"));
+        let bridge = at("bridge.js", &script("https://team.example.org", "1", KEY));
+        let run = std::process::Command::new("node")
+            .arg(test)
+            .arg(bridge)
+            .output();
+        let Ok(run) = run else {
+            eprintln!("SKIPPED: Node is not installed on this computer");
+            return;
+        };
+        let said = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{said}");
+    }
+
     #[test]
     fn a_move_is_handed_only_to_the_main_windows_page_of_its_server() {
-        // `move_handover`, `move_file_chunk` and `move_done` (`cancel` included) pass
-        // `check_caller` first, with
+        // `move_handover`, `move_file_chunk`, `move_send`, `move_send_stop` and `move_done`
+        // (`cancel` included) pass `check_caller` first, with
         // the origin the bridge was granted to; the registry then answers only about a move
         // pending to that same origin (workspaces.rs, `a_pending_move_is_kept_and_told_to_its_
         // server_only`). So: another window, another server in the main window, or the

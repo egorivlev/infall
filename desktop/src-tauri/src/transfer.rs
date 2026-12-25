@@ -20,8 +20,8 @@ use serde::Serialize;
 
 const MB: u64 = 1024 * 1024;
 
-/// The largest Workspace file a move hands over: what a Team server takes in by default
-/// (`INFALL_MAX_IMPORT_MB`, docs/specs/team-move.md, Contract B).
+/// The largest Workspace file a move hands over to the page, which holds all of it in memory.
+/// The way for a server from before import tickets; else the app sends the file (`sending`).
 pub const MAX_MOVE_BYTES: u64 = 512 * MB;
 /// The file bytes in one `moveFile` chunk (about 5.6 MB of text).
 pub const MOVE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -31,7 +31,7 @@ pub const MAX_BINARY_SAVE_BYTES: u64 = 512 * MB;
 /// bytes (4 MB of text) at a time.
 pub const MAX_SAVE_CHUNK_TEXT: usize = 8 * 1024 * 1024;
 
-const NOT_READ: &str = "The Workspace file could not be read. Try again.";
+pub const NOT_READ: &str = "The Workspace file could not be read. Try again.";
 const NOT_SAVED: &str = "The file could not be saved. Try again.";
 
 /// One piece of a file, for the page: the whole file's size, and the bytes from where it
@@ -71,6 +71,29 @@ pub fn read_part(file: &mut File, size: u64, offset: u64, not_read: &str) -> Res
         size,
         data: STANDARD.encode(&bytes),
     })
+}
+
+/// A size as a person reads it, rounded up: never smaller than it is.
+pub fn said(bytes: u64) -> String {
+    size_in_words(bytes, u128::div_ceil)
+}
+
+/// As [`said`], for the room there is: rounded down.
+pub fn said_free(bytes: u64) -> String {
+    size_in_words(bytes, |bytes, unit| bytes / unit)
+}
+
+fn size_in_words(bytes: u64, divide: fn(u128, u128) -> u128) -> String {
+    let (bytes, mb) = (u128::from(bytes), u128::from(MB));
+    let gb = 1024 * mb;
+    if bytes < gb && divide(bytes, mb) < 1024 {
+        return format!("{} MB", divide(bytes, mb));
+    }
+    let tenths = divide(bytes * 10, gb);
+    match tenths % 10 {
+        0 => format!("{} GB", tenths / 10),
+        tenth => format!("{}.{tenth} GB", tenths / 10),
+    }
 }
 
 pub fn too_large(max: u64, verb: &str) -> String {
@@ -205,6 +228,36 @@ mod tests {
             read_chunk(&path, MAX_MOVE_BYTES).unwrap().size,
             MAX_MOVE_BYTES
         );
+    }
+
+    #[test]
+    fn a_size_is_said_in_words_and_never_smaller_than_it_is() {
+        for (bytes, words) in [
+            (0, "0 MB"),
+            (1, "1 MB"),
+            (MB, "1 MB"),
+            (512 * MB, "512 MB"),
+            (512 * MB + 1, "513 MB"),
+            (1023 * MB, "1023 MB"),
+            (1023 * MB + 1, "1 GB"),
+            (1024 * MB, "1 GB"),
+            (1536 * MB, "1.5 GB"),
+            (8192 * MB, "8 GB"),
+            (8192 * MB + 1, "8.1 GB"),
+        ] {
+            assert_eq!(said(bytes), words, "{bytes}");
+        }
+        // The room there is, never larger than it is.
+        for (bytes, words) in [
+            (1, "0 MB"),
+            (512 * MB - 1, "511 MB"),
+            (1024 * MB - 1, "1023 MB"),
+            (8192 * MB - 1, "7.9 GB"),
+            (8192 * MB, "8 GB"),
+        ] {
+            assert_eq!(said_free(bytes), words, "{bytes}");
+        }
+        said(u64::MAX);
     }
 
     #[test]
