@@ -1038,7 +1038,8 @@ pub mod tests {
         Conn { stream, head }
     }
 
-    /// A file of `size` bytes, nearly all of them a hole.
+    /// A file of `size` bytes, nearly all of them a hole. Windows writes the hole out, which
+    /// takes seconds for a large one: a test that measures time makes it before its clock starts.
     fn file_of(size: u64) -> File {
         let mut file = tempfile::tempfile().unwrap();
         file.set_len(size).unwrap();
@@ -1253,8 +1254,9 @@ pub mod tests {
             if !asked {
                 test.limits.go_ahead = Duration::from_millis(50);
             }
+            let parcel = test.parcel(&origin, BIG);
             let started = Instant::now();
-            let answer = test.send(&origin, BIG);
+            let answer = test.sending.send(parcel, &test.limits);
             assert!(started.elapsed() < Duration::from_secs(10), "{then:?}");
             let answer = answer.unwrap_or_else(|e| panic!("{then:?}: {e:?}"));
             assert_eq!(answer.status, 413, "{then:?}");
@@ -1287,8 +1289,9 @@ pub mod tests {
                 }
             });
             let test = Test::new();
+            let parcel = test.parcel(&origin, BIG);
             let sent = std::thread::scope(|scope| {
-                let going = scope.spawn(|| test.send(&origin, BIG));
+                let going = scope.spawn(|| test.sending.send(parcel, &test.limits));
                 test.under_way();
                 std::thread::sleep(Duration::from_millis(50));
                 let stopped = Instant::now();
@@ -1461,8 +1464,9 @@ pub mod tests {
         });
         let mut test = Test::new();
         test.limits.idle = Duration::from_millis(300);
+        let parcel = test.parcel(&origin, BIG);
         let started = Instant::now();
-        let error = error(test.send(&origin, BIG));
+        let error = error(test.sending.send(parcel, &test.limits));
         assert!(started.elapsed() < Duration::from_secs(10));
         done.send(()).unwrap();
         server.join().unwrap();

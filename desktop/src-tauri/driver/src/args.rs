@@ -13,8 +13,8 @@ use crate::{Access, RunRequest};
 /// The name the Infall tool endpoint gets in the MCP config; tools become `mcp__infall__<tool>`.
 pub const MCP_SERVER_NAME: &str = "infall";
 
-/// The ten tools of docs/specs/api.md §12 and §21 — the only tools a run may use.
-pub const INFALL_TOOLS: [&str; 10] = [
+/// The eleven tools of docs/specs/api.md §12, §21 and §23 — the only tools a run may use.
+pub const INFALL_TOOLS: [&str; 11] = [
     "list_branches",
     "list_cards",
     "get_card",
@@ -25,6 +25,7 @@ pub const INFALL_TOOLS: [&str; 10] = [
     "suggest_connection",
     "suggest_card",
     "suggest_block",
+    "suggest_group",
 ];
 
 /// Environment variables set for the child on top of the inherited environment.
@@ -93,7 +94,7 @@ pub fn build_args(request: &RunRequest, mcp_config: &Path) -> Vec<OsString> {
             args.push("--restricted".into());
             if let Some(folder) = &access.folder {
                 args.push("--add-dir".into());
-                args.push(folder.as_os_str().to_owned());
+                args.push(as_programs_take_it(folder));
             }
         }
     }
@@ -185,6 +186,53 @@ pub fn mcp_config_json(request: &RunRequest) -> String {
     .to_string()
 }
 
+/// `folder` (canonical) as it is given to another program. On Windows that is its ordinary
+/// form: `fs::canonicalize` gives `\\?\C:\…`, which not every program reads.
+fn as_programs_take_it(folder: &Path) -> OsString {
+    match folder.to_str().filter(|_| cfg!(windows)) {
+        Some(path) => ordinary_windows_path(path).into(),
+        None => folder.as_os_str().to_owned(),
+    }
+}
+
+/// `\\?\C:\…` as `C:\…` and `\\?\UNC\server\share\…` as `\\server\share\…`. Any other path stays
+/// as it is, and so does one that would be another folder's without its beginning: Windows
+/// drops the dots and spaces a name ends with, and reads `NUL` or `con.txt` as a device.
+fn ordinary_windows_path(path: &str) -> String {
+    let kept = || path.to_owned();
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return kept();
+    };
+    let (ordinary, names) = if let Some(share) = rest.strip_prefix(r"UNC\") {
+        (format!(r"\\{share}"), share)
+    } else {
+        match rest.as_bytes() {
+            [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic() => {
+                (rest.to_owned(), &rest[3..])
+            }
+            _ => return kept(),
+        }
+    };
+    let changes = |name: &str| {
+        let stem = name.split('.').next().unwrap_or(name).trim_end();
+        let stem = stem.to_ascii_uppercase();
+        let port = ["COM", "LPT"].iter().find_map(|p| stem.strip_prefix(p));
+        name.ends_with(['.', ' '])
+            || name.contains('/')
+            || ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
+            || port.is_some_and(|n| {
+                matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+    };
+    if names.split('\\').any(changes) {
+        return kept();
+    }
+    ordinary
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,7 +288,7 @@ mod tests {
                 "--tools",
                 "",
                 "--allowedTools",
-                "mcp__infall__list_branches,mcp__infall__list_cards,mcp__infall__get_card,mcp__infall__list_connections,mcp__infall__list_sources,mcp__infall__list_suggestions,mcp__infall__suggest_source,mcp__infall__suggest_connection,mcp__infall__suggest_card,mcp__infall__suggest_block",
+                "mcp__infall__list_branches,mcp__infall__list_cards,mcp__infall__get_card,mcp__infall__list_connections,mcp__infall__list_sources,mcp__infall__list_suggestions,mcp__infall__suggest_source,mcp__infall__suggest_connection,mcp__infall__suggest_card,mcp__infall__suggest_block,mcp__infall__suggest_group",
                 "--permission-mode",
                 "dontAsk",
                 "--permission-prompts",
@@ -384,5 +432,50 @@ mod tests {
             servers["infall"]["headers"]["Authorization"],
             "Bearer infall_pat_SECRETSECRET"
         );
+    }
+
+    /// Pure string handling, so it runs on every system.
+    #[test]
+    fn a_folder_on_windows_is_given_by_its_ordinary_path() {
+        for (canonical, given) in [
+            (r"\\?\C:\Users\Mei\My Notes", r"C:\Users\Mei\My Notes"),
+            (r"\\?\d:\Заметки.2026\v1.0", r"d:\Заметки.2026\v1.0"),
+            (r"\\?\C:\", r"C:\"),
+            (r"\\?\UNC\server\share\Notes", r"\\server\share\Notes"),
+            (r"\\?\C:\console\com10\nully", r"C:\console\com10\nully"),
+        ] {
+            assert_eq!(ordinary_windows_path(canonical), given);
+        }
+        // Without its beginning each of these is another folder, or none.
+        for kept in [
+            r"\\?\C:\Notes.",
+            r"\\?\C:\Notes \a",
+            r"\\?\C:\nul",
+            r"\\?\C:\a\Con.txt",
+            r"\\?\C:\com1 .x",
+            r"\\?\UNC\server\share\aux",
+            r"\\?\Volume{b75e2c83-0000-0000-0000-602f00000000}\Notes",
+            r"\\?\C:Notes",
+            r"C:\Users\Mei",
+            r"\\server\share",
+        ] {
+            assert_eq!(ordinary_windows_path(kept), kept);
+        }
+    }
+
+    /// What `open_folder` keeps is what the operating system calls the folder.
+    #[test]
+    fn a_folder_that_was_opened_is_given_without_the_canonical_beginning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes = tmp.path().join("Notes");
+        std::fs::create_dir(&notes).unwrap();
+        let notes = notes.canonicalize().unwrap();
+        let args = strings(&build_args(
+            &with_access(notes.to_str()),
+            Path::new("/t/mcp.json"),
+        ));
+        let given = &args[args.iter().position(|a| a == "--add-dir").unwrap() + 1];
+        assert!(!given.starts_with(r"\\?\"), "{given}");
+        assert_eq!(Path::new(given).canonicalize().unwrap(), notes);
     }
 }

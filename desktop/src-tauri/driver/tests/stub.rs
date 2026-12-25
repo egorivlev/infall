@@ -228,7 +228,7 @@ fn started_with_no_built_in_tools_only_the_infall_tools_and_no_user_settings() {
     assert_eq!(value_of("--input-format"), "text");
     // Every built-in tool off.
     assert_eq!(value_of("--tools"), "");
-    // Exactly the ten Infall tools allowed.
+    // Exactly the eleven Infall tools allowed.
     let mut allowed: Vec<&str> = value_of("--allowedTools").split(',').collect();
     allowed.sort_unstable();
     assert_eq!(
@@ -243,6 +243,7 @@ fn started_with_no_built_in_tools_only_the_infall_tools_and_no_user_settings() {
             "mcp__infall__suggest_block",
             "mcp__infall__suggest_card",
             "mcp__infall__suggest_connection",
+            "mcp__infall__suggest_group",
             "mcp__infall__suggest_source",
         ]
     );

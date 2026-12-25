@@ -4,6 +4,7 @@ import { keyboardTaken } from '../board/focus'
 import { typedIn } from '../board/typedIn'
 import { UNSENT_MESSAGE, offerUnsent } from '../board/useBoardActions'
 import { useUnsent } from '../unsent'
+import { windowLeft } from '../windowLeft'
 
 export type DraftResult = {
   /** false when the person pressed Esc. */
@@ -30,6 +31,8 @@ type Props = {
   draft?: string
   /** The editor went away without finishing, holding words that differ from `initial`. */
   onAbandon?: (text: string) => void
+  /** It stays open, empty, while the whole window has lost the keyboard (true), and has it again or is gone (false). */
+  onWaiting?: (waiting: boolean) => void
 }
 
 function grow(el: HTMLTextAreaElement) {
@@ -40,17 +43,18 @@ function grow(el: HTMLTextAreaElement) {
 /**
  * An in-place editor that owns its draft: the textarea is uncontrolled, so typing re-renders
  * nothing — not this component, not its siblings, not the Board — and remote updates to the same
- * text never overwrite what is being typed. Blur or the confirm key finishes, Esc cancels. If it
+ * text never overwrite what is being typed. Blur or the confirm key finishes (while it is empty, not a blur of
+ * the whole window), Esc cancels. If it
  * unmounts because the thing was removed elsewhere, nothing is reported.
  */
-export function DraftArea({ initial, label, confirm, selectAll, className, placeholder, describedBy, onFinish, draft, onAbandon }: Props) {
+export function DraftArea({ initial, label, confirm, selectAll, className, placeholder, describedBy, onFinish, draft, onAbandon, onWaiting }: Props) {
   const ref = useRef<HTMLTextAreaElement>(null)
   const finished = useRef(false)
   const [start] = useState({ initial, restored: draft !== undefined })
   const isTyped = (text: string) => start.restored || typedIn(text, start.initial)
-  const latest = useRef({ initial, onAbandon })
+  const latest = useRef({ initial, onAbandon, onWaiting })
   useLayoutEffect(() => {
-    latest.current = { initial, onAbandon }
+    latest.current = { initial, onAbandon, onWaiting }
   })
 
   useLayoutEffect(() => {
@@ -73,6 +77,7 @@ export function DraftArea({ initial, label, confirm, selectAll, className, place
       const typed = el && (start.restored || typedIn(el.value, start.initial)) && typedIn(el.value, now.initial)
       if (!finished.current && typed) now.onAbandon?.(el.value)
       finished.current = true
+      now.onWaiting?.(false)
     }
   }, [selectAll, start])
 
@@ -116,7 +121,11 @@ export function DraftArea({ initial, label, confirm, selectAll, className, place
       spellCheck
       onInput={(e) => grow(e.currentTarget)}
       onKeyDown={onKeyDown}
-      onBlur={() => finish(true, false)}
+      onBlur={(e) => {
+        if (e.currentTarget.value.trim() !== '' || !windowLeft(e.currentTarget)) finish(true, false)
+        else if (!finished.current) onWaiting?.(true)
+      }}
+      onFocus={() => onWaiting?.(false)}
     />
   )
 }

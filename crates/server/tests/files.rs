@@ -704,6 +704,14 @@ async fn search_finds_words_in_the_text_of_pdfs() {
         assert_eq!(on_a["snippet"], "The Surface Code is a stabilizer code.");
         let res = app.get("/api/search/pdf?q=absent", Some(&admin)).await;
         assert_eq!(res.body, json!([]));
+        // With or without its accents; an accent alone finds nothing.
+        for (q, found) in [("s%C3%BCrface%20CODE", 3), ("%CC%81", 0)] {
+            let res = app
+                .get(&format!("/api/search/pdf?q={q}"), Some(&admin))
+                .await;
+            assert_eq!(res.status, StatusCode::OK, "{}", res.text);
+            assert_eq!(res.body.as_array().unwrap().len(), found, "{q}");
+        }
         for bad in ["", "?q=", "?q=%20%20", &format!("?q={}", "x".repeat(201))] {
             let res = app
                 .get(&format!("/api/search/pdf{bad}"), Some(&admin))

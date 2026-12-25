@@ -645,7 +645,7 @@ invites.create({ email, role, access_until?, claims? })
 // ---- Comments (Members and Admins; Local and Team) ----
 comments.watch(card): () => void                  // load the thread now; again on its `comments` frame and after a reconnect; returns stop
 comments.reload(card), comments.reloadCounts()
-comments.post(card, text, mentions): Promise<Comment>   // also when the session ended meanwhile: the server has it, do not send it again
+comments.post(card, text, mentions, id?): Promise<Comment>   // also when the session ended meanwhile: the server has it, do not send it again. No answer: send it again with the same `id` (a `newId()`), and it is there once
 comments.edit(id, text, mentions), comments.remove(id), comments.setResolved(card, resolved)
 useThread(card | null): ThreadSnapshot            // { card, status, error?, resolved, comments (oldest first) }
 useCommentCount(card): CommentCount | null        // the badge; re-renders only that Card

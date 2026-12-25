@@ -340,7 +340,7 @@ describe('Page panel: Blocks', () => {
     expect(editor(2)).toHaveFocus()
     expect(editor(2).value).toBe('')
 
-    fireEvent.blur(editor(2))
+    act(() => editor(2).blur())
     expect(submit).toHaveBeenCalledTimes(2)
     expect(lastBatch()).toEqual([ops.remove(added.id)])
     expect(blockIds()).toEqual(['b1', 'b2', 'b3'])
@@ -375,7 +375,7 @@ describe('Page panel: Blocks', () => {
     addText('Add block at the end')
     const id2 = (lastBatch()[0] as { id: string }).id
     fireEvent.change(editor(4), { target: { value: '  \n \n' } })
-    fireEvent.blur(editor(4))
+    act(() => editor(4).blur())
     expect(lastBatch()).toEqual([ops.remove(id2)])
     expect(blockIds()).toEqual(['b1', 'b2', 'b3'])
   })
@@ -384,7 +384,7 @@ describe('Page panel: Blocks', () => {
     open()
     fireEvent.click(view(1))
     fireEvent.change(editor(1), { target: { value: '' } })
-    fireEvent.blur(editor(1))
+    act(() => editor(1).blur())
     expect(lastBatch()).toEqual([ops.remove('b1')])
     expect(screen.getByTestId('toast')).toHaveTextContent('Deleted 1 block.')
     await flush()
@@ -513,6 +513,22 @@ describe('Page panel: the soft lock claim', () => {
     expect(page.stopEditing).toHaveBeenCalledTimes(1)
   })
 
+  it('lets go while an empty Block waits for its window, and claims again when that has the keyboard', () => {
+    open()
+    fireEvent.click(view(1))
+    fireEvent.change(editor(1), { target: { value: '' } })
+    fireEvent.blur(editor(1)) // still the page's active element: the whole window lost the keyboard
+    act(() => void vi.advanceTimersByTime(RELEASE_GRACE_MS))
+    expect(page.stopEditing).toHaveBeenCalledTimes(1)
+    expect(editor(1)).toBeInTheDocument()
+
+    fireEvent.focus(editor(1))
+    expect(page.startEditing).toHaveBeenCalledTimes(2)
+    act(() => editor(1).blur())
+    act(() => void vi.advanceTimersByTime(RELEASE_GRACE_MS))
+    expect(page.stopEditing).toHaveBeenCalledTimes(2)
+  })
+
   it('never claims or lets go when nothing was edited', () => {
     const rendered = open()
     rendered.unmount()
@@ -525,7 +541,7 @@ describe('Page panel: the soft lock claim', () => {
     open()
     addText('Add block at the end')
     expect(page.startEditing).toHaveBeenCalledTimes(1)
-    fireEvent.blur(editor(4))
+    act(() => editor(4).blur())
     act(() => void vi.advanceTimersByTime(RELEASE_GRACE_MS))
     expect(page.stopEditing).toHaveBeenCalledTimes(1)
   })

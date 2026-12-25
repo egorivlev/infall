@@ -684,6 +684,8 @@ export class FakeServer {
   commentFail: { status: number; code: string; message?: string } | null = null
   /** M18: when set, Comment requests that write wait for it. */
   commentGate: Promise<void> | null = null
+  /** The next new Comment is taken, and the answer lost on its way: at once, or when the promise is kept. */
+  commentLost: boolean | Promise<void> = false
   /** M18: when set, an upload through `xhr()` waits for it after its first progress event. */
   uploadGate: Promise<void> | null = null
   /** M12: the Tutorial's progress as last stored by `PUT /api/local/tutorial` (a Local Workspace only). */
@@ -1383,8 +1385,8 @@ export class FakeServer {
   }
 
   /** Writes a Comment as the server would on someone's behalf; returns it. */
-  addComment(card: string, text: string, mentions: string[] = [], author = this.actor.id): Comment {
-    const c = { id: `cm${this.n++}`, card, author, text, mentions: [...mentions], created_at: this.now, edited_at: null }
+  addComment(card: string, text: string, mentions: string[] = [], author = this.actor.id, id = `cm${this.n++}`): Comment {
+    const c = { id, card, author, text, mentions: [...mentions], created_at: this.now, edited_at: null }
     this.comments.push(c)
     const { card: _card, ...comment } = c
     return comment
@@ -1445,7 +1447,7 @@ export class FakeServer {
       this.commentFail = null
       return fail(f.status, f.code, f.message)
     }
-    const b = (body ?? {}) as { text?: unknown; mentions?: unknown; resolved?: unknown; up_to?: unknown }
+    const b = (body ?? {}) as { id?: string; text?: unknown; mentions?: unknown; resolved?: unknown; up_to?: unknown }
     const goodText = typeof b.text === 'string' && b.text.trim() !== '' && [...b.text].length <= 10_000
     const mentions = Array.isArray(b.mentions) ? b.mentions : []
     const goodMentions = mentions.every((id) => this.members.some((m) => m.id === id))
@@ -1466,7 +1468,16 @@ export class FakeServer {
       }
       if (!thread[2] && method === 'POST') {
         if (!goodText || !goodMentions) return fail(400, 'bad_request', 'Each mention must be a Member.')
-        return { status: 201, body: this.addComment(card, (b.text as string).trim(), mentions as string[], me) }
+        const there = this.comments.find((c) => c.id === b.id)
+        if (there && (there.author !== me || there.card !== card)) return fail(400, 'bad_request', 'Another Comment has this id.')
+        const { card: _card, ...comment } = there ?? { card, ...this.addComment(card, (b.text as string).trim(), mentions as string[], me, b.id) }
+        if (this.commentLost) {
+          const lost = this.commentLost
+          this.commentLost = false
+          await lost
+          throw new TypeError('Failed to fetch')
+        }
+        return { status: there ? 200 : 201, body: comment }
       }
       return fail(404, 'not_found', 'no route')
     }

@@ -16,7 +16,7 @@ type Props = {
   /** Device pixels per CSS pixel for the canvas. */
   ratio: number
   query: string
-  /** Which of this page's marks is the current match; -1 for none. */
+  /** Which of this page's matches is the current one; -1 for none. */
   active: number
   /** Changes when the current match should be scrolled to (a step in Find). */
   reveal: number
@@ -24,7 +24,7 @@ type Props = {
   onReveal: (n: number, fraction: number) => void
 }
 
-const NONE: HTMLElement[] = []
+const NONE: HTMLElement[][] = []
 
 export const PdfPage = memo(function PdfPage({ doc, n, count, top, width, height, scale, ratio, query, active, reveal, onReveal }: Props) {
   const holder = useRef<HTMLDivElement>(null)
@@ -32,7 +32,7 @@ export const PdfPage = memo(function PdfPage({ doc, n, count, top, width, height
   const [drawn, setDrawn] = useState(false)
   const [failed, setFailed] = useState(false)
   const [spans, setSpans] = useState<HTMLElement[] | null>(null)
-  const [marked, setMarked] = useState<{ query: string; marks: HTMLElement[] }>({ query: '', marks: [] })
+  const [marked, setMarked] = useState<{ query: string; marks: HTMLElement[][] }>({ query: '', marks: [] })
   // Marks made for another query (the effect below has not run yet) are not this query's.
   const marks = marked.query === query ? marked.marks : NONE
 
@@ -96,14 +96,14 @@ export const PdfPage = memo(function PdfPage({ doc, n, count, top, width, height
   }, [spans, query])
 
   useEffect(() => {
-    marks.forEach((m, i) => m.classList.toggle(ACTIVE_CLASS, i === active))
+    marks.forEach((match, i) => match.forEach((m) => m.classList.toggle(ACTIVE_CLASS, i === active)))
   }, [marks, active])
 
   // Bring the current match into the middle of the view once its mark exists.
   const revealed = useRef(-1)
   useEffect(() => {
     if (active < 0 || revealed.current === reveal) return
-    const mark = marks[active]
+    const mark = marks[active]?.[0]
     const page = holder.current
     if (!mark || !page) return
     revealed.current = reveal

@@ -175,7 +175,8 @@ describe('an editor that was emptied, to write it anew', () => {
 
   it('left in the ordinary way, an emptied Block is removed as before', async () => {
     await open()
-    fireEvent.blur(editBlock(''))
+    const field = editBlock('')
+    act(() => field.blur())
     await flush()
     expect(sent().map((r) => r.ops)).toEqual([[ops.remove('b1')]])
   })

@@ -1,5 +1,8 @@
 // Find in document: matches in the stored text of each page, and their marks on the page's text layer. The text
-// is the same that search uses (the server's `pdf_text`, or extracted here when there is none yet).
+// is the same that search uses (the server's `pdf_text`, or extracted here when there is none yet), and so is what makes
+// no difference: case, accents, how white space runs (`placesOf`).
+import { foldText, placesIn, placesOf } from '../searchText'
+import type { Folded } from '../searchText'
 
 /** One match: page from 1, where it starts in that page's text, how long it is. */
 export type Match = { page: number; index: number; length: number }
@@ -7,31 +10,17 @@ export type Match = { page: number; index: number; length: number }
 /** At most this many matches are counted; more read "1000+". */
 export const MAX_MATCHES = 1000
 
-function escape(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-/**
- * The pattern for what was typed: case ignored, any run of spaces or line breaks matches any other (a PDF breaks
- * lines where the typist did not). Null for a query that is only spaces.
- */
-export function findPattern(query: string): RegExp | null {
-  const words = query.trim().split(/\s+/).filter(Boolean)
-  if (words.length === 0) return null
-  return new RegExp(words.map(escape).join('\\s+'), 'giu')
-}
+// The pages folded, each when it is first looked through: a document is looked through again at every key.
+const foldedPages = new WeakMap<readonly string[], Folded[]>()
 
 export function findMatches(pages: readonly string[], query: string, limit = MAX_MATCHES): Match[] {
-  const re = findPattern(query)
-  if (!re) return []
   const out: Match[] = []
-  for (let p = 0; p < pages.length; p++) {
-    const text = pages[p] ?? ''
-    re.lastIndex = 0
-    for (let m = re.exec(text); m; m = re.exec(text)) {
-      out.push({ page: p + 1, index: m.index, length: m[0].length })
-      if (out.length >= limit) return out
-      if (m[0].length === 0) re.lastIndex++
+  if (query.trim() === '') return out
+  let folded = foldedPages.get(pages)
+  if (!folded) foldedPages.set(pages, (folded = []))
+  for (let p = 0; p < pages.length && out.length < limit; p++) {
+    for (const { start, end } of placesIn((folded[p] ??= foldText(pages[p] ?? '')), query, limit - out.length)) {
+      out.push({ page: p + 1, index: start, length: end - start })
     }
   }
   return out
@@ -79,39 +68,40 @@ export const MARK_CLASS = 'qr-hit'
 export const ACTIVE_CLASS = 'is-active'
 
 /**
- * Marks every occurrence of the query inside the text layer's spans (an occurrence split across two spans is
- * found by the counter but not marked: the text layer has no shared text node for it). Returns the marks in order.
- * Marks made before are taken out first, so this can run again for another query.
+ * Marks every match of the query in a page's text layer. `spans` are the pieces it puts the page's text in, in order, a
+ * `<br>` after one that ends a line: together the text `findMatches` counts in, so the matches are the same ones. A match
+ * that goes over several pieces has a mark in each. Returns the marks of each match, in order. Marks made before are
+ * taken out first, so this can run again for another query.
  */
-export function markSpans(spans: readonly HTMLElement[], query: string): HTMLElement[] {
-  for (const span of spans) {
-    if (!span.querySelector(`mark.${MARK_CLASS}`)) continue
-    span.textContent = span.textContent ?? ''
-  }
-  const re = findPattern(query)
-  if (!re) return []
-  const marks: HTMLElement[] = []
-  for (const span of spans) {
-    const text = span.textContent ?? ''
-    re.lastIndex = 0
-    let m = re.exec(text)
-    if (!m) continue
+export function markSpans(spans: readonly HTMLElement[], query: string): HTMLElement[][] {
+  let page = ''
+  const pieces = spans.map((span) => {
+    if (span.querySelector(`mark.${MARK_CLASS}`)) span.textContent = span.textContent ?? ''
+    const piece = { span, text: span.textContent ?? '', from: page.length }
+    page += piece.text + (span.nextElementSibling?.tagName === 'BR' ? '\n' : '')
+    return piece
+  })
+  const places = placesOf(page, query)
+  const marks: HTMLElement[][] = places.map(() => [])
+  let next = 0 // the first place that ends in this piece or after it
+  for (const { span, text, from } of pieces) {
+    if (text === '') continue
+    while (next < places.length && places[next]!.end <= from) next++
     const doc = span.ownerDocument
     const parts: Node[] = []
     let at = 0
-    for (; m; m = re.exec(text)) {
-      if (m[0].length === 0) {
-        re.lastIndex++
-        continue
-      }
-      if (m.index > at) parts.push(doc.createTextNode(text.slice(at, m.index)))
+    for (let i = next; i < places.length && places[i]!.start < from + text.length; i++) {
+      const start = Math.max(places[i]!.start - from, 0)
+      const end = Math.min(places[i]!.end - from, text.length)
+      if (start > at) parts.push(doc.createTextNode(text.slice(at, start)))
       const mark = doc.createElement('mark')
       mark.className = MARK_CLASS
-      mark.textContent = m[0]
+      mark.textContent = text.slice(start, end)
       parts.push(mark)
-      marks.push(mark)
-      at = m.index + m[0].length
+      marks[i]!.push(mark)
+      at = end
     }
+    if (parts.length === 0) continue
     if (at < text.length) parts.push(doc.createTextNode(text.slice(at)))
     span.replaceChildren(...parts)
   }

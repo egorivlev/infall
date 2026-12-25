@@ -997,6 +997,7 @@ dependencies = [
  "clap",
  "futures-util",
  "http-body-util",
+ "icu_normalizer",
  "infall-core",
  "rand 0.10.4",
  "reqwest",

@@ -55,6 +55,7 @@ const Block = memo(function Block({ block, index, last, editing, canEdit, handle
           initial={text}
           draft={draft?.source}
           onAbandon={(source) => handlers.abandon(id, { source })}
+          onWaiting={(is) => handlers.waiting(id, is)}
           label={`Block ${n}, Markdown`}
           confirm="mod-enter"
           className="qp-block__editor"
@@ -168,6 +169,8 @@ export function Blocks({ cardId, blocks, canEdit, readOnly = !canEdit, branchId,
   const rootRef = useRef<HTMLDivElement>(null)
   const endRef = useRef<HTMLButtonElement>(null)
   const [editing, setEditing] = useState<ReadonlySet<string>>(NONE)
+  // Those of them that are empty and wait for the window to have the keyboard again (DraftArea).
+  const [waiting, setWaiting] = useState<ReadonlySet<string>>(NONE)
   const [drafts, setDrafts] = useState(NO_DRAFTS)
   const latest = useRef({ blocks, cardId, canEdit, editing, locked })
   useLayoutEffect(() => {
@@ -190,8 +193,9 @@ export function Blocks({ cardId, blocks, canEdit, readOnly = !canEdit, branchId,
     setEditing(open.size ? open : NONE)
   }
 
-  // The soft lock: claimed when the first editor opens, released when the last one closes…
-  const active = open.size > 0
+  // The soft lock: claimed when the first editor opens, released when the last one closes, and while all there is waits
+  // empty in a window nobody types in: that may be for long, and there is nothing to lose…
+  const active = [...open].some((id) => !waiting.has(id))
   useEffect(() => {
     if (!active) return
     editLock.claim(cardId)
@@ -302,6 +306,16 @@ export function Blocks({ cardId, blocks, canEdit, readOnly = !canEdit, branchId,
     [actions, forget, typed],
   )
 
+  const setWaits = useCallback((id: string, waits: boolean) => {
+    setWaiting((s) => {
+      if (s.has(id) === waits) return s
+      const next = new Set(s)
+      if (waits) next.add(id)
+      else next.delete(id)
+      return next
+    })
+  }, [])
+
   const move = useCallback(
     (id: string, by: -1 | 1) => {
       const list = latest.current.blocks
@@ -367,8 +381,8 @@ export function Blocks({ cardId, blocks, canEdit, readOnly = !canEdit, branchId,
   )
 
   const handlers = useMemo<BlockHandlers>(
-    () => ({ edit, finish, finishVisual, abandon, move, remove }),
-    [edit, finish, finishVisual, abandon, move, remove],
+    () => ({ edit, finish, finishVisual, abandon, waiting: setWaits, move, remove }),
+    [edit, finish, finishVisual, abandon, setWaits, move, remove],
   )
 
   if (blocks.length === 0) {

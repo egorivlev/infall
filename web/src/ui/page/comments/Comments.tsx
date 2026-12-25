@@ -184,7 +184,7 @@ function Thread({ card, removed, me }: { card: string; removed: boolean; me: Mem
           {failure}
         </p>
       )}
-      {!readOnly && !(thread.resolved && collapsed) && <WriteBox me={me} card={card} candidates={candidates} empty={count === 0} />}
+      {!readOnly && !(thread.resolved && collapsed) && <WriteBox me={me} card={card} candidates={candidates} thread={thread.comments} />}
       {!readOnly && thread.resolved && collapsed && <p className="q-hint">Reopen the thread to add a Comment.</p>}
     </section>
   )
@@ -359,9 +359,10 @@ function Counter({ text, id }: { text: string; id?: string }) {
   )
 }
 
-function WriteBox({ me, card, candidates, empty }: { me: Member; card: string; candidates: Member[]; empty: boolean }) {
+function WriteBox({ me, card, candidates, thread }: { me: Member; card: string; candidates: Member[]; thread: readonly Comment[] }) {
   const field = newOn(card)
   const kept = useDraft(me.id, field)
+  const empty = thread.length === 0
   const text = kept?.text ?? ''
   const busy = kept?.sending !== undefined
   const error = kept?.failure
@@ -372,6 +373,11 @@ function WriteBox({ me, card, candidates, empty }: { me: Member; card: string; c
   const n = length(text)
   const unusable = n === 0 || n > MAX_COMMENT
 
+  // Its answer was lost, and the thread shows it.
+  useEffect(() => {
+    drafts.arrived(me.id, field, (id) => thread.some((c) => c.id === id))
+  }, [kept, thread, me.id, field])
+
   // Once the Comment is in, the button cannot be used on the empty field: the keyboard would be nowhere.
   useLayoutEffect(() => {
     if (unusable && document.activeElement === addRef.current) fieldRef.current?.focus({ preventScroll: true })
@@ -380,7 +386,7 @@ function WriteBox({ me, card, candidates, empty }: { me: Member; card: string; c
   const submit = (e?: FormEvent) => {
     e?.preventDefault()
     if (unusable) return
-    const post = async () => comments.post(card, text, findMentions(text, candidates))
+    const post = async (id: string) => comments.post(card, text, findMentions(text, candidates), id)
     void drafts.send(me.id, field, post, (err) => `The Comment could not be added. ${serverSentence(err)}`)
   }
 

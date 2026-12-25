@@ -114,6 +114,34 @@ describe('find in document', () => {
     expect(findMatches(pages, '1%.')).toHaveLength(1)
   })
 
+  it('finds with and without accents, and marks the words as they stand', () => {
+    const text = 'Schrödinger’s equation, Schro\u0308dinger, the ﬁeld'
+    expect(findMatches([text], 'schrodinger').map((m) => text.slice(m.index, m.index + m.length))).toEqual(['Schrödinger', 'Schro\u0308dinger'])
+    expect(findMatches(['Erwin Schrodinger'], 'Schrödinger')).toHaveLength(1)
+    expect(findMatches([text], "schrodinger's")).toHaveLength(1)
+    const span = document.createElement('span')
+    span.textContent = text
+    expect(markSpans([span], 'field').flat().map((m) => m.textContent)).toEqual(['ﬁeld'])
+    expect(span.textContent).toBe(text)
+  })
+
+  it('leaves the text as it is when matches would overlap, however often it is marked', () => {
+    const span = document.createElement('span')
+    span.textContent = '…… and more……'
+    for (const query of ['..', '...', '....', '..']) {
+      markSpans([span], query)
+      expect(span.textContent).toBe('…… and more……')
+    }
+  })
+
+  it('folds a page once, not at every key', () => {
+    let read = 0
+    const pages = ['']
+    Object.defineProperty(pages, 0, { get: () => (read++, 'Учёт ошибок и коды') })
+    for (const query of ['к', 'ко', 'код']) expect(findMatches(pages, query).length).toBeGreaterThan(0)
+    expect(read).toBe(1)
+  })
+
   it('steps round the ends, starts from the reader’s page, counts per page', () => {
     const m = findMatches(pages, 'threshold')
     expect(stepMatch(4, 3, 1)).toBe(0)
@@ -131,13 +159,41 @@ describe('find in document', () => {
     expect(snippetAt('a'.repeat(100) + ' threshold ' + 'b'.repeat(100), 101, 9, 10)).toBe('…aaaaaaaaa threshold bbbbbbbbb…')
   })
 
+  /** A page's text layer: a span for each piece, '\n' for the end of a line. */
+  const layer = (...pieces: string[]) => {
+    const holder = document.createElement('div')
+    for (const piece of pieces) {
+      const el = document.createElement(piece === '\n' ? 'br' : 'span')
+      if (piece !== '\n') el.textContent = piece
+      holder.append(el)
+    }
+    return [...holder.querySelectorAll('span')]
+  }
+  const words = (marks: HTMLElement[][]) => marks.map((match) => match.map((m) => m.textContent))
+
+  it('marks a match that goes over several pieces of the page’s text, one match for each that is counted', () => {
+    const spans = layer('the', ' ', 'quantum', ' ', 'ﬁeld theory', '\n', 'of quantum', '\n', 'fields')
+    expect(words(markSpans(spans, 'quantum field'))).toEqual([['quantum', ' ', 'ﬁeld'], ['quantum', 'field']])
+    expect(findMatches(['the quantum ﬁeld theory\nof quantum\nfields'], 'quantum field')).toHaveLength(2)
+    expect(spans.map((s) => s.textContent)).toEqual(['the', ' ', 'quantum', ' ', 'ﬁeld theory', 'of quantum', 'fields'])
+    expect(words(markSpans(spans, 'theory of'))).toEqual([['theory', 'of']])
+    expect(spans[2]!.querySelector('mark')).toBeNull()
+  })
+
+  it('a raised digit in a piece of its own is still not an ordinary one', () => {
+    const spans = layer('with 10', '²', ' qubits and 2 more')
+    expect(findMatches(['with 10² qubits and 2 more'], '2')).toHaveLength(1)
+    expect(markSpans(spans, '2').map((match) => match[0]!.parentElement)).toEqual([spans[2]])
+    expect(words(markSpans(spans, '10²'))).toEqual([['10', '²']])
+  })
+
   it('marks the matches inside the text layer’s spans, and takes old marks out', () => {
     const spans = ['The threshold', 'is', 'Threshold and threshold'].map((t) => {
       const s = document.createElement('span')
       s.textContent = t
       return s
     })
-    const marks = markSpans(spans, 'threshold')
+    const marks = markSpans(spans, 'threshold').flat()
     expect(marks).toHaveLength(3)
     expect(spans[0]!.innerHTML).toBe('The <mark class="qr-hit">threshold</mark>')
     expect(spans[2]!.textContent).toBe('Threshold and threshold')

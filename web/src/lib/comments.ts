@@ -399,10 +399,12 @@ export const comments = {
    * works them out with `findMentions`). Resolves with the Comment once the server has it — it is then in the thread,
    * unless the session ended meanwhile: it is the server's all the same, and must not be sent again.
    * Rejects locally: 403 `forbidden` (Guest), 400 `bad_request` (empty, or over 10 000 characters after trimming).
+   * Rejected without the server's answer it may be in all the same: posted again with the same `id` (`newId()`), it is
+   * there once. An older server gives it an id of its own.
    */
-  async post(card: string, text: string, mentions: readonly string[] = []): Promise<Comment> {
+  async post(card: string, text: string, mentions: readonly string[] = [], id?: string): Promise<Comment> {
     const me = writer('write Comments')
-    const body = { text: checkText(text), mentions: uniq(mentions) }
+    const body = { ...(id !== undefined && { id }), text: checkText(text), mentions: uniq(mentions) }
     const ticket = session
     const answer = readComment(await request<unknown>('POST', path(card), body))
     if (ticket !== session || self()?.id !== me.id) {

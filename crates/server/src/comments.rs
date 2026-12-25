@@ -266,10 +266,13 @@ pub struct NewComment {
     text: String,
     #[serde(default)]
     mentions: Vec<String>,
+    /// The id the Comment gets, made by the client; without one the server makes it.
+    id: Option<String>,
 }
 
 /// `POST /api/cards/{card}/comments`: `201` and the Comment. The Card need not exist on any
-/// Branch: a thread outlives its Card.
+/// Branch: a thread outlives its Card. Sent again with the same `id`, after an answer that never
+/// came, it is there once: `200` and the Comment as it reads now.
 pub async fn create(
     State(st): State<Shared>,
     MemberOrAdmin(who): MemberOrAdmin,
@@ -277,10 +280,21 @@ pub async fn create(
     ApiJson(body): ApiJson<NewComment>,
 ) -> Result<(StatusCode, Json<CommentView>), ApiError> {
     let card = parse_id(&card)?;
+    let id = match &body.id {
+        Some(id) => Uuid::parse_str(id)
+            .map_err(|_| ApiError::BadRequest("A Comment's id must be a uuid.".to_string()))?,
+        None => Uuid::new_v4(),
+    };
+    // Before what it says is looked at: it is in, whoever it mentions may be gone by now.
+    if body.id.is_some()
+        && let Some(there) = already_added(&st, id, card, who.id()).await?
+    {
+        return Ok((StatusCode::OK, Json(there)));
+    }
     let text = clean_text(&body.text)?;
     let mentions = clean_mentions(&st, &body.mentions).await?;
     let comment = CommentRecord {
-        id: Uuid::new_v4(),
+        id,
         card,
         author: who.id(),
         text,
@@ -298,7 +312,11 @@ pub async fn create(
     let own = st.clone();
     to_its_end(&st, async move {
         let st = own;
-        let _order = st.hub.comment_order.lock().await;
+        let _order = in_order(&st, &st.hub.comment_order).await?;
+        // Again, now that no other is being added.
+        if let Some(there) = already_added(&st, id, card, comment.author).await? {
+            return Ok((StatusCode::OK, Json(there)));
+        }
         blocking(&st, {
             let comment = comment.clone();
             let notify = notify.clone();
@@ -310,6 +328,21 @@ pub async fn create(
         Ok((StatusCode::CREATED, Json(CommentView::from(&comment))))
     })
     .await
+}
+
+/// The Comment with this `id`, when `author` has added it on `card`; refused when it is another.
+async fn already_added(
+    st: &Shared,
+    id: Uuid,
+    card: Uuid,
+    author: MemberId,
+) -> Result<Option<CommentView>, ApiError> {
+    match blocking(st, move |s| s.comment(id)).await? {
+        Some(there) if there.author != author || there.card != card => Err(ApiError::BadRequest(
+            "Another Comment has this id.".to_string(),
+        )),
+        there => Ok(there.as_ref().map(CommentView::from)),
+    }
 }
 
 #[derive(Deserialize)]

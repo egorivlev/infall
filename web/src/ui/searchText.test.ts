@@ -1,5 +1,6 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { searchText } from './searchText'
+import { placesOf, searchText } from './searchText'
 
 const folded = (text: string) => searchText(text).folded
 const same = (...texts: string[]) => expect(new Set(texts.map(folded)).size, texts.join(' · ')).toBe(1)
@@ -17,6 +18,8 @@ describe('what a search takes as the same text', () => {
     same('λόγος', 'ΛΟΓΟΣ')
     same('ﬁeld', 'field')
     same('ｑｕｂｉｔ', 'qubit')
+    same('ｶﾞｳｽ', 'ガウス')
+    same('ﾡￂ', '가')
   })
 
   it('apostrophes, quotation marks and dashes, whichever were typed', () => {
@@ -65,5 +68,59 @@ describe('what a search takes as the same text', () => {
   it('keeps beside it the text as it was typed, but for case and spaces', () => {
     expect(searchText('  Re\u0301sume\u0301  X ')).toEqual({ plain: 'résumé x', folded: 'resume x' })
     expect(searchText('')).toEqual({ plain: '', folded: '' })
+  })
+})
+
+describe('the fixture shared with the server (docs/specs/search-text.json)', () => {
+  type Fixture = { folded: [string, string][]; found: [string, string, string][]; not_found: [string, string][] }
+  const cases = JSON.parse(readFileSync(`${process.cwd()}/../docs/specs/search-text.json`, 'utf8')) as Fixture
+
+  it.each(cases.folded)('%j is %j', (text, want) => expect(folded(text)).toBe(want))
+
+  it.each(cases.found)('in %j, %j finds %j', (text, query, part) => {
+    const [first] = placesOf(text, query)
+    expect(text.slice(first!.start, first!.end).normalize('NFC').replace(/\s+/g, ' ')).toBe(part)
+  })
+
+  it.each(cases.not_found)('%j does not have %j', (text, query) => expect(placesOf(text, query)).toEqual([]))
+})
+
+describe('where a query stands in a text', () => {
+  const parts = (text: string, query: string) => placesOf(text, query).map((p) => text.slice(p.start, p.end))
+
+  it('every place once, from the left, in the text as it is', () => {
+    expect(parts('Schrödinger, SCHRODINGER and Schro\u0308dinger’s cat', 'schrodinger')).toEqual(['Schrödinger', 'SCHRODINGER', 'Schro\u0308dinger'])
+    expect(parts('aaaaa', 'aa')).toEqual(['aa', 'aa'])
+    expect(parts('surface \n code, surface code', ' Surface  code ')).toEqual(['surface \n code', 'surface code'])
+  })
+
+  it('a character that is several letters is taken whole', () => {
+    expect(parts('ﬁeld', 'i')).toEqual(['ﬁ'])
+    expect(parts('eﬃcient', 'fic')).toEqual(['ﬃc'])
+  })
+
+  it('none over another, also where one ends inside a character and the next would begin there', () => {
+    expect(parts('……', '..')).toEqual(['…', '…'])
+    expect(parts('…..', '..')).toEqual(['…', '..'])
+    expect(parts('iﬁf', 'if')).toEqual(['iﬁ'])
+    expect(parts('ⅢⅢ', 'ii')).toEqual(['Ⅲ', 'Ⅲ'])
+    expect(parts('ا\u{fefb}لتزام', 'ال')).toEqual(['ا\u{fefb}'])
+  })
+
+  it('a raised digit is found after a digit, and where it is the ordinary one', () => {
+    expect(parts('10² and x² and 2, not 102', '² ')).toEqual(['²', '²', '2', '2'])
+    expect(parts('10² and x² and 102', '² and')).toEqual(['² and', '² and'])
+  })
+
+  it('in a long run of marks too, in no time', () => {
+    const text = `a${'\u0301\u0323'.repeat(100_000)}b`
+    const from = performance.now()
+    expect(placesOf(text, 'b')).toEqual([{ start: text.length - 1, end: text.length }])
+    expect(performance.now() - from).toBeLessThan(1500)
+  })
+
+  it('nothing for nothing', () => {
+    expect(placesOf('text', '  ')).toEqual([])
+    expect(placesOf('', 'text')).toEqual([])
   })
 })
