@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use infall_core::{BranchId, MemberId, Workspace};
 use infall_server::store::{
-    AccessTokenRecord, AiKeyRecord, AiSettingsRecord, ImportOutcome, InviteRecord, MemberRecord,
-    PdfFile, SqliteStore, Store, StoreError, StoreResult, SuggestionRecord, SuggestionState,
-    TextOutcome, TodoRecord,
+    AccessTokenRecord, AiKeyRecord, AiSettingsRecord, CommentRecord, ForYouRecord, ImportOutcome,
+    InviteRecord, MemberRecord, PdfFile, SqliteStore, Store, StoreError, StoreResult,
+    SuggestionRecord, SuggestionState, TextOutcome, TodoRecord,
 };
 use uuid::Uuid;
 
@@ -90,7 +90,8 @@ pub async fn eventually(what: &str, is: impl Fn() -> bool) {
 }
 
 /// The SQLite store with the saves these tests interrupt behind a `Gate`: the Workspace, a
-/// Workspace file, a removed Member and a PDF.
+/// Workspace file, a removed Member, a PDF, and every write of To-dos, Comments, For you
+/// lists and Suggestions.
 pub struct GatedStore {
     inner: SqliteStore,
     pub saves: Arc<Gate>,
@@ -109,6 +110,15 @@ impl GatedStore {
             searches: Arc::default(),
         }
     }
+}
+
+/// Store methods that are the inner store's, behind the gate of the saves.
+macro_rules! as_inner_gated {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {
+        $(fn $name(&self, $($arg: $ty),*) -> StoreResult<$out> {
+            self.saves.pass(|| self.inner.$name($($arg),*))
+        })*
+    };
 }
 
 /// Store methods that are the inner store's, unchanged.
@@ -162,6 +172,25 @@ impl Store for GatedStore {
             .scan_pdf_text(&mut |hash, page, text| self.pages.pass(|| visit(hash, page, text)))
     }
 
+    as_inner_gated! {
+        insert_todo(todo: &TodoRecord) -> bool;
+        update_todo(todo: &TodoRecord) -> bool;
+        delete_todo(id: Uuid) -> bool;
+        insert_comment(comment: &CommentRecord, notify: &[MemberId], keep: usize) -> ();
+        update_comment(comment: &CommentRecord, notify: &[MemberId], keep: usize) -> bool;
+        delete_comment(id: Uuid) -> Option<Vec<MemberId>>;
+        set_thread_resolved(card: Uuid, resolved: bool, by: MemberId, at: i64) -> ();
+        mark_for_you_seen(member: MemberId, up_to: Uuid) -> bool;
+        insert_suggestion(suggestion: &SuggestionRecord) -> ();
+        decide_suggestion(
+            id: Uuid,
+            from: SuggestionState,
+            to: SuggestionState,
+            decided: Option<(MemberId, i64)>
+        ) -> bool;
+        share_suggestion(id: Uuid) -> bool;
+    }
+
     as_inner! {
         settled() -> ();
         insert_member(m: &MemberRecord) -> ();
@@ -180,30 +209,23 @@ impl Store for GatedStore {
         delete_invite(id: Uuid, now: i64) -> bool;
         accept_invite(invite: Uuid, member: &MemberRecord, now: i64) -> ();
         todo(id: Uuid) -> Option<TodoRecord>;
-        insert_todo(todo: &TodoRecord) -> bool;
-        update_todo(todo: &TodoRecord) -> bool;
-        delete_todo(id: Uuid) -> bool;
         access_tokens(member: MemberId) -> Vec<AccessTokenRecord>;
         insert_access_token(token: &AccessTokenRecord, max: usize) -> bool;
         delete_access_token(member: MemberId, id: Uuid) -> bool;
         access_token_by_hash(token: &str) -> Option<(AccessTokenRecord, MemberRecord)>;
         touch_access_token(id: Uuid, now: i64) -> ();
         suggestion(id: Uuid) -> Option<SuggestionRecord>;
-        insert_suggestion(suggestion: &SuggestionRecord) -> ();
-        decide_suggestion(
-            id: Uuid,
-            from: SuggestionState,
-            to: SuggestionState,
-            decided: Option<(MemberId, i64)>
-        ) -> bool;
-        share_suggestion(id: Uuid) -> bool;
         ai_settings(member: MemberId) -> AiSettingsRecord;
         set_ai_key(member: MemberId, key: Option<&AiKeyRecord>) -> bool;
         set_ai_model(member: MemberId, model: &str) -> bool;
         set_member_name(id: MemberId, name: &str) -> bool;
         setting(name: &str) -> Option<String>;
         set_setting(name: &str, value: &str) -> ();
+        comments(card: Uuid) -> (bool, Vec<CommentRecord>);
+        comment(id: Uuid) -> Option<CommentRecord>;
+        comment_counts() -> Vec<(Uuid, usize, bool)>;
         comment_total() -> usize;
+        for_you(member: MemberId) -> Vec<ForYouRecord>;
         pdf_file(hash: &str) -> Option<PdfFile>;
         pdf_chunk(hash: &str, n: u64) -> Option<Vec<u8>>;
         pdf_text(hash: &str) -> Option<Vec<String>>;

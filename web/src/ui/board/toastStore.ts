@@ -12,12 +12,15 @@ let next = 0
 const timers = new Map<number, ReturnType<typeof setTimeout>>()
 /** The Member whose words the toasts may hold; null after "Sign out", undefined before the first sign-in. */
 let owner: string | null | undefined
+let turn = 0 // goes up when they are no longer for the same Member
 
 export const useToasts = create<ToastState>(() => ({ items: [] }))
 
 export const toasts = {
+  /** After "Sign out" nothing is shown or kept, whatever still comes. */
   show(t: Omit<ToastItem, 'id'>, ms = 6000): number {
     const id = ++next
+    if (owner === null) return id
     const items = [...useToasts.getState().items, { ...t, id }]
     // Only the oldest notices give way: a toast holding typed text is never pushed out.
     const notices = items.filter((i) => i.text === undefined)
@@ -44,16 +47,34 @@ export const toasts = {
     for (const id of timers.keys()) clearTimer(id)
     useToasts.setState({ items: [] })
   },
-  /** A Member is signed in. Toasts left by anyone else, or from before a "Sign out", are never shown to them. */
-  signedIn(member: string) {
-    if (owner !== undefined && owner !== member) toasts.clear()
+  /**
+   * For words that are offered only after a wait: taken when they are typed or sent, it says then whether the same
+   * Member is still there (also after a session that merely ended).
+   */
+  sameMember(): () => boolean {
+    const then = turn
+    return () => turn === then
+  },
+  /**
+   * A Member is signed in. Toasts left by anyone else, or from before a "Sign out", are never shown to them; true when
+   * there may have been any, so that whatever else is kept of what was typed goes too.
+   */
+  signedIn(member: string): boolean {
+    const other = owner !== undefined && owner !== member
+    if (other) forget()
     owner = member
+    return other
   },
   /** The Member pressed "Sign out": nothing of theirs stays. A session that merely ends does not come here. */
   signedOut() {
-    toasts.clear()
+    forget()
     owner = null
   },
+}
+
+function forget() {
+  toasts.clear()
+  turn++
 }
 
 function clearTimer(id: number) {
@@ -62,5 +83,8 @@ function clearTimer(id: number) {
   timers.delete(id)
 }
 
-/** How many toast areas of a Board or a Page are on screen; with none, the shell shows the typed words itself. */
-export const useToastAreas = create<{ count: number }>(() => ({ count: 0 }))
+/**
+ * How many toast areas of a Board or a Page are on screen; with none, the shell shows the typed words itself. `over`:
+ * how many of them belong to a panel that covers the others, which then show nothing.
+ */
+export const useToastAreas = create<{ count: number; over: number }>(() => ({ count: 0, over: 0 }))

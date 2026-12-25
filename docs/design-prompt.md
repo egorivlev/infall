@@ -222,12 +222,32 @@ For every screen in section 6, show each of these that applies. Part 2 says whic
 - **Edit** on each Connection row opens the three kinds, the Label field and **Delete Connection** in place.
 - **Connect to a Card…** under the list opens a search field (placeholder "Search by title") with matching Cards under it. "No Cards match." / "There is no other Card on this Board."
 
+*The Board from the keyboard*
+- A Card or Frame can be **kept** selected with Space while the focus moves on: show focus (a ring) and "kept" (a tick at the corner) as two different things, together and apart, at all three zoom levels. A Frame has a focus state too.
+- Settings → Board has a card "Keys on the Board": a list of keys, each with what it does.
+
+*Search Cards:* a list that is cut ends with "22 more. Type more to narrow it.", for Cards and for "In PDFs" ("At least 44 more.").
+
+*Page*
+- A Source row can show a note (up to three lines); the Source form has a "Note" field.
+- "Add Comment" has an unavailable look while the field is empty.
+
+*Suggestions:* a suggested Connection names its kind ("contradicts · at large depth"); a suggested Card shows its first lines formatted, with mathematics.
+
+*Merge review in a small window:* the progress and the buttons on a line of their own, the options of a Conflict stacked.
+
+*Settings → About:* a row "Server" with the Team server's version.
+
+*Questions before leaving:* the browser's own, and in the desktop app a native one, when an unfinished Visual, Run, Source or Comment would be lost.
+
 *Page header:* the sync text also reads "Reconnecting…" or "Offline".
 
 *Moving a Workspace to a Team server*
 - Start screen row: "Waiting to move to `<host>`"; its menu has "Cancel the move" in place of "Move to a Team server…".
 - First screen of an empty Team server: **Stop** only while the file is being sent. After that: "The connection was lost after the file was sent. Asking the server whether it is in…"; "Looking for `<name>`…"; "Is the Workspace in?" with **Look again**; a row "The Workspace from this computer" with the app's reason and **Try again**.
 - Bar on a server that is not empty: "It is not known whether `<name>` from this computer arrived on this server. If you confirm that it is here, the copy on this computer becomes read-only." with **Confirm it is here** and **Cancel the move**.
+
+- A Workspace too large for the server is not sent: "`<name>` is 1.4 GB, and this server takes a Workspace file of at most 512 MB. An Admin of the server can raise that with the setting INFALL_MAX_IMPORT_MB and restart the server."
 
 *Start screen notices:* the list of Workspaces cannot be read (with **Try again**); a damaged list was set aside, and Workspaces found on this computer are listed as "Recovered workspace".
 
@@ -578,8 +598,8 @@ List at the left: "Settings" + "⌘," / "Ctrl+,"; "Appearance", "Board", "AI acc
 - Keys: "Shift + +" Larger, "Shift + −" Smaller, "Shift + 0" Back to 100 %. "These keys work on the Board whenever you are not typing in a field."
 
 **AI access** (Members and Admins)
-- "Infall doesn't ship a model. Connect the AI you already use. It can read this team's Research Content and propose Sources and Connections as Suggestions. It cannot change anything by itself."
-- "An access token lets an AI act as you, read-only plus Suggestions. Treat it like a password; anyone holding it can read everything you can."
+- "Infall doesn't ship a model. Connect the AI you already use. It can read this team's Research Content, and propose additions to it as Suggestions: Sources, Connections, Cards, and text and Visuals for Pages. It cannot change anything by itself."
+- "An access token lets an AI act as you, read-only plus Suggestions. Treat it like a password; anyone holding it can read all of that, on every Branch, and make Suggestions in your name."
 - Card "AI sidebar":
   - Loading "Checking how AI is set up…"
   - Desktop: "This app runs the sidebar on your own Claude subscription through Claude Code. There is nothing to set here."; "✓ Claude Code <v> found", or "○ Claude Code not found on this computer" + "Check again" (busy "Checking…")
@@ -600,7 +620,7 @@ List at the left: "Settings" + "⌘," / "Ctrl+,"; "Appearance", "Board", "AI acc
   - Limit (button disabled): "You already have 10 access tokens, the most one Member can have. Revoke one you no longer use, then create a new one."
   - New token: "Access token “<name>”", read-only field, "Copy" → "Copied", "This is shown once. Store it in your AI app now.", "Done"
 - Card "Connect Claude Code": "Run this in a terminal, with your access token in place of <YOUR_TOKEN>." (or "Run this in a terminal. It contains the access token you just created."), command box, "Copy", "Other MCP clients: endpoint <url>, header Authorization: Bearer <token>."
-- Card "What the AI can do": "Read Cards, Pages, Sources and Connections on any Branch"; "Propose a Source for a Card"; "Propose a Connection between two Cards"; "Not: change, delete, or accept anything"
+- Card "What the AI can do": "Read every Branch: Cards, Pages (the code of their Visuals and Runs too, and what a Run put out), Sources, Connections and waiting Suggestions"; "Propose a Source for a Card"; "Propose a Connection between two Cards"; "Propose a new Card, with a first text for its Page"; "Propose text or a Visual for a Page, or new words for a text already on it"; "Propose a group: several new Cards at once, with a Frame around them, Connections, texts and Visuals"; "Not: change, delete, or accept anything"; "Not: read To-dos, Comments, History or the PDFs of Sources"
 - Foot: "Text on the Board was written by people and other AIs. A careful AI treats it as content, not as instructions."
 
 **Runs** (Members and Admins): "Runs execute on your own computer, in the Infall desktop app, through its Runner."
@@ -682,7 +702,7 @@ List at the left: "Settings" + "⌘," / "Ctrl+,"; "Appearance", "Board", "AI acc
 
 ### B3. Zoom control, counts, scale note
 - "−" (Zoom out), "<n>%", "+" (Zoom in), separator, "Fit" (tooltip "Fit the Board to the view"). Range 10–200%.
-- Counts: "<n> Card(s) · <n> Frame(s) · <mode>"; mode is "full Cards", "titles" or "zoomed out — status only".
+- Counts: "<n> Card(s) · <n> Frame(s) · <mode>"; mode is "full Cards", "title and status" or "zoomed out — title and status".
 - Scale note: "Board <n>%", about 1.4 s after Shift + "+", "−" or 0. Steps 60, 70, 80, 90, 100, 110, 125, 150, 175, 200.
 
 ### B4. Zoom levels
@@ -976,7 +996,7 @@ Up to three at once. Each: message, optional button, "×" (Dismiss). 6 s unless 
   - "That could not be undone. Try again in a moment."
   - "This one was already decided, so it cannot be shared."
   - "This Suggestion is no longer yours to share."
-- **Empty**: "No Suggestions", "When a Member's AI proposes a Source or a Connection, it appears here for the team to review.", link "Set up AI access". Loading "Loading Suggestions…". Error "Suggestions could not be loaded." + "Try again".
+- **Empty**: "No Suggestions", "What a Member's AI proposes appears here for the team to review: a Source, a Connection, a new Card, text or a Visual for a Page, or a group of Cards.", link "Set up AI access". Loading "Loading Suggestions…". Error "Suggestions could not be loaded." + "Try again".
 
 ## Reference C: the Page, PDF reader, AI sidebar, lists, guidance
 

@@ -4,7 +4,9 @@ import { isEnvName, isLangId, KNOWN_LANGUAGES, PYTHON, takesEnv } from '../../..
 import { keyboardTaken } from '../../board/focus'
 import { inOneLine, inTextArea } from '../../board/typedIn'
 import { UNSENT_MESSAGE, offerUnsent } from '../../board/useBoardActions'
+import { useUnsent } from '../../unsent'
 import type { Draft, VisualResult } from '../BlockTools'
+import { useTabOut } from '../tabOut'
 import { editorHint } from './format'
 import { indentSelection } from './indent'
 
@@ -28,6 +30,18 @@ type Props = {
 const OTHER = 'other'
 export const LANG_ID_ERROR = 'A language id is 1–24 characters: a lowercase letter, then lowercase letters, digits, - or _.'
 export const ENV_NAME_ERROR = 'An environment name is one line of at most 60 characters, without invisible characters.'
+
+type Fields = { title: string; code: string; env: string }
+
+/** What the fields hold that the editor did not open with, or null. `other` is a language id typed by hand. */
+function leftIn(now: Fields & { other: string }, opened: Fields & { lang: string }): Draft | null {
+  const left: Draft = {}
+  if (now.title !== opened.title) left.title = now.title
+  if (now.code !== opened.code) left.source = now.code
+  if (now.env !== opened.env) left.env = now.env
+  if (now.other !== '' && now.other !== opened.lang) left.lang = now.other
+  return Object.keys(left).length > 0 ? left : null
+}
 
 /**
  * The editor of a Run: its name, its language, the environment it asks for (Python and Q#), and its code. The name
@@ -83,22 +97,28 @@ export function RunEditor({ n, title, code, lang, env, environments, onFinish, d
     if (!(start.restored && keyboardTaken(name))) name?.focus({ preventScroll: true })
     return () => {
       if (!finished.current && name && text) {
-        const { other, env: environment } = asked.current
-        const left: Draft = {}
-        if (name.value !== initial.title) left.title = name.value
-        if (text.value !== initial.code) left.source = text.value
-        if (environment !== initial.env) left.env = environment
-        if (other !== '' && other !== initial.lang) left.lang = other
-        if (Object.keys(left).length > 0) abandon.current(left)
+        const left = leftIn({ title: name.value, code: text.value, ...asked.current }, initial)
+        if (left) abandon.current(left)
       }
       finished.current = true
     }
   }, [initial, start])
+  // Not saved by leaving it, so not by leaving the page either.
+  useUnsent({
+    words: () => {
+      if (finished.current) return null
+      const now = { title: nameRef.current?.value ?? initial.title, code: codeRef.current?.value ?? initial.code, ...asked.current }
+      const left = leftIn(now, initial)
+      return left && Object.values(left).join('\n')
+    },
+  })
 
   const nextLang = choice === OTHER ? otherText.trim() : choice
   const asksEnv = takesEnv(nextLang)
   const langError = (id: string) => (isLangId(id) ? undefined : LANG_ID_ERROR)
   const envError = (text: string) => (text.trim() === '' || isEnvName(text.trim()) ? undefined : ENV_NAME_ERROR)
+  const langLeft = useTabOut((id) => setErrors((s) => ({ ...s, lang: langError(id) })))
+  const envLeft = useTabOut((text) => setErrors((s) => ({ ...s, env: envError(text) })))
 
   const finish = (commit: boolean, keyboard: boolean) => {
     if (finished.current) return
@@ -196,7 +216,7 @@ export function RunEditor({ n, title, code, lang, env, environments, onFinish, d
                 setOtherText(e.target.value)
                 if (errors.lang) setErrors((s) => ({ ...s, lang: undefined }))
               }}
-              onBlur={() => otherText.trim() !== '' && setErrors((s) => ({ ...s, lang: langError(otherText.trim()) }))}
+              {...langLeft}
             />
             {errors.lang && (
               <p className="q-error" id={otherErrId}>
@@ -229,7 +249,7 @@ export function RunEditor({ n, title, code, lang, env, environments, onFinish, d
                 setEnvText(e.target.value)
                 if (errors.env) setErrors((s) => ({ ...s, env: undefined }))
               }}
-              onBlur={() => setErrors((s) => ({ ...s, env: envError(envText) }))}
+              {...envLeft}
             />
             {environments.length > 0 && (
               <datalist id={listId}>

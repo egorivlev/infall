@@ -6,10 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Member } from '../../lib'
 import { membersStore } from '../../lib/people'
 import { sessionStore } from '../../lib/session-store'
-import { FakeServer, FakeSocket, installDesktop, ME, settle } from '../../lib/testing'
+import { FakeServer, fakeSendMove, FakeSocket, installDesktop, ME, settle } from '../../lib/testing'
 import { workspace, workspaceStore } from '../../lib/workspace'
 import { FirstScreen } from './FirstScreen'
-import { formatSize, useFirstScreen } from './moved'
+import { formatSize, tooLargeLine, useFirstScreen } from './moved'
 import { PendingMoveBar } from './PendingMoveBar'
 import { resetPendingMove, usePendingMove } from './pendingMove'
 
@@ -51,6 +51,7 @@ describe('the choice', () => {
   it('Start empty steps aside, asking nothing of the server', async () => {
     render(<FirstScreen />)
     expect(screen.getByRole('heading', { name: 'Set up this Team Workspace' })).toBeInTheDocument()
+    expect(screen.getByText(/^A Workspace file brings every Branch, its history, Checkpoints, To-dos, Comments, Suggestions and, unless they were left out of it, the PDFs of Sources\./)).toBeInTheDocument()
     const before = server.requests.length
     fireEvent.click(screen.getByRole('button', { name: 'Start empty' }))
     expect(workspaceStore.getState().empty).toBe(false)
@@ -165,6 +166,195 @@ describe('a move handed over by the desktop app', () => {
   })
 })
 
+describe('a move the desktop app sends itself', () => {
+  const SIZE = 4096
+  function bridge(size = SIZE) {
+    const app = fakeSendMove(server, new Blob([new Uint8Array(SIZE)]))
+    const desk = {
+      moveHandover: vi.fn(async () => ({ name: 'Tutorial', size })),
+      moveFile: vi.fn(async () => new Uint8Array(SIZE)),
+      sendMove: app.send,
+      moveDone: vi.fn(async () => {}),
+    }
+    uninstall = installDesktop(desk)
+    return Object.assign(app, { desk })
+  }
+  const press = async () => {
+    await flush()
+    fireEvent.click(screen.getByRole('button', { name: /from this computer/ }))
+    await flush()
+  }
+  const pass = async (ms: number) => {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms)
+    })
+  }
+  afterEach(() => vi.useRealTimers())
+
+  it('goes from disk with the same progress, then the ordinary success; the file never comes to the page', async () => {
+    const app = bridge()
+    let release!: () => void
+    app.gate = new Promise<void>((r) => (release = r))
+    render(<FirstScreen />)
+    await press()
+    expect(screen.getByText('Bringing in Tutorial…')).toBeInTheDocument()
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '25')
+    expect(screen.getByText('1 KB of 4 KB')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument()
+    release()
+    await flush()
+    expect(screen.getByRole('heading', { name: 'The Workspace is in' })).toHaveFocus()
+    expect(screen.getByText('Your earlier work as Me on my laptop is now yours.')).toBeInTheDocument()
+    expect(server.importedWith).toEqual(['ticket'])
+    expect(app.desk.moveFile).not.toHaveBeenCalled()
+    expect(app.desk.moveDone.mock.calls).toEqual([[{ ok: true }]])
+  })
+
+  it('a server without tickets: the page takes the file and sends it, as before', async () => {
+    server.importTickets = false
+    const app = bridge()
+    render(<FirstScreen />)
+    await press()
+    expect(app.tickets).toEqual([])
+    expect(app.desk.moveFile).toHaveBeenCalledOnce()
+    expect(server.importedWith).toEqual(['session'])
+    expect(screen.getByRole('heading', { name: 'The Workspace is in' })).toBeInTheDocument()
+    expect(app.desk.moveDone.mock.calls).toEqual([[{ ok: true }]])
+  })
+
+  it('an app without sendMove: no ticket is asked for', async () => {
+    const app = bridge()
+    installDesktop({ ...app.desk, sendMove: undefined })
+    render(<FirstScreen />)
+    await press()
+    expect(server.requests.some((r) => r.path === '/api/workspace/import-ticket')).toBe(false)
+    expect(server.importedWith).toEqual(['session'])
+  })
+
+  it('a file larger than the server takes is not sent: its size, the limit, and what an Admin of the server can change', async () => {
+    server.maxImport = 512 * 1024 ** 2
+    const app = bridge(1.4 * 1024 ** 3)
+    render(<FirstScreen />)
+    await press()
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /^Tutorial is 1\.4 GB, and this server takes a Workspace file of at most 512 MB\. An Admin of the server can raise that with the setting INFALL_MAX_IMPORT_MB and restart the server\. Then try again\.$/,
+    )
+    expect(app.tickets).toEqual([])
+    expect(app.desk.moveFile).not.toHaveBeenCalled()
+    expect(app.desk.moveDone.mock.calls).toEqual([[{ ok: false }]])
+    // raised meanwhile: the same press goes through
+    server.maxImport = 2 * 1024 ** 3
+    await press()
+    expect(screen.getByRole('heading', { name: 'The Workspace is in' })).toBeInTheDocument()
+  })
+
+  it('the app could not send it: its sentence, and Try again asks what it holds first', async () => {
+    const app = bridge()
+    app.fails = 'The Workspace file could not be read.'
+    render(<FirstScreen />)
+    await press()
+    expect(screen.getByRole('alert')).toHaveTextContent('The Workspace file could not be read.')
+    expect(screen.queryByRole('button', { name: /Bring in Tutorial/ })).toBeNull()
+    expect(app.desk.moveDone.mock.calls).toEqual([[{ ok: false }]])
+    app.fails = null
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    await flush()
+    expect(screen.getByRole('button', { name: /Bring in Tutorial/ })).toHaveFocus()
+    await press()
+    expect(new Set(app.tickets).size).toBe(2) // each attempt with a ticket of its own
+    expect(screen.getByRole('heading', { name: 'The Workspace is in' })).toBeInTheDocument()
+  })
+
+  it('a refusal of the server is said at once, and the move can be tried again', async () => {
+    const app = bridge()
+    server.importFail = { status: 422, code: 'newer_version', message: 'This file was made by a newer Infall. Update the server first.' }
+    render(<FirstScreen />)
+    await press()
+    expect(screen.getByRole('alert')).toHaveTextContent('This file was made by a newer Infall. Update the server first. Try again, or bring in a Workspace file exported from the desktop app.')
+    expect(app.desk.moveDone.mock.calls).toEqual([[{ ok: false }]])
+  })
+
+  it('Stop, and leaving the screen, stop it: nothing is brought in and the choice is back', async () => {
+    const app = bridge()
+    let release!: () => void
+    app.gate = new Promise<void>((r) => (release = r))
+    const view = render(<FirstScreen />)
+    await press()
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    release()
+    await flush()
+    expect(screen.getByRole('button', { name: /Bring in Tutorial/ })).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(app.desk.moveDone.mock.calls).toEqual([[{ ok: false }]])
+    app.gate = new Promise<void>((r) => (release = r))
+    await press()
+    view.unmount()
+    release()
+    await flush()
+    expect(server.imported).toEqual([])
+  })
+
+  it('a Stop that comes too late changes nothing: the progress goes on, and the server’s answer counts', async () => {
+    const app = bridge()
+    let goOn!: () => void
+    let answer!: () => void
+    const going = new Promise<void>((r) => (goOn = r))
+    const answered = new Promise<void>((r) => (answer = r))
+    installDesktop({
+      ...app.desk,
+      sendMove: async ({ ticket, onProgress }: Parameters<typeof app.send>[0]) => {
+        onProgress?.(1024, SIZE)
+        await going
+        onProgress?.(SIZE, SIZE) // the last of it had gone when the stop came
+        await answered
+        return app.send({ ticket })
+      },
+    })
+    server.importFail = { status: 422, code: 'newer_version', message: 'This file was made by a newer Infall.' }
+    render(<FirstScreen />)
+    await press()
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    goOn()
+    await flush()
+    expect(screen.getByText('Sent. The server is reading the file…')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull()
+    answer()
+    await flush()
+    expect(screen.getByRole('alert')).toHaveTextContent('This file was made by a newer Infall.')
+  })
+
+  it.each([
+    ['arrives', 'The Workspace is in', { ok: true }],
+    ['vanishes', 'Set up this Team Workspace', { ok: false }],
+  ] as const)('sent whole and not answered: asks the server before saying anything (it %s)', async (unanswered, heading, done) => {
+    const app = bridge()
+    app.unanswered = unanswered
+    vi.useFakeTimers()
+    render(<FirstScreen />)
+    await press()
+    if (unanswered === 'vanishes') {
+      expect(screen.getByText('The connection was lost after the file was sent. Asking the server whether it is in…')).toBeInTheDocument()
+      expect(app.desk.moveDone).not.toHaveBeenCalled()
+    }
+    await pass(40_000)
+    expect(screen.getByRole('heading', { name: heading })).toBeInTheDocument()
+    if (unanswered === 'vanishes') expect(screen.getByRole('alert')).toHaveTextContent('The connection was lost, and the Workspace was not brought in.')
+    expect(app.desk.moveDone.mock.calls).toEqual([[done]])
+  })
+
+  it('an answer from a proxy, or one that cannot be read, is no answer: asks the server', async () => {
+    const app = bridge()
+    installDesktop({ ...app.desk, sendMove: async () => ({ status: 504, body: null }) })
+    vi.useFakeTimers()
+    render(<FirstScreen />)
+    await press()
+    expect(screen.getByText('No answer to the sent file could be read. Asking the server whether it is in…')).toBeInTheDocument()
+    server.workspace = { kind: 'team', preset: null, empty: false }
+    await pass(40_000)
+    expect(screen.getByRole('heading', { name: 'The Workspace is in' })).toBeInTheDocument()
+  })
+})
+
 describe('what else the desktop app can tell', () => {
   const desk = (moveHandover: () => Promise<{ name: string; size: number; sent?: boolean } | null>) => {
     const d = { moveHandover: vi.fn(moveHandover), moveFile: vi.fn(async () => new Uint8Array(10)), moveDone: vi.fn(async () => {}) }
@@ -274,15 +464,107 @@ describe('once the file is sent', () => {
   }
   afterEach(() => vi.useRealTimers())
 
-  it('a 500 is the server’s own answer: shown at once', async () => {
-    server.importFail = { status: 500, code: 'internal', message: 'boom' }
+  /** The server's own 500, after it has brought the Workspace in or before. */
+  function ownError(isIn: boolean) {
+    const serve = server.fetch
+    server.fetch = async (path, init) => {
+      if (path !== '/api/workspace/import') return serve(path, init)
+      if (isIn) await serve(path, init)
+      const text = JSON.stringify({ error: { code: 'internal', message: 'boom', detail: null } })
+      return { ok: false, status: 500, text: async () => text } as Response
+    }
+  }
+  const looks = () => server.requests.filter((r) => r.method === 'GET' && r.path === '/api/workspace').length
+
+  it('a 500 of the server’s own does not say whether the Workspace is in: asks it, and one “still empty” is enough', async () => {
+    ownError(false)
+    vi.useFakeTimers()
     render(<FirstScreen />)
+    const before = looks()
     await send()
-    expect(screen.getByRole('alert')).toHaveTextContent('Something went wrong on our side.')
-    expect(screen.queryByText(/Asking the server/)).toBeNull()
+    expect(screen.getByText('The server reported an error after the file was sent. Asking the server whether it is in…')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).toBeNull()
+    await pass(0)
+    expect(screen.getByRole('alert')).toHaveTextContent('Something went wrong on our side. Try again. Choose another file, or try again.')
+    expect(looks()).toBe(before + 1)
   })
 
-  it.each([502, 503, 504])('a %s from a proxy is no answer: asks, and does not say the connection was lost', async (status) => {
+  describe.each(['the page', 'the app'] as const)('a 500 of the server’s own to a move sent by %s', (sender) => {
+    function handedOver() {
+      const desk = bridge()
+      if (sender === 'the app') uninstall = installDesktop({ ...desk, sendMove: fakeSendMove(server, new Blob([new Uint8Array(10)])).send })
+      return desk
+    }
+
+    it('after the Workspace came in: the ordinary success, and the app hears nothing else', async () => {
+      const desk = handedOver()
+      server.importAnswer = { members: [{ id: 'ana', name: 'Ana Ruiz', claimed: false }], you_were: 'Elena' }
+      ownError(true)
+      vi.useFakeTimers()
+      render(<FirstScreen />)
+      await move()
+      expect(desk.moveDone).not.toHaveBeenCalled()
+      await pass(0)
+      expect(screen.getByRole('heading', { name: 'The Workspace is in' })).toBeInTheDocument()
+      expect(screen.getByRole('link', { name: 'Invite Ana Ruiz' })).toBeInTheDocument()
+      expect(desk.moveDone.mock.calls).toEqual([[{ ok: true }]])
+      expect(server.importedWith).toEqual([sender === 'the app' ? 'ticket' : 'session'])
+    })
+
+    it('while it is still empty: the failure, and the move can be tried again', async () => {
+      const desk = handedOver()
+      ownError(false)
+      vi.useFakeTimers()
+      render(<FirstScreen />)
+      await move()
+      expect(desk.moveDone).not.toHaveBeenCalled()
+      await pass(0)
+      expect(screen.getByRole('alert')).toHaveTextContent('Something went wrong on our side.')
+      expect(desk.moveDone.mock.calls).toEqual([[{ ok: false }]])
+      expect(screen.getByRole('button', { name: /Bring in Tutorial/ })).toBeInTheDocument()
+    })
+
+    it('and it cannot be asked: says that, not that a connection was lost, and tells the app nothing until it is known', async () => {
+      const desk = handedOver()
+      ownError(false)
+      vi.useFakeTimers()
+      render(<FirstScreen />)
+      await flush()
+      const serve = server.fetch
+      server.fetch = async (path, init) => {
+        const answer = await serve(path, init)
+        if (path === '/api/workspace/import') unreachable(true)
+        return answer
+      }
+      await move()
+      await pass(40_000)
+      expect(screen.getByRole('heading', { name: 'Is the Workspace in?' })).toHaveFocus()
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Tutorial was sent, but the server reported an error and could not be asked whether it is in. The move stays open, and this computer’s copy is unchanged, until that is known.',
+      )
+      expect(document.body).not.toHaveTextContent(/connection was lost/)
+      expect(desk.moveDone).not.toHaveBeenCalled()
+      unreachable(false)
+      fireEvent.click(screen.getByRole('button', { name: 'Look again' }))
+      await pass(0)
+      expect(screen.getByRole('alert')).toHaveTextContent('Something went wrong on our side.') // one answer, here too
+      expect(desk.moveDone.mock.calls).toEqual([[{ ok: false }]])
+    })
+  })
+
+  it('a 500 to the request for a ticket is a failure at once: nothing was sent', async () => {
+    const desk = bridge()
+    uninstall = installDesktop({ ...desk, sendMove: fakeSendMove(server, new Blob([new Uint8Array(10)])).send })
+    const serve = server.fetch
+    server.fetch = async (path, init) =>
+      path === '/api/workspace/import-ticket' ? ({ ok: false, status: 500, text: async () => '{"error":{"code":"internal","message":"boom"}}' } as Response) : serve(path, init)
+    vi.stubGlobal('fetch', server.fetch)
+    render(<FirstScreen />)
+    await move()
+    expect(screen.getByRole('alert')).toHaveTextContent('Something went wrong on our side.')
+  })
+
+  it.each([502, 503, 504, 520, 524])('a %s from a proxy is no answer: asks, and does not say the connection was lost', async (status) => {
     server.importFail = { status, code: `http_${status}`, message: 'Bad gateway' }
     vi.useFakeTimers()
     render(<FirstScreen />)
@@ -480,6 +762,10 @@ describe('a pending move this server cannot take (not empty, or not its Admin)',
     await flush()
     expect(screen.getByText('no bar')).toBeInTheDocument()
   })
+})
+
+it('a file just over the limit is told from it in bytes, where the rounded sizes read the same', () => {
+  expect(tooLargeLine('Thesis', 8 * 1024 ** 3 + 1, 8 * 1024 ** 3)).toMatch(/^Thesis is 8,589,934,593 bytes, and this server takes a Workspace file of at most 8,589,934,592 bytes\./)
 })
 
 it('sizes read in powers of 1024', () => {

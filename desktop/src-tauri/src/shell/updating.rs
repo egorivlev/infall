@@ -257,20 +257,15 @@ fn offer(app: &AppHandle, version: &str) {
     let asked = app.clone();
     say(app, title, text, buttons, move |answer| {
         ASKING.store(false, Ordering::Release);
-        let yes = match answer {
-            rfd::MessageDialogResult::Custom(chosen) => chosen == update::RESTART,
-            rfd::MessageDialogResult::Ok | rfd::MessageDialogResult::Yes => true,
-            _ => false,
-        };
-        if yes {
+        if question::goes(restart, &answer) {
             tauri::async_runtime::spawn(restart_to_update(asked));
         }
     });
 }
 
-/// "Restart to update" from the message: the open Workspace is left as "Switch
-/// Workspace…" leaves it, then the update is installed as from the start screen. If it
-/// cannot be, the start screen says why and keeps its own line and button.
+/// "Restart to update" from the message: the open Workspace is left as "Switch Workspace…"
+/// leaves it, unless the person stays, then the update is installed as from the start screen.
+/// If it cannot be, the start screen says why and keeps its own line and button.
 async fn restart_to_update(app: AppHandle) {
     // Withdrawn while the question was showing: the open Workspace is not left for nothing.
     if ready_version(&app).is_none() {
@@ -278,7 +273,14 @@ async fn restart_to_update(app: AppHandle) {
         return say(&app, title, text, rfd::MessageButtons::Ok, |_| {});
     }
     if app.get_webview_window(MAIN_WINDOW).is_some() {
-        leave_workspace(&app);
+        let leaving = app.clone();
+        let left = tauri::async_runtime::spawn_blocking(move || {
+            may_leave(&leaving, Way::Update).map(|attempt| switch(&leaving, attempt))
+        });
+        // Stayed: the update waits, as after "Later".
+        let Ok(Some(())) = left.await else {
+            return;
+        };
         for _ in 0..100 {
             if app.get_webview_window(MAIN_WINDOW).is_none() {
                 break;

@@ -178,7 +178,7 @@ export function HistoryPanel({ onClose }: Props) {
     >
       <div className="qh-main">
         <header className="qh-head">
-          <h2 className="qh-title">
+          <h2 className="qh-title" title={branch}>
             History of <span className="q-mono">{branch}</span>
           </h2>
           {ready && (

@@ -9,7 +9,7 @@ pub mod seed;
 pub use port::{
     APPLICATION_ID, EXPORTER_SETTING, ExportOptions, FileStats, Imported, KIND_SETTING, PortError,
     WORKSPACE_FILE_EXTENSION, export_for_move, export_workspace, export_workspace_with, file_stats,
-    import_workspace,
+    import_workspace, preset_of,
 };
 
 use std::fs::OpenOptions;

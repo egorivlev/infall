@@ -3,6 +3,7 @@ import type { KeyboardEvent } from 'react'
 import { keyboardTaken, returnFocus } from './focus'
 import { typedIn } from './typedIn'
 import { UNSENT_MESSAGE, offerIfGone, offerUnsent } from './useBoardActions'
+import { useUnsent } from '../unsent'
 
 type Props = {
   initial: string
@@ -61,6 +62,15 @@ export function InlineText({ initial, draft, confirm, label, placeholder, classN
     if (!commit && start.restored && text !== initial) offerUnsent(typed, () => UNSENT_MESSAGE)
     onDone()
   }
+  useUnsent({
+    words: () => {
+      const typed = ref.current?.value
+      if (typed === undefined || finished.current || typed.trim() === initial) return null
+      return start.restored || typedIn(typed, start.initial) ? typed : null
+    },
+    send: () => finish(true),
+    failed: () => start.restored,
+  })
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     e.stopPropagation()

@@ -1,3 +1,4 @@
+import { createStore } from 'zustand/vanilla'
 import { sessionStore } from './session-store'
 
 export class ApiError extends Error {
@@ -35,7 +36,8 @@ export function errorFromBody(status: number, raw: string): ApiError {
   return errorFrom(status, parseJson(raw))
 }
 
-function errorFrom(status: number, json: unknown): ApiError {
+/** The same for a body read already. */
+export function errorFrom(status: number, json: unknown): ApiError {
   if (status === 401 && sessionStore.getState().status !== 'signed_out') {
     sessionStore.setState({ status: 'signed_out' }, true)
   }
@@ -85,6 +87,7 @@ export const movedRefusals = {
 
 /** Browsers refuse a `keepalive` request when the bodies of all of them together pass 64 KiB. */
 const KEEPALIVE_MAX = 60 * 1024
+const bytes = (text: string) => new TextEncoder().encode(text).length
 let leaving = false
 
 /**
@@ -100,7 +103,23 @@ export function whileLeaving<T>(send: () => T): T {
   }
 }
 
+/** Whether a Change that sets one text to `text` is small enough for that. The Change around the words takes less than 1 KiB. */
+export const fitsWhileLeaving = (text: string): boolean => bytes(JSON.stringify(text)) <= KEEPALIVE_MAX - 1024
+
+// ---- requests that change something, until they are answered ----
+
+/** These are sent with POST and only ask. */
+const ONLY_ASKS = ['/api/sources/lookup', '/api/sources/fetch-pdf']
+/** How many of the others are under way (internal: `ui/unsent.ts` waits for them before the desktop app closes the window). */
+export const writesUnderWay = createStore<number>(() => 0)
+
 export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  if (method === 'GET' || ONLY_ASKS.includes(path)) return send(method, path, body)
+  writesUnderWay.setState((n) => n + 1)
+  return send<T>(method, path, body).finally(() => writesUnderWay.setState((n) => n - 1))
+}
+
+async function send<T>(method: string, path: string, body: unknown): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (method !== 'GET' && method !== 'HEAD') headers['X-Infall-Request'] = '1'
   let payload: string | undefined
@@ -108,7 +127,7 @@ export async function request<T>(method: string, path: string, body?: unknown): 
     headers['Content-Type'] = 'application/json'
     payload = JSON.stringify(body)
   }
-  const keepalive = leaving && new TextEncoder().encode(payload ?? '').length <= KEEPALIVE_MAX
+  const keepalive = leaving && bytes(payload ?? '') <= KEEPALIVE_MAX
   let raw = ''
   let res: Response
   try {

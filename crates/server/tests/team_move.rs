@@ -294,6 +294,15 @@ async fn a_local_workspace_file_comes_into_an_empty_team_workspace_as_the_admins
         .get(&format!("/api/branches/{team_main}/board"), Some(&admin))
         .await
         .body;
+    // The Board names the Change that was the last one on the laptop.
+    let changes = app
+        .get(&format!("/api/branches/{team_main}/changes"), Some(&admin))
+        .await
+        .body;
+    let last = changes["changes"].as_array().unwrap().last().unwrap()["id"].clone();
+    assert!(last.is_string());
+    assert_eq!(board["last"], last);
+    assert!(local_history.contains(last.as_str().unwrap()));
     let pins: Vec<&Value> = board["entities"]
         .as_object()
         .unwrap()

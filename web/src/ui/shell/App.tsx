@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { session, useSession, useWorkspace } from '../../lib'
 import type { Role } from '../../lib'
+import { sidebarState } from '../ai/state'
 import { toasts } from '../board/toastStore'
 import { desktopSwitchWorkspace } from '../bridge'
 import { useAppliedPrefs } from '../settings/apply'
@@ -40,8 +41,10 @@ export function App() {
   // Toasts can hold words a Member typed: before anything is painted, drop those that are not this Member's to see.
   const memberId = state.status === 'signed_in' ? state.member.id : null
   useLayoutEffect(() => {
-    if (memberId !== null) toasts.signedIn(memberId)
-    else if (state.status === 'signed_out' && signingOut()) toasts.signedOut()
+    const another = memberId !== null && toasts.signedIn(memberId)
+    const out = state.status === 'signed_out' && signingOut()
+    if (out) toasts.signedOut()
+    if (another || out) sidebarState.reset() // the message being written to the AI
   }, [memberId, state.status])
   useEffect(() => {
     if (state.status === 'signed_in') clearSigningOut()

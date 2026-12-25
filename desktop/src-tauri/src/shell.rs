@@ -36,9 +36,13 @@ use crate::chrome;
 use crate::datadir;
 use crate::files;
 use crate::folder_lock::{self, FolderLock};
-use crate::moving;
+use crate::leaving::{self, Attempt, Leaving, Way};
+use crate::moving::{self, Errand, NOTHING_TO_HAND_OVER};
 use crate::portable::{self, MAX_SAVE_BYTES, WORKSPACE_EXTENSION};
+#[cfg(any(target_os = "macos", infall_updater))]
+use crate::question;
 use crate::rename;
+use crate::sending::{self, Answer, NoAnswer, Sender, Sending};
 use crate::server_version::{self, Standing};
 use crate::transfer::{self, Upload};
 use crate::update;
@@ -47,7 +51,6 @@ use crate::workspaces::{self, Entry, FilesSummary, Kind, Registry};
 
 const SWITCH_WORKSPACE: &str = "switch-workspace";
 const RUNNER_SETTINGS: &str = "runner-settings";
-#[cfg(target_os = "linux")]
 const QUIT: &str = "quit";
 #[cfg(infall_updater)]
 const CHECK_UPDATES: &str = "check-updates";
@@ -148,6 +151,8 @@ struct AppState {
     /// The Workspace the main window shows (see `open_main`).
     open: Mutex<Option<OpenWorkspace>>,
     main_windows: AtomicU64,
+    /// The attempt to leave the open Workspace, if one is on (`may_leave`).
+    leaving: Leaving,
     /// Held while a Workspace is being opened: one at a time.
     opening: tauri::async_runtime::Mutex<()>,
     embedded: Mutex<Embedded>,
@@ -160,6 +165,9 @@ struct AppState {
     /// The file the main window's page is sending for `saveBinaryFile` or `openExternally`,
     /// until it is saved or opened. One at a time; forgotten when the page goes away.
     upload: Mutex<Option<Upload>>,
+    /// The Workspace file of a move that is being sent (`sendMove`): one at a time. Stopped
+    /// when the page goes away, unless the whole file has gone.
+    sender: Sender,
     /// The folders the main window's page picked (`pickFolder`); forgotten when it goes away.
     folders: Mutex<files::Folders>,
     /// The AI sidebar's Conversations' files and folders (desktop.md, M21); forgotten, and
@@ -218,12 +226,14 @@ impl AppState {
             runner_settings: Arc::default(),
             open: Mutex::new(None),
             main_windows: AtomicU64::new(0),
+            leaving: Leaving::default(),
             opening: tauri::async_runtime::Mutex::new(()),
             embedded: Mutex::default(),
             notice: Mutex::new(None),
             backups: Mutex::default(),
             dialog: AtomicBool::new(false),
             upload: Mutex::new(None),
+            sender: Sender::default(),
             folders: Mutex::default(),
             // Deletes what an earlier run of the app left there.
             conversations: Mutex::new(Conversations::new(
@@ -279,7 +289,7 @@ fn runner(app: &AppHandle) -> RunnerState {
 /// The list of Workspaces. Managed on its own for the same reason; the lock keeps two
 /// changes to the file from overlapping.
 struct Workspaces {
-    registry: Mutex<Registry>,
+    registry: Arc<Mutex<Registry>>,
     data_dir: PathBuf,
     /// The app's cache folder: the PDFs handed to the system's viewer (`files`).
     cache_dir: PathBuf,
@@ -439,13 +449,19 @@ fn start(app: &mut tauri::App, lock: FolderLock) -> Result<(), Box<dyn std::erro
     // What a move cut short left behind, and moves no page took within a week.
     registry.sweep_moves();
     registry.prune_moves(now_ms() as i64);
+    registry.write_notes();
     app.manage(Workspaces {
-        registry: Mutex::new(registry),
+        registry: Arc::new(Mutex::new(registry)),
         data_dir: data,
         cache_dir: cache,
         web_dir: OnceLock::new(),
     });
     build_menu(&handle)?;
+    #[cfg(target_os = "macos")]
+    {
+        let app = handle.clone();
+        crate::quitting::asks_first(move || ends_at_once(&app));
+    }
     // Always the start screen, except just after the app started itself again to
     // open a Workspace: then that Workspace, without a second click.
     // A list that cannot be read is said by the start screen, which asks for it.
@@ -491,6 +507,7 @@ pub fn run() {
             claude_send,
             claude_cancel,
             switch_workspace,
+            leaving_said,
             save_file,
             print_page,
             undo_state,
@@ -498,6 +515,8 @@ pub fn run() {
             chrome_scale,
             move_handover,
             move_file_chunk,
+            move_send,
+            move_send_stop,
             move_done,
             save_binary_begin,
             save_binary_chunk,
@@ -527,7 +546,7 @@ pub fn run() {
         ])
         .setup(set_up)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            SWITCH_WORKSPACE => leave_workspace(app),
+            SWITCH_WORKSPACE => leave(app, Way::Switch, switch),
             RUNNER_SETTINGS => {
                 let _ = open_runner_settings(app);
             }
@@ -537,8 +556,7 @@ pub fn run() {
             BETA_UPDATES => updating::beta_toggled(app),
             UNDO => page_step(app, Step::Undo),
             REDO => page_step(app, Step::Redo),
-            #[cfg(target_os = "linux")]
-            QUIT => app.exit(0),
+            QUIT => quit(app),
             _ => {}
         })
         .build(context())
@@ -553,6 +571,8 @@ pub fn run() {
             let Some(state) = app.try_state::<AppState>() else {
                 return;
             };
+            // First: it is at once, and the list says what became of the move before the end.
+            state.sender.stop(None);
             state.begin_stop();
             let run = state.run.clone();
             run.cancel();
@@ -612,6 +632,13 @@ fn build_menu(app: &AppHandle) -> tauri::Result<()> {
     let switch = MenuItemBuilder::with_id(SWITCH_WORKSPACE, "Switch Workspace…").build(app)?;
     let runner_settings =
         MenuItemBuilder::with_id(RUNNER_SETTINGS, "Runner settings…").build(app)?;
+    let title = match cfg!(target_os = "macos") {
+        true => "Quit Infall",
+        false => "Quit",
+    };
+    let quit = MenuItemBuilder::with_id(QUIT, title)
+        .accelerator("CmdOrCtrl+Q")
+        .build(app)?;
     let app_menu = SubmenuBuilder::new(app, "Infall").about(None);
     #[cfg(infall_updater)]
     let app_menu = updating::menu_items(app, app_menu)?;
@@ -624,7 +651,9 @@ fn build_menu(app: &AppHandle) -> tauri::Result<()> {
         .hide_others()
         .show_all()
         .separator()
-        .quit()
+        // Not the system's own item, which ends the app at once: the page may have something
+        // typed in it.
+        .item(&quit)
         .build()?;
     // Without an Edit menu, copy and paste shortcuts do nothing on macOS. Undo and Redo: see
     // `EditMenu`.
@@ -712,6 +741,9 @@ fn open_main(app: &AppHandle, entry: &Entry, origin: &str, start: &str) -> tauri
                     .permission("allow-runner-start")
                     .permission("allow-runner-cancel")
                     .permission("allow-switch-workspace")
+                    // Whether something typed would be lost, when the app asks before it leaves
+                    // the Workspace. It counts only then.
+                    .permission("allow-leaving-said")
                     // Saving an export where the Member chooses, in the system's dialog, and
                     // printing the page (macOS; see `bridge::OWN_PRINT`).
                     .permission("allow-save-file")
@@ -725,10 +757,13 @@ fn open_main(app: &AppHandle, entry: &Entry, origin: &str, start: &str) -> tauri
                     // with the row they sit in, within the setting's range; nothing else.
                     .permission("allow-chrome-scale")
                     // Moving a Local Workspace onto this server: what is being moved, its
-                    // file, and that the server has it (M18). Each answers only the page of
-                    // a server a move is pending to.
+                    // file (given to the page, or sent by the app to this server alone), and
+                    // that the server has it (M18). Each answers only the page of a server a
+                    // move is pending to.
                     .permission("allow-move-handover")
                     .permission("allow-move-file-chunk")
+                    .permission("allow-move-send")
+                    .permission("allow-move-send-stop")
                     .permission("allow-move-done")
                     // Saving a file the page made (an image, a Workspace file) where the
                     // Member chooses (M18).
@@ -769,6 +804,8 @@ fn open_main(app: &AppHandle, entry: &Entry, origin: &str, start: &str) -> tauri
         &state.bridge_key,
     );
     let nav_origin = origin.to_owned();
+    let page_origin = origin.to_owned();
+    state.leaving.opens();
     let new_window_app = app.clone();
     let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::External(start))
         .title(crate::chrome::MAIN_TITLE)
@@ -788,13 +825,23 @@ fn open_main(app: &AppHandle, entry: &Entry, origin: &str, start: &str) -> tauri
             open_externally(&new_window_app, &url, true);
             NewWindowResponse::Deny
         })
-        .on_page_load(|window, payload| {
+        .on_page_load(move |window, payload| {
+            if payload.event() == PageLoadEvent::Finished {
+                let leaving = &window.state::<AppState>().leaving;
+                if payload.url().as_str() == EMPTY_PAGE {
+                    leaving.gone();
+                } else if address::same_origin(payload.url(), &page_origin) {
+                    leaving.loaded();
+                }
+            }
             // A page that is going away cannot receive the rest of its run, and a Run it
             // asked for must not go on (or wait for approval) behind its back.
             if payload.event() == PageLoadEvent::Started {
                 // And a file it was sending will never be finished; the folders it picked are
                 // not the next page's.
                 *window.state::<AppState>().upload.lock().unwrap() = None;
+                // Nor hear of the file the app sends for it.
+                window.state::<AppState>().sender.stop(None);
                 window.state::<AppState>().folders.lock().unwrap().clear();
                 // Nor are its Conversations' files, folders and marks (M21): the next page
                 // starts with none, and the files are deleted.
@@ -877,14 +924,17 @@ fn open_main(app: &AppHandle, entry: &Entry, origin: &str, start: &str) -> tauri
         if matches!(event, WindowEvent::Resized(_)) {
             tell_fullscreen(&closed_app);
         }
-        if matches!(
-            event,
-            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
-        ) {
-            run.cancel();
-            runs.cancel_all();
+        // Nothing is ended yet: the person may stay.
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            leave(&closed_app, Way::Window, |app, attempt| {
+                let_go(app, attempt);
+            });
         }
         if matches!(event, WindowEvent::Destroyed) {
+            run.cancel();
+            runs.cancel_all();
+            closed_app.state::<AppState>().sender.stop(None);
             EditMenu::page_said(&closed_app, UndoSteps::default());
             *closed_app.state::<AppState>().upload.lock().unwrap() = None;
             *closed_app.state::<AppState>().fullscreen.lock().unwrap() = None;
@@ -1019,20 +1069,195 @@ fn open_externally(app: &AppHandle, url: &Url, throttle: bool) {
     let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
 }
 
-/// "Switch Workspace…" (and `infallDesktop.switchWorkspace`): stops what is running, closes
-/// the main window, shows the start screen.
-fn leave_workspace(app: &AppHandle) {
+// ---- leaving a Workspace (docs/specs/desktop.md, "Leaving with something typed") ---------
+//
+// Every way out of the open Workspace comes through `may_leave`: closing its window, quitting,
+// "Switch Workspace…" (and `infallDesktop.switchWorkspace`), "Restart to update". Only then is
+// anything ended: a person who stays has everything as it was, a Run that goes on included.
+
+/// What the main window shows before it is closed, so that the old page ends in order, with the
+/// events a page gets before it goes, and its connection with it. wry holds on to a closed web
+/// view, and then it is up to the system whether the page in it runs on.
+const EMPTY_PAGE: &str = "about:blank";
+
+/// Whether the open Workspace may be left: asks its page, which finishes what leaving saves, and
+/// the person when something typed would be lost. `None` when they stay, and when an attempt is
+/// on already, which decides. Keep what it returns until the Workspace is left. Blocking, so
+/// never on the main thread.
+fn may_leave(app: &AppHandle, way: Way) -> Option<Attempt> {
+    let state = app.state::<AppState>();
+    let Some(attempt) = state.leaving.begin() else {
+        // The question may be behind something, or its window minimised.
+        if state.leaving.is_asking() {
+            bring_forward(app);
+        }
+        return None;
+    };
+    let ask = |ticket| {
+        let origin = state.granted.lock().unwrap().clone();
+        let Some((main, origin)) = app.get_webview_window(MAIN_WINDOW).zip(origin) else {
+            return false;
+        };
+        // Any other page (none yet, or the web view's own about an error) has nothing typed.
+        let ours = main
+            .url()
+            .is_ok_and(|url| address::same_origin(&url, &origin));
+        ours && main.eval(leaving::page_script(ticket)).is_ok()
+    };
+    let person = |unsaved| goes_on(app, leaving::question(way, unsaved));
+    let left = attempt.may_leave(leaving::ANSWER, ask, person);
+    left.then_some(attempt)
+}
+
+/// Asks the person, over the main window and in front of everything; `Some(false)` when they
+/// stay, `None` when the system closed the question before they answered (macOS, when something
+/// asks the app to quit). When it cannot be asked, the app closes all the same.
+fn goes_on(app: &AppHandle, question: leaving::Question) -> Option<bool> {
+    bring_forward(app);
+    let goes = asks(app, question);
+    if goes != Some(true) {
+        // A Run that waits for approval still does.
+        approvals_on_top(app, true);
+    }
+    goes
+}
+
+/// On macOS the first button is the one Return presses, and rfd says which it was.
+#[cfg(target_os = "macos")]
+fn asks(app: &AppHandle, ask: leaving::Question) -> Option<bool> {
+    let buttons = rfd::MessageButtons::OkCancelCustom(ask.stay.into(), ask.go.clone());
+    let (answer, person) = std::sync::mpsc::channel();
+    say(app, ask.title, ask.text, buttons, move |said| {
+        let _ = answer.send(question::was_answered(&said).then(|| question::goes(&ask.go, &said)));
+    });
+    person.recv().unwrap_or(Some(true))
+}
+
+/// On Linux rfd does not say it (see `question`): a dialog of the app's own.
+#[cfg(target_os = "linux")]
+fn asks(app: &AppHandle, ask: leaving::Question) -> Option<bool> {
+    let (answer, person) = std::sync::mpsc::channel();
+    let over = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let main = over.get_webview_window(MAIN_WINDOW);
+        let window = main.and_then(|main| main.gtk_window().ok());
+        crate::quitting::asks(window.as_ref(), &ask, answer);
+    });
+    Some(person.recv().unwrap_or(true))
+}
+
+/// On Windows rfd's buttons are "OK" and "Cancel", and Enter would press the first.
+#[cfg(windows)]
+fn asks(app: &AppHandle, ask: leaving::Question) -> Option<bool> {
+    let window = app.get_webview_window(MAIN_WINDOW);
+    let window = window.and_then(|main| main.hwnd().ok());
+    let window = window.map_or(0, |window| window.0 as isize);
+    let text = ask.ok_or_cancel();
+    Some(crate::quitting::asks(window, &ask.title, &text))
+}
+
+/// Brings the main window, and the question over it if one is open, to the front: from behind
+/// other apps and the app's own approval windows, hidden or minimised.
+fn bring_forward(app: &AppHandle) {
+    approvals_on_top(app, false);
+    let front = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(main) = front.get_webview_window(MAIN_WINDOW) else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        if let Ok(window) = main.ns_window() {
+            crate::quitting::forward(window);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = main.unminimize();
+            let _ = main.show();
+            let _ = main.set_focus();
+        }
+        #[cfg(target_os = "linux")]
+        crate::quitting::forward();
+        #[cfg(windows)]
+        if let Ok(window) = main.hwnd() {
+            crate::quitting::forward(window.0 as isize);
+        }
+    });
+}
+
+/// Whether the approval windows stay in front of everything, as they are made to.
+fn approvals_on_top(app: &AppHandle, on_top: bool) {
+    for (label, window) in app.webview_windows() {
+        if label.starts_with(bridge::APPROVAL_PREFIX) {
+            let _ = window.set_always_on_top(on_top);
+        }
+    }
+}
+
+/// Leaves the open Workspace by `way`, and does `then` unless the person stays: on a thread of
+/// its own, since the page and the person take their time.
+fn leave(app: &AppHandle, way: Way, then: impl FnOnce(&AppHandle, Attempt) + Send + 'static) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if let Some(attempt) = may_leave(&app, way) {
+            then(&app, attempt);
+        }
+    });
+}
+
+/// Closes the main window. Its page goes first, then its Workspace's server stops; both while
+/// the window is still there, so that no other Workspace can have been opened by then.
+fn let_go(app: &AppHandle, attempt: Attempt) {
+    let Some(main) = app.get_webview_window(MAIN_WINDOW) else {
+        return;
+    };
+    let _ = main.eval(leaving::GO_SCRIPT);
+    let empty = Url::parse(EMPTY_PAGE).expect("a URL");
+    if main.navigate(empty).is_ok() {
+        attempt.until_gone(leaving::GONE);
+    }
+    let state = app.state::<AppState>();
+    *state.open.lock().unwrap() = None;
+    state.begin_stop();
+    let _ = main.destroy();
+    // `open_workspace` waits for as long as the attempt is on.
+    let until = Instant::now() + leaving::GONE;
+    while app.get_webview_window(MAIN_WINDOW).is_some() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// "Switch Workspace…", once the Workspace may be left: shows the start screen, stops what is
+/// running, closes the main window.
+fn switch(app: &AppHandle, attempt: Attempt) {
     if open_setup(app, None).is_err() {
         return;
     }
     let state = app.state::<AppState>();
     state.run.cancel();
+    state.sender.stop(None);
     runner(app).cancel_all();
-    *state.open.lock().unwrap() = None;
-    state.begin_stop();
-    if let Some(main) = app.get_webview_window(MAIN_WINDOW) {
-        let _ = main.close();
+    let_go(app, attempt);
+}
+
+/// Quits, once the open Workspace may be left. At once when none is open.
+fn quit(app: &AppHandle) {
+    leave(app, Way::Quit, |app, attempt| {
+        app.exit(0);
+        // The app is ending: nothing asks any more.
+        std::mem::forget(attempt);
+    });
+}
+
+/// macOS asks whether the app may end, for the Dock's "Quit" and others that do not come
+/// through the menu. With a Workspace open the answer is "not now", and the app quits as from
+/// the menu.
+#[cfg(target_os = "macos")]
+fn ends_at_once(app: &AppHandle) -> bool {
+    let open = app.get_webview_window(MAIN_WINDOW).is_some();
+    if open {
+        quit(app);
     }
+    !open
 }
 
 // ---- opening a Workspace -----------------------------------------------------------------
@@ -1045,9 +1270,14 @@ async fn open_workspace(app: &AppHandle, entry: Entry) -> Result<(), String> {
         .opening
         .try_lock()
         .map_err(|_| "Another workspace is being opened.".to_owned())?;
-    // One Workspace at a time.
-    if app.get_webview_window(MAIN_WINDOW).is_some() {
-        return Err("Close the open workspace first.".to_owned());
+    // One Workspace at a time. The one that was just left may take a moment to go, when its
+    // page hangs.
+    let until = Instant::now() + 3 * leaving::GONE;
+    while app.get_webview_window(MAIN_WINDOW).is_some() {
+        if !state.leaving.is_on() || Instant::now() >= until {
+            return Err("Close the open workspace first.".to_owned());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     state.stopped().await;
     // As it is now: it may have been moved, or sent to a Team server, since it was listed.
@@ -1380,7 +1610,9 @@ fn start_view(
             let mut listed = entry.listed();
             if entry.kind == Kind::Local {
                 listed.files = stored_files(&registry.db_path(&entry.id));
-                listed.move_waiting = registry.move_waiting(&entry.id)?;
+                let pending = registry.move_of(&entry.id)?;
+                listed.move_sent = pending.as_ref().is_some_and(|m| m.sent);
+                listed.move_waiting = pending.map(|m| m.origin);
             }
             Ok(listed)
         })
@@ -1502,8 +1734,9 @@ async fn workspace_remove(
     state.stopped().await;
     // Its backup, if one is being made, is finished first: then everything goes.
     backup_done(&state, &id).await;
-    let registry = workspaces(&app);
-    let registry = registry.registry.lock().unwrap();
+    let registry = &workspaces(&app).registry;
+    moving::forget(registry, &state.sender, &id)?;
+    let registry = registry.lock().unwrap();
     let entry = registry.get(&id)?;
     registry.remove(&id)?;
     drop(registry);
@@ -1638,9 +1871,9 @@ fn workspace_reveal(webview: Webview, app: AppHandle, id: String) -> Result<(), 
 /// Moves a Local Workspace onto a Team server (docs/specs/team-move.md, decision 4 and
 /// Contract C): checks the address as `workspace_connect` does, writes a Workspace file of
 /// it into the app's own private folder, remembers the pending move, remembers the Team
-/// Workspace and opens it. The server's page then takes the file through the bridge
-/// (`moveHandover`, `moveFile`, `moveDone`); until it says it has it, nothing about the Local
-/// Workspace changes.
+/// Workspace and opens it. The server's page then has the file sent, or takes it, through the
+/// bridge (`moveHandover`, `sendMove` or `moveFile`, `moveDone`); until it says the server has
+/// it, nothing about the Local Workspace changes.
 #[tauri::command]
 async fn workspace_move(
     webview: Webview,
@@ -1670,7 +1903,7 @@ async fn workspace_move(
         .unwrap()
         .not_sent(&id, Some(&origin))?;
     let checked = origin.clone();
-    tauri::async_runtime::spawn_blocking(move || address::check_health(&checked))
+    let health = tauri::async_runtime::spawn_blocking(move || address::check_health(&checked))
         .await
         .map_err(|_| "The address could not be checked. Try again.".to_owned())??;
 
@@ -1682,8 +1915,10 @@ async fn workspace_move(
         .remember_team(&origin)?;
     let made = {
         let (app, id) = (app.clone(), id.clone());
+        let host = workspaces::host_name(&origin);
         tauri::async_runtime::spawn_blocking(move || {
-            moving::make(&workspaces(&app).registry, &id, export_for_move)
+            let takes = |bytes| server_version::takes(bytes, &host, health.version.as_ref());
+            moving::make(&workspaces(&app).registry, &id, takes, export_for_move)
         })
         .await
         .map_err(|_| NOT_COPIED.to_owned())??
@@ -1706,13 +1941,14 @@ async fn workspace_move(
 /// Contract C's `workspace_move_cancel`: the move of a Local Workspace that is waiting for a
 /// Team server is forgotten with its file, and the Workspace stays as it is.
 #[tauri::command]
-fn workspace_move_cancel(webview: Webview, app: AppHandle, id: String) -> Result<(), String> {
+fn workspace_move_cancel(
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
     check_setup_caller(&webview)?;
-    workspaces(&app)
-        .registry
-        .lock()
-        .unwrap()
-        .cancel_move_of(&id)
+    moving::cancel(&workspaces(&app).registry, &state.sender, &id)
 }
 
 // ---- commands behind `window.infallDesktop` ----------------------------------------------
@@ -1739,7 +1975,23 @@ async fn switch_workspace(
     key: String,
 ) -> Result<(), String> {
     check_bridge_caller(&webview, &state, &key)?;
-    leave_workspace(&app);
+    // Waited for elsewhere: the page that asked has to answer meanwhile.
+    leave(&app, Way::Switch, switch);
+    Ok(())
+}
+
+/// The page's answer when it was asked before the Workspace is left (`may_leave`), through the
+/// bridge script: whether something typed would be lost, `null` from a page that cannot say.
+#[tauri::command]
+fn leaving_said(
+    webview: Webview,
+    state: State<'_, AppState>,
+    key: String,
+    ticket: u64,
+    lost: Option<bool>,
+) -> Result<(), String> {
+    check_bridge_caller(&webview, &state, &key)?;
+    state.leaving.said(ticket, lost);
     Ok(())
 }
 
@@ -1907,8 +2159,6 @@ async fn move_handover(
     .map_err(|_| NOT_COPIED.to_owned())?
 }
 
-const NOTHING_TO_HAND_OVER: &str = "There is no workspace from this computer to bring in.";
-
 /// A piece of the pending move's Workspace file (see `transfer`): the bridge script calls
 /// it until it has the whole file.
 #[tauri::command]
@@ -1931,6 +2181,60 @@ async fn move_file_chunk(
     .map_err(|_| "The Workspace file could not be read. Try again.".to_owned())?
 }
 
+/// Sends the pending move's Workspace file to this server from disk, with the import ticket the
+/// page got from it, and answers with what the server said (`sending`). `id` is the page's
+/// name for it, for `move_send_stop`. The file goes to the origin of the page that asked, and
+/// nowhere else.
+#[tauri::command]
+async fn move_send(
+    webview: Webview,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    key: String,
+    id: String,
+    ticket: String,
+    on_progress: Channel<(u64, u64)>,
+) -> Result<Answer, NoAnswer> {
+    let origin = check_bridge_caller(&webview, &state, &key).map_err(NoAnswer::not_sent)?;
+    let ticket = sending::ticket(ticket)?;
+    // From here on it can be stopped, also while the file is made again.
+    let sending = Sending::new(id);
+    let slot = state.sender.begin(&origin, &sending)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _slot = slot;
+        let registry = workspaces(&app).registry.clone();
+        let errand = Errand {
+            origin,
+            ticket,
+            progress: Box::new(move |sent, of| {
+                let _ = on_progress.send((sent, of));
+            }),
+        };
+        let now = now_ms() as i64;
+        let limits = &sending::LIMITS;
+        let sent = moving::send(&registry, &sending, errand, limits, now, export_for_move);
+        // The page may be gone, and the start screen in its place.
+        if let Some(setup) = app.get_webview_window(SETUP_WINDOW) {
+            let _ = setup.eval("window.dispatchEvent(new Event('infall-moves'))");
+        }
+        sent
+    })
+    .await
+    .unwrap_or_else(|_| Err(NoAnswer::not_known()))
+}
+
+/// Stops the sending `id`, unless the whole file has gone. Whether it was in time.
+#[tauri::command]
+async fn move_send_stop(
+    webview: Webview,
+    state: State<'_, AppState>,
+    key: String,
+    id: String,
+) -> Result<bool, String> {
+    check_bridge_caller(&webview, &state, &key)?;
+    Ok(state.sender.stop(Some(&id)))
+}
+
 /// The page says whether this server took the Workspace. `ok`: the Local Workspace is marked
 /// as moved here (it opens read-only from now on) and its file is deleted (`cancel` is not
 /// looked at). Not `ok`: the move stays, so the Admin can try again; with `cancel` (the server
@@ -1946,9 +2250,9 @@ fn move_done(
     cancel: Option<bool>,
 ) -> Result<(), String> {
     let origin = check_bridge_caller(&webview, &state, &key)?;
-    let ws = workspaces(&app);
-    let registry = ws.registry.lock().unwrap();
-    match registry.move_done(&origin, ok, cancel == Some(true), now_ms() as i64)? {
+    let registry = &workspaces(&app).registry;
+    let (cancel, now) = (cancel == Some(true), now_ms() as i64);
+    match moving::done(registry, &state.sender, &origin, ok, cancel, now)? {
         true => Ok(()),
         false => Err(NOTHING_TO_HAND_OVER.to_owned()),
     }
@@ -2332,7 +2636,7 @@ fn ai_forget(
 /// A message of the system's, over the window in front; `then` hears the answer.
 fn say(
     app: &AppHandle,
-    title: &'static str,
+    title: impl Into<String> + Send + 'static,
     text: String,
     buttons: rfd::MessageButtons,
     then: impl FnOnce(rfd::MessageDialogResult) + Send + 'static,
@@ -2351,6 +2655,10 @@ fn say(
             dialog = dialog.set_parent(window);
         }
         let shown = dialog.show();
+        #[cfg(target_os = "macos")]
+        if let Some(Ok(window)) = parent.map(|window| window.ns_window()) {
+            crate::quitting::question_lets_end(window);
+        }
         std::thread::spawn(move || then(tauri::async_runtime::block_on(shown)));
     });
 }

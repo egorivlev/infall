@@ -2199,7 +2199,9 @@ version = "0.9.3"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
+ "gtk",
  "infall-claude-driver",
+ "infall-proc",
  "infall-runner",
  "infall-server",
  "rfd",

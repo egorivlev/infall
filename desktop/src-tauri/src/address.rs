@@ -106,6 +106,16 @@ pub struct Health {
     pub version: Option<semver::Version>,
 }
 
+/// How the app itself talks to a server: its health check, and sending it the file of a move
+/// (`sending`). Whom it trusts and which proxy it goes through are the same for both, so a
+/// server whose check passed can be sent to. Redirects are not followed, and an answer is an
+/// answer whatever its status.
+pub fn client() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+}
+
 /// `GET <origin>/api/health` must answer `{ "ok": true }` (and may name its `version`).
 /// Redirects are not followed.
 pub fn check_health(origin: &str) -> Result<Health, String> {
@@ -114,12 +124,7 @@ pub fn check_health(origin: &str) -> Result<Health, String> {
 
 fn check_health_within(origin: &str, timeout: Duration) -> Result<Health, String> {
     const NOT_INFALL: &str = "That address answered, but not as an Infall server.";
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let agent: ureq::Agent = client().timeout_global(Some(timeout)).build().into();
     let mut response = agent
         .get(format!("{origin}/api/health"))
         .call()

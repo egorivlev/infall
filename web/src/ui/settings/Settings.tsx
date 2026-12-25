@@ -1,10 +1,12 @@
 // Settings (route /settings/<section>): a list of sections on the left, the chosen section's controls on the right.
 // Every change applies at once. Appearance and Board are this device's (prefs.ts); AI access is the server's.
-import { useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import type { FormEvent, RefObject } from 'react'
-import { runs, session, useRuns, useWorkspace, workspace } from '../../lib'
+import { runs, useRuns, useWorkspace, workspace } from '../../lib'
 import type { Member } from '../../lib'
+import { isMac, undoKeys } from '../board/undoActions'
 import { desktopSwitchWorkspace } from '../bridge'
+import { ConfirmRow } from '../kit'
 import { saveBytesFile } from '../page/files'
 import { describeError, errorStatus, serverSentence } from '../shell/errorMessages'
 import { Field } from '../shell/Field'
@@ -12,7 +14,7 @@ import { Link } from '../shell/Link'
 import { movedWords } from '../shell/moved'
 import { SETTINGS_KEYS, settingsPath } from '../shell/router'
 import type { SettingsSection } from '../shell/router'
-import { clearSigningOut, noteSigningOut } from '../shell/sessionEnd'
+import { SIGN_OUT_LOSES, useSignOut } from '../shell/useSignOut'
 import { handsOn, startTour, tourBlock, tutorialHoldsTour, TUTORIAL_PRESET, useHandsOn } from '../tutorial'
 import { AiAccess } from './AiAccess'
 import { ScalePic, ScaleSelect, SectionHead, Segmented, SettingRow } from './controls'
@@ -183,7 +185,52 @@ function BoardSection({ headingRef }: HeadingProps) {
         <p className="q-hint">These keys work on the Board whenever you are not typing in a field.</p>
         </div>
       </div>
+      <BoardKeys />
     </section>
+  )
+}
+
+/** Every other key of the Board (ui/DESIGN.md, "Board", Keyboard; ui/board/index.tsx). */
+function BoardKeys() {
+  const mac = isMac()
+  const alt = mac ? 'Option' : 'Alt'
+  const keys: [keys: string[], does: string][] = [
+    [['Tab'], 'The next Card; with Shift the one before'],
+    [['Space'], 'Select it and keep it while Tab moves on; again to let it go'],
+    [['F'], 'From a Card to its Frame, from a Frame to its first Card'],
+    [['Enter'], 'Edit the title'],
+    [['O'], 'Open the Card’s Page'],
+    [['I'], 'Into the Card’s panel; Esc comes back'],
+    [['Arrows'], 'Move what is selected by 8; with Shift by 24'],
+    [[alt, 'Arrows'], 'Move a Frame’s right and bottom edges by 24; with Shift by 8'],
+    [['Delete'], 'Delete what is selected'],
+    [[mac ? '⌘A' : 'Ctrl+A'], 'Select all Cards'],
+    [[undoKeys('undo')], 'Undo'],
+    [[undoKeys('redo')], 'Redo'],
+    [['Esc'], 'Select nothing'],
+  ]
+  return (
+    <div className="q-card" role="group" aria-labelledby="q-set-keys-h">
+      <h2 className="q-subtitle" id="q-set-keys-h">
+        Keys on the Board
+      </h2>
+      <dl className="q-set-keys q-set-keys--list">
+        {keys.map(([names, does]) => (
+          <div key={does}>
+            <dt>
+              {names.map((name, i) => (
+                <Fragment key={name}>
+                  {i > 0 && ' + '}
+                  <kbd>{name}</kbd>
+                </Fragment>
+              ))}
+            </dt>
+            <dd>{does}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="q-hint">These keys work while the keyboard is on the Board itself or on a Card or Frame, not on a button or in a field.</p>
+    </div>
   )
 }
 
@@ -279,22 +326,7 @@ function WorkspaceSection({ member, headingRef }: { member: Member } & HeadingPr
   const ws = useWorkspace()
   const local = ws.kind === 'local'
   const switchWorkspace = desktopSwitchWorkspace()
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
-
-  async function signOut() {
-    if (busy) return
-    setBusy(true)
-    setError('')
-    noteSigningOut()
-    try {
-      await session.logout()
-    } catch (e) {
-      clearSigningOut()
-      setError(describeError(e))
-      setBusy(false)
-    }
-  }
+  const { buttonRef: signOutRef, ...out } = useSignOut()
 
   return (
     <section className="q-settings__inner q-set-section">
@@ -325,16 +357,29 @@ function WorkspaceSection({ member, headingRef }: { member: Member } & HeadingPr
               Switch workspace…
             </button>
           )}
-          {!local && (
-            <button type="button" className="q-btn q-btn--md q-btn--soft" aria-disabled={busy} onClick={signOut}>
-              {busy ? 'Signing out…' : 'Sign out'}
+          {!local && !out.asking && (
+            <button ref={signOutRef} type="button" className="q-btn q-btn--md q-btn--soft" aria-disabled={out.busy} onClick={out.signOut}>
+              {out.busy ? 'Signing out…' : 'Sign out'}
             </button>
           )}
         </div>
+        {out.asking && (
+          <ConfirmRow
+            question="Sign out?"
+            detail={SIGN_OUT_LOSES}
+            keepLabel="Stay"
+            confirmLabel="Sign out"
+            busyLabel="Signing out…"
+            busy={out.busy}
+            error={out.error}
+            onConfirm={out.signOutAnyway}
+            onKeep={out.stay}
+          />
+        )}
         {local && !switchWorkspace && <p className="q-hint">Other Workspaces open from the start screen of the Infall app.</p>}
-        {error && (
+        {out.error && !out.asking && (
           <p className="q-error" role="alert">
-            {error}
+            {out.error}
           </p>
         )}
       </div>
@@ -370,7 +415,8 @@ function ExportWorkspace() {
         Workspace file
       </h2>
       <p className="q-hint">
-        One file with every Branch, the history, Checkpoints, To-dos and Comments. Members come as names only: no emails, passwords, invites, access tokens or AI keys. It can go onto
+        One file with every Branch and its history, Checkpoints, To-dos, Comments, Suggestions and the PDFs of Sources. Members come as names only: no emails, passwords, invites, access
+        tokens or AI keys. Guests are left out, and so are Suggestions that only another Member can see. It can go onto
         another empty Team server, or open in the desktop app as a Local Workspace.
       </p>
       <div className="q-set-actions q-set-actions--line">
@@ -459,6 +505,22 @@ const SOFTWARE = [
   { name: 'PDF.js image decoders (OpenJPEG, PDFium JBIG2)', note: 'BSD licences', file: '/licenses/LICENSE-pdf.js-decoders.txt' },
 ]
 
+/** The server's version. Its row is there from the start: one that came later would move the buttons under it. */
+function ServerVersion() {
+  const [text, setText] = useState<{ version: string } | { words: string }>({ words: '…' })
+  useEffect(() => {
+    let stale = false
+    workspace.serverVersion().then(
+      (version) => !stale && setText(version ? { version } : { words: 'Does not say its version' }),
+      () => !stale && setText({ words: 'Could not be asked for its version' }),
+    )
+    return () => {
+      stale = true
+    }
+  }, [])
+  return 'version' in text ? <span className="q-mono">{text.version}</span> : <>{text.words}</>
+}
+
 function About({ member, headingRef }: { member: Member } & HeadingProps) {
   const ws = useWorkspace()
   const tutorialWorkspace = ws.kind === 'local' && ws.preset === TUTORIAL_PRESET
@@ -475,6 +537,15 @@ function About({ member, headingRef }: { member: Member } & HeadingProps) {
             <dt>Infall</dt>
             <dd>{version ? <>Desktop app <span className="q-mono">{version}</span></> : 'In a browser'}</dd>
           </div>
+          {/* A Local Workspace's server is the desktop app itself. */}
+          {ws.kind !== 'local' && (
+            <div>
+              <dt>Server</dt>
+              <dd>
+                <ServerVersion />
+              </dd>
+            </div>
+          )}
         </dl>
         <div className="q-set-actions">
           {tutorialWorkspace && (

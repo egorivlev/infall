@@ -19,6 +19,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use infall_core::{BranchId, MemberId};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::{LOCAL_EMAIL, PRESET_SETTING, Preset, TUTORIAL_SETTING};
@@ -180,6 +181,79 @@ pub fn file_stats(db: &Path) -> Result<FileStats, PortError> {
         count: count.max(0) as u64,
         bytes: bytes.max(0) as u64,
     })
+}
+
+/// The Preset the Local Workspace in the database at `db` was created from, for a start
+/// screen that has lost its list. `None` when there is no such database, when it cannot be
+/// read, and when it names no Preset or one this build does not know.
+///
+/// Only that is read: the database is not migrated, and neither it nor its write-ahead log is
+/// written to. Safe while a server runs on it, in this process or another. Never waits: if
+/// another program has the database for itself alone at that moment, the answer is `None`.
+/// Where a moved Workspace went is in no database, only in the desktop app's list.
+pub fn preset_of(db: &Path) -> Option<Preset> {
+    let conn = open_to_look(db).ok()?;
+    // SQLite's own answer to a lock; `rusqlite` would wait 5 seconds for it to go.
+    conn.busy_timeout(std::time::Duration::ZERO).ok()?;
+    Preset::from_id(&setting(&conn, PRESET_SETTING).ok()??)
+}
+
+/// Opens the database at `db` for reading alone. Nothing is made beside it, but for the
+/// index (`-shm`) of a log a crash left without one.
+fn open_to_look(db: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
+    // SQLite keeps the log beside the file a link leads to.
+    let db = std::fs::canonicalize(db)?;
+    let beside = |suffix: &str| {
+        let mut name = db.clone().into_os_string();
+        name.push(suffix);
+        exists(Path::new(&name))
+    };
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if beside("-wal") || beside("-journal") {
+        // A server is running, or one ended without closing the database: what is newest is
+        // in the log, so SQLite has to read both, under its own locks.
+        let conn = Connection::open_with_flags(&db, flags)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        return Ok(conn);
+    }
+    // Everything is in the one file and nobody has it open. Said so to SQLite, which would
+    // otherwise make a log and its index beside it.
+    let uri = immutable_uri(db.as_os_str().as_encoded_bytes(), cfg!(windows));
+    let flags = flags | OpenFlags::SQLITE_OPEN_URI;
+    Ok(Connection::open_with_flags(uri, flags)?)
+}
+
+/// The URI with which SQLite opens the file at the absolute path `path` as one that nothing
+/// changes. Its authority is always empty, the only one SQLite takes besides `localhost`: the
+/// server of a Windows network share is the start of the path (`file:////server/share/…`).
+fn immutable_uri(path: &[u8], windows: bool) -> String {
+    let mut path = path.to_vec();
+    if windows {
+        // As `canonicalize` gives them: `\\?\C:\…`, and `\\?\UNC\server\share\…`.
+        if let Some(share) = path.strip_prefix(br"\\?\UNC\") {
+            path = [br"\\", share].concat();
+        } else if let Some(plain) = path.strip_prefix(br"\\?\") {
+            path = plain.to_vec();
+        }
+        for b in &mut path {
+            if *b == b'\\' {
+                *b = b'/';
+            }
+        }
+        if !path.starts_with(b"/") {
+            path.insert(0, b'/');
+        }
+    }
+    let mut uri = String::from("file://");
+    for b in path {
+        match b {
+            b'/' | b':' | b'.' | b'-' | b'_' | b'~' => uri.push(char::from(b)),
+            b if b.is_ascii_alphanumeric() => uri.push(char::from(b)),
+            b => uri.push_str(&format!("%{b:02X}")),
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
 }
 
 /// What `file_stats` found.
@@ -889,4 +963,63 @@ pub(crate) fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_uri_names_the_same_file_on_every_system() {
+        let uri = |path: &str, windows| immutable_uri(path.as_bytes(), windows);
+        for (path, expected) in [
+            (
+                "/Users/ada/Library/Application Support/x.sqlite",
+                "file:///Users/ada/Library/Application%20Support/x.sqlite",
+            ),
+            (
+                "/a%20b/c?d#e&f=g/é",
+                "file:///a%2520b/c%3Fd%23e%26f%3Dg/%C3%A9",
+            ),
+            // A backslash is a character like any other here.
+            (r"/a\b", "file:///a%5Cb"),
+        ] {
+            assert_eq!(uri(path, false), format!("{expected}?immutable=1"));
+        }
+        for (path, expected) in [
+            (
+                r"C:\Users\Ada B\x.sqlite",
+                "file:///C:/Users/Ada%20B/x.sqlite",
+            ),
+            (
+                r"\\?\C:\Users\Ada\x.sqlite",
+                "file:///C:/Users/Ada/x.sqlite",
+            ),
+            // A network share has no host in the URI: SQLite would refuse it.
+            (
+                r"\\?\UNC\server\share\a b\x.sqlite",
+                "file:////server/share/a%20b/x.sqlite",
+            ),
+            (r"\\server\share\x.sqlite", "file:////server/share/x.sqlite"),
+        ] {
+            assert_eq!(uri(path, true), format!("{expected}?immutable=1"));
+        }
+        assert_eq!(immutable_uri(b"/\xFF", false), "file:///%FF?immutable=1");
+    }
+
+    #[test]
+    fn sqlite_takes_the_uri_of_a_share_and_refuses_one_with_a_host() {
+        // On this system the share is a folder that is not there, so the file cannot be opened;
+        // with a host SQLite does not get as far as looking for it.
+        let open = |uri: &str| {
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+            Connection::open_with_flags(uri, flags)
+                .unwrap_err()
+                .to_string()
+        };
+        let share = immutable_uri(br"\\?\UNC\server\share\x.sqlite", true);
+        assert!(!open(&share).contains("authority"), "{}", open(&share));
+        let host = open("file://server/share/x.sqlite?immutable=1");
+        assert!(host.contains("authority"), "{host}");
+    }
 }

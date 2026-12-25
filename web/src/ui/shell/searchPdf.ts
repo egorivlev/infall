@@ -13,8 +13,11 @@ export type PdfResult = {
   cardId: string
 }
 
+/** The most places the server gives for one search (api.md §20). With as many as this there may be others. */
+export const PDF_HITS_MAX = 50
+
 /** One result per page of a PDF, in the server's order, for the Sources of the open Branch that are on a live Card. */
-export function pdfResults(hits: readonly PdfHit[], sources: readonly SourceVM[], cards: readonly CardVM[], limit = 6): PdfResult[] {
+export function pdfResults(hits: readonly PdfHit[], sources: readonly SourceVM[], cards: readonly CardVM[]): PdfResult[] {
   const live = new Set(cards.map((c) => c.id))
   const byHash = new Map<string, SourceVM>()
   for (const s of sources) {
@@ -38,7 +41,6 @@ export function pdfResults(hits: readonly PdfHit[], sources: readonly SourceVM[]
       fileName: s.pdfName || 'document.pdf',
       cardId: s.cards.find((c) => live.has(c))!,
     })
-    if (out.length >= limit) break
   }
   return out
 }

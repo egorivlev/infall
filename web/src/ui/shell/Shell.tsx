@@ -6,6 +6,7 @@ import { ToastEverywhere } from '../board/Toast'
 import { BoardView } from '../board'
 import { sidePanelsFit } from '../board/geometry'
 import { suggestionsPanel, useAiPanel, usePagePanel, useSuggestionsPanel } from '../bridge'
+import { sign } from '../keys'
 import { MergeReview } from '../merge'
 import { Settings } from '../settings'
 import { ForYou, Todos } from '../todos'
@@ -120,7 +121,7 @@ export function Shell({ member, route }: { member: Member; route: Route }) {
   // ⌘, / Ctrl+, opens Settings from anywhere (a field included: it types nothing).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== ',' || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.defaultPrevented) return
+      if (!sign(e, ',', 'Comma') || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.defaultPrevented) return
       e.preventDefault()
       if (parseRoute(currentPath()).name !== 'settings') navigate(SETTINGS_PATH)
     }

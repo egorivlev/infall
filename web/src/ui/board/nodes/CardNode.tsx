@@ -5,6 +5,7 @@ import { ops, useCommentCount } from '../../../lib'
 import type { CommentCount, Status } from '../../../lib'
 import { focusCard } from '../focus'
 import { InlineText } from '../InlineText'
+import { KeptMark } from '../KeptMark'
 import { StatusGlyph } from '../StatusGlyph'
 import { StatusMenu } from '../StatusMenu'
 import { STATUS_LABEL, STATUS_SHORT, STATUS_TOKEN } from '../status'
@@ -38,7 +39,7 @@ const SIDES = [
 ] as const
 
 function CardNodeImpl({ id, data, selected, isConnectable }: NodeProps<CardNodeType>) {
-  const { card } = data
+  const { card, kept } = data
   const level = useZoomLevel()
   const readOnly = useBoardUi((s) => s.readOnly)
   const editing = useBoardUi((s) => (s.editing?.id === id ? s.editing.field : null))
@@ -72,6 +73,7 @@ function CardNodeImpl({ id, data, selected, isConnectable }: NodeProps<CardNodeT
       data-tour="card"
       style={{ ['--st' as string]: `var(--q-st-${STATUS_TOKEN[card.status]})` }}
     >
+      {kept && <KeptMark />}
       <div className="qb-card__body">
         {level === 'full' && (
           <>
@@ -80,6 +82,7 @@ function CardNodeImpl({ id, data, selected, isConnectable }: NodeProps<CardNodeT
                 <button
                   type="button"
                   className="qb-card__status qb-card__status--btn"
+                  tabIndex={kept ? -1 : undefined} // with a stop on every kept Card, Tab might never leave the Board
                   aria-haspopup="menu"
                   aria-expanded={menuOpen}
                   aria-label={`Status: ${STATUS_LABEL[card.status]}. Change status`}

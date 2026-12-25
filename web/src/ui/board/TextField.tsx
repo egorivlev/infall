@@ -4,6 +4,7 @@ import { keyboardTaken, returnFocus } from './focus'
 import { typedIn } from './typedIn'
 import { UNSENT_MESSAGE, offerIfGone, offerUnsent } from './useBoardActions'
 import type { Typed } from './useBoardActions'
+import { useUnsent } from '../unsent'
 
 type Props = {
   /** Which words these are, e.g. `title:<card id>`. */
@@ -66,6 +67,7 @@ export function TextField({ name, label, value, multiline, placeholder, classNam
     return true
   }
   const commit = () => {
+    const { draft, value } = held.current // not this render's: it may be called again before the next
     const typed = draft ?? value
     const text = typed.trim()
     const changed = draft !== null && isTyped(typed)
@@ -80,6 +82,17 @@ export function TextField({ name, label, value, multiline, placeholder, classNam
     }
     if (changed && text !== value) onCommit(text, { field: name, text: typed, restore: () => restore(typed) })
   }
+  useUnsent({
+    words: () => {
+      const { draft: left, value: saved } = held.current
+      return left !== null && isTyped(left) && left.trim() !== saved ? left : null
+    },
+    send: () => {
+      commit()
+      input.current?.blur() // the page may stay: the field is left like any other
+    },
+    failed: () => opened.current === null,
+  })
   const leave = (how: 'enter' | 'escape', from: HTMLElement) => {
     if (onLeave) onLeave(how, from)
     else returnFocus(from)

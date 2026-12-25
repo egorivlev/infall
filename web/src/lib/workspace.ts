@@ -4,11 +4,11 @@
 // is read-only, and bringing in / taking out a Workspace file.
 import { useStore } from 'zustand'
 import { createStore } from 'zustand/vanilla'
-import { ApiError, movedRefusals, request, requestBytes, uploadBytes } from './http'
+import { ApiError, errorFrom, movedRefusals, networkError, request, requestBytes, uploadBytes } from './http'
 import type { UploadProgress } from './http'
 import { membersStore } from './people'
 import { sessionStore } from './session-store'
-import type { ExportedFile, ImportResult, Member, WorkspaceInfo, WorkspaceSnapshot } from './types'
+import type { ExportedFile, ImportResult, Member, SendMove, WorkspaceInfo, WorkspaceSnapshot } from './types'
 
 const UNKNOWN: WorkspaceSnapshot = { status: 'idle', kind: 'team', preset: null, empty: false, readOnly: false, movedTo: null }
 export const workspaceStore = createStore<WorkspaceSnapshot>(() => UNKNOWN)
@@ -87,6 +87,27 @@ function readImport(body: unknown): ImportResult {
   return { members, you_were: typeof b.you_were === 'string' ? b.you_were : '' }
 }
 
+/** After an import `me` made: the Workspace reads as not empty, and the Members are read again (the file brought names). */
+async function arrived(me: Member) {
+  if (signedIn()?.id !== me.id) return
+  const now = workspaceStore.getState()
+  if (now.empty) workspaceStore.setState({ ...now, empty: false }, true)
+  const list = await request<{ members: Member[] }>('GET', '/api/members').catch(() => null)
+  if (list && signedIn()?.id === me.id) membersStore.setState({ members: list.members })
+}
+
+/** A ticket for one import by the desktop app (api.md §19); null from a server that has none. */
+async function importTicket(): Promise<{ ticket: string; limit: number } | null> {
+  try {
+    const t = await request<{ ticket?: unknown; max_bytes?: unknown }>('POST', '/api/workspace/import-ticket')
+    if (typeof t.ticket !== 'string' || t.ticket === '') throw new ApiError(200, 'internal', 'The server sent an unreadable response.')
+    return { ticket: t.ticket, limit: typeof t.max_bytes === 'number' ? t.max_bytes : Infinity }
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return null
+    throw e
+  }
+}
+
 export const workspace = {
   /** What is known right now, for code outside React. */
   current(): WorkspaceSnapshot {
@@ -146,6 +167,12 @@ export const workspace = {
     await request('PUT', '/api/local/tutorial', { state })
   },
 
+  /** The server's own version (`GET /api/health`), or null when it does not say (an older server). Rejects with the ApiError. */
+  async serverVersion(): Promise<string | null> {
+    const { version } = await request<{ version?: unknown }>('GET', '/api/health')
+    return typeof version === 'string' && version !== '' ? version : null
+  },
+
   /**
    * M18: "Start empty" on an empty Team server. Nothing is sent (there is nothing to do on the server): the first
    * screen simply steps aside for this session, and the Admin gets the ordinary empty Board.
@@ -167,13 +194,45 @@ export const workspace = {
     const size = file instanceof Uint8Array ? file.byteLength : file.size
     if (size === 0) throw new ApiError(400, 'bad_request', 'That file is empty. Choose a Workspace file (.infall).')
     const answer = readImport(await uploadBytes<unknown>('/api/workspace/import', file, options))
-    if (signedIn()?.id === me.id) {
-      const now = workspaceStore.getState()
-      if (now.empty) workspaceStore.setState({ ...now, empty: false }, true)
-      const list = await request<{ members: Member[] }>('GET', '/api/members').catch(() => null)
-      if (list && signedIn()?.id === me.id) membersStore.setState({ members: list.members })
-    }
+    await arrived(me)
     return answer
+  },
+
+  /**
+   * Lets the desktop app send the file of its move itself (`send` is the bridge's `sendMove`; `size` what the app said
+   * the file has), with an import ticket asked for now: each attempt needs its own. Null when the server has no tickets
+   * (404): nothing was sent, and `importFile` is the way. Otherwise it resolves, reports progress and rejects like
+   * `importFile`; the last `onProgress(total, total)` says that the whole file went out. Its own refusals: 413 `too_large`
+   * with `detail: { size, limit }`, before anything is sent; 0 `not_sent` with the app's sentence, when the app could not
+   * send it; 401 when the ticket is no longer good, which says nothing about the session.
+   */
+  async importFromApp(file: { size: number; send: SendMove }, options: { onProgress?: UploadProgress; signal?: AbortSignal } = {}): Promise<ImportResult | null> {
+    const me = admin('bring in a Workspace file')
+    const { onProgress, signal } = options
+    const aborted = () => new ApiError(0, 'aborted', 'The upload was stopped.')
+    const given = await importTicket()
+    if (signal?.aborted) throw aborted()
+    if (!given) return null
+    if (file.size > given.limit) throw new ApiError(413, 'too_large', 'This Workspace file is larger than the server takes.', { size: file.size, limit: given.limit })
+    let answer: Awaited<ReturnType<SendMove>>
+    try {
+      answer = await file.send({ ticket: given.ticket, onProgress, signal })
+    } catch (e) {
+      const { sent, message } = (typeof e === 'object' && e !== null ? e : { message: e }) as { sent?: unknown; message?: unknown }
+      if (sent === true) {
+        onProgress?.(file.size, file.size)
+        throw networkError()
+      }
+      if (signal?.aborted) throw aborted()
+      throw new ApiError(0, 'not_sent', typeof message === 'string' ? message : '')
+    }
+    onProgress?.(file.size, file.size)
+    const { status, body } = answer
+    if (status === 401) throw new ApiError(401, 'not_signed_in', 'The server’s permission to send the file had run out.')
+    if (status < 200 || status >= 300) throw errorFrom(status, body)
+    if (typeof body !== 'object' || body === null) throw new ApiError(status, 'internal', 'The server sent an unreadable response.')
+    await arrived(me)
+    return readImport(body)
   },
 
   /**

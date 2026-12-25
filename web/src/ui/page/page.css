@@ -433,6 +433,17 @@
 .qp-source__title.is-empty { color: var(--q-ink-3); font-weight: 400; }
 .qp-source__year { font: calc(12px * var(--q-text, 1)) var(--q-mono); color: var(--q-ink-2); text-align: right; }
 .qp-source__authors { font-size: calc(12.5px * var(--q-text, 1)); color: var(--q-ink-2); overflow-wrap: anywhere; }
+.qp-source__note {
+  grid-column: 1 / -1;
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3; /* a long one is read in full in the form */
+  font-size: calc(12px * var(--q-text, 1));
+  line-height: 1.45;
+  color: var(--q-ink-3);
+  overflow-wrap: anywhere;
+}
 .qp-source__id { font: calc(12px * var(--q-text, 1)) var(--q-mono); color: var(--q-accent); text-align: right; white-space: nowrap; }
 .qp-source__actions {
   grid-column: 1 / -1;

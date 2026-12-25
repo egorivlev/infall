@@ -81,7 +81,7 @@ Since M15 (0.9.0), one line each; the tutorial part named in brackets says how. 
 **Undo (M15)**
 5. Move one Card and five Cards, delete a Card with a Page, Sources and Connections, edit a title in place: ⌘Z and ⇧⌘Z take back and redo each, one press per gesture (part 1).
 6. **Edit → Undo** and **Edit → Redo** in the menu name the step ("Undo Move 3 Cards") and do it; inside a text field they undo the typing (macOS, Windows; Linux has its own **Edit** menu).
-7. A second window as another Member edits the same title: my ⌘Z leaves it and says "1 left as it is — <name> changed it since."; after a Merge into the open Branch ⌘Z says "Nothing to undo. To go further back, use History."
+7. A second window as another Member edits the same title: my ⌘Z leaves it and says "Not undone — <name> changed this since." (of a gesture on several Cards: "1 left as it is — <name> changed it since."); after a Merge into the open Branch ⌘Z says "Nothing to undo. To go further back, use History."
 
 **Branch Graph (M15b)**
 8. **Branches** draws every Branch from the first Change; start a Branch from a dot on a Branch that is not open, and one from a ◆; **Preview the Board** of a dot agrees with where it started (part 7).
@@ -98,7 +98,7 @@ Since M15 (0.9.0), one line each; the tutorial part named in brackets says how. 
 15. **Attach PDF…** to a Source, **Open PDF**, **Find** a word, ⌘K finds a word from page 3 and opens the reader there; ⌘Z takes the attach back, ⇧⌘Z redoes it (part 16).
 16. **Open in the system viewer** (desktop), **Save a copy** (browser); **Look up** an arXiv id, **Fetch the PDF from arXiv** (needs the network).
 17. **Import BibTeX…** of a Zotero export with files: **Attach the PDFs…**, pick the folder, the PDFs land on their Sources.
-18. **Export…** of a Workspace with PDFs: **Include PDFs (N files, X MB)** ticked imports with the PDFs; unticked, the reader says the server does not have the file.
+18. **Export…** of a Workspace with PDFs: **Include PDFs (N files, X MB)** ticked imports with the PDFs; unticked, the reader says "This PDF was not included in the Workspace file."
 
 **Runs (M19 Part 2, M19b)**
 19. A Run in a second language (Julia or Q#): **Set up Julia** (or the Q# switch) in Runner settings, run it, **Stop** it, read the result line ("Julia …", "Q# · qdk …") (part 17).

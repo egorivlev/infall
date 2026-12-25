@@ -72,7 +72,7 @@ export function Login({ notice }: { notice?: string }) {
           inputRef={emailRef}
           error={errors.email}
           onChange={edit('email', checkEmail, setEmail)}
-          onBlur={() => setErrors((x) => ({ ...x, email: checkEmail(email) }))}
+          onLeave={() => setErrors((x) => ({ ...x, email: checkEmail(email) }))}
         />
         <Field
           label="Password"
@@ -83,7 +83,7 @@ export function Login({ notice }: { notice?: string }) {
           inputRef={passwordRef}
           error={errors.password}
           onChange={edit('password', checkPassword, setPassword)}
-          onBlur={() => setErrors((x) => ({ ...x, password: checkPassword(password) }))}
+          onLeave={() => setErrors((x) => ({ ...x, password: checkPassword(password) }))}
         />
         <button type="submit" className="q-btn q-btn--primary q-btn--lg q-access__submit" aria-disabled={busy} aria-busy={busy}>
           {busy ? 'Signing in…' : 'Sign in'}

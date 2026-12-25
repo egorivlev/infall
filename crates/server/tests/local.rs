@@ -4,13 +4,15 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::http::{Method, StatusCode, header};
 use common::{ORIGIN, START, TestApp, new_id, web_dir};
 use infall_server::Clock;
 use infall_server::local::{
-    LOCAL_EMAIL, LocalOptions, Preset, build_local_app, local_config, secret_key_path, start_local,
+    LOCAL_EMAIL, LocalOptions, Preset, build_local_app, local_config, preset_of, secret_key_path,
+    start_local,
 };
 use infall_server::store::{MemoryStore, SqliteStore, Store, SuggestionState};
 use serde_json::{Value, json};
@@ -1510,4 +1512,200 @@ async fn start_local_takes_another_port_when_the_one_asked_for_is_taken() {
     assert_ne!(got, 0);
     server.stop().await;
     drop(taken);
+}
+
+// ---------------------------------------------------------------- the Preset in a file
+
+/// Every file in `dir` with its bytes and when it was last changed.
+fn folder(dir: &Path) -> BTreeMap<String, (Vec<u8>, std::time::SystemTime)> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let name = e.file_name().to_string_lossy().into_owned();
+            let changed = e.metadata().unwrap().modified().unwrap();
+            (name, (std::fs::read(e.path()).unwrap_or_default(), changed))
+        })
+        .collect()
+}
+
+/// A Local Workspace of `preset` made in `db` and closed again.
+fn made_and_closed(db: &Path, preset: Preset) {
+    drop(local_with(
+        Arc::new(SqliteStore::open(db).unwrap()),
+        preset,
+        "Ada Lovelace",
+    ));
+}
+
+#[test]
+fn the_preset_is_read_from_a_database_that_stays_as_it_is() {
+    // A folder whose name has what means something in a URL ("?" is no name on Windows).
+    let dir = tempfile::tempdir().unwrap();
+    let question = if cfg!(windows) { "" } else { "?" };
+    let dir = dir.path().join(format!("a b%20c#d{question}e=f&\u{e9}"));
+    std::fs::create_dir(&dir).unwrap();
+    for preset in Preset::ALL {
+        let db = dir.join(format!("{}.sqlite", preset.id()));
+        made_and_closed(&db, preset);
+    }
+    let before = folder(&dir);
+    assert_eq!(before.len(), Preset::ALL.len(), "{:?}", before.keys());
+    for preset in Preset::ALL {
+        let db = dir.join(format!("{}.sqlite", preset.id()));
+        assert_eq!(preset_of(&db), Some(preset));
+    }
+    assert!(folder(&dir) == before, "the folder was changed");
+}
+
+#[test]
+fn the_preset_of_an_older_database_is_read_without_migrating_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("workspace.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO settings VALUES ('preset', 'research-project');
+         PRAGMA user_version = 5;",
+    )
+    .unwrap();
+    drop(conn);
+    let before = folder(dir.path());
+    assert_eq!(preset_of(&db), Some(Preset::ResearchProject));
+    assert!(folder(dir.path()) == before, "the folder was changed");
+}
+
+#[test]
+fn what_has_no_preset_to_read_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    std::fs::write(at("empty.sqlite"), b"").unwrap();
+    std::fs::write(
+        at("words.sqlite"),
+        b"not a database, only words".repeat(400),
+    )
+    .unwrap();
+    std::fs::create_dir(at("folder.sqlite")).unwrap();
+    // A Team Workspace's database.
+    drop(TestApp::with_store(Arc::new(
+        SqliteStore::open(&at("team.sqlite")).unwrap(),
+    )));
+    // A Preset this version does not know, and one cut short.
+    made_and_closed(&at("unknown.sqlite"), Preset::Blank);
+    SqliteStore::open(&at("unknown.sqlite"))
+        .unwrap()
+        .set_setting("preset", "grant-proposal")
+        .unwrap();
+    made_and_closed(&at("cut.sqlite"), Preset::Tutorial);
+    let whole = std::fs::read(at("cut.sqlite")).unwrap();
+    std::fs::write(at("cut.sqlite"), &whole[..5000]).unwrap();
+
+    let before = folder(dir.path());
+    for name in ["empty", "words", "folder", "team", "unknown", "cut"] {
+        assert_eq!(preset_of(&at(&format!("{name}.sqlite"))), None, "{name}");
+    }
+    // Nothing is made where there was nothing.
+    assert_eq!(preset_of(&at("missing.sqlite")), None);
+    assert_eq!(preset_of(&at("no/such/folder.sqlite")), None);
+    assert!(folder(dir.path()) == before, "the folder was changed");
+}
+
+#[tokio::test]
+async fn the_preset_is_read_while_a_server_writes_and_does_not_hold_it_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let web = web_dir();
+    let db = dir.path().join("workspace.sqlite");
+    let server = start_local(LocalOptions {
+        db: db.clone(),
+        web_dir: web.path().to_path_buf(),
+        preset: Preset::LiteratureReview,
+        member_name: "Ada".to_string(),
+        port: None,
+        read_only: false,
+        moved_to: None,
+    })
+    .await
+    .unwrap();
+    // Only in the write-ahead log as long as the server runs.
+    assert!(dir.path().join("workspace.sqlite-wal").exists());
+
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let asked = std::time::Instant::now();
+    assert_eq!(preset_of(&db), Some(Preset::LiteratureReview));
+    assert!(asked.elapsed() < std::time::Duration::from_secs(2));
+    writer.execute_batch("ROLLBACK").unwrap();
+    drop(writer);
+
+    // The server's own locks still hold, and it goes on writing.
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let res = client.get(server.entry_url()).send().await.unwrap();
+    assert_eq!(res.status(), reqwest::StatusCode::SEE_OTHER);
+    assert_eq!(preset_of(&db), Some(Preset::LiteratureReview));
+    server.stop().await;
+    assert_eq!(preset_of(&db), Some(Preset::LiteratureReview));
+}
+
+#[test]
+fn the_preset_of_a_database_nobody_else_may_read_is_none_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("workspace.sqlite");
+    made_and_closed(&db, Preset::Tutorial);
+    // Another program has it for itself alone.
+    let other = rusqlite::Connection::open(&db).unwrap();
+    other
+        .execute_batch(
+            "PRAGMA locking_mode = EXCLUSIVE;
+             INSERT INTO settings (name, value) VALUES ('other', 'x');",
+        )
+        .unwrap();
+    assert!(dir.path().join("workspace.sqlite-wal").exists());
+    let asked = std::time::Instant::now();
+    assert_eq!(preset_of(&db), None);
+    let took = asked.elapsed();
+    assert!(took < std::time::Duration::from_secs(1), "waited {took:?}");
+    drop(other);
+    assert_eq!(preset_of(&db), Some(Preset::Tutorial));
+}
+
+#[test]
+fn the_preset_is_read_from_the_log_a_crash_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let (running, left) = (dir.path().join("running"), dir.path().join("left"));
+    std::fs::create_dir(&running).unwrap();
+    std::fs::create_dir(&left).unwrap();
+    let db = running.join("workspace.sqlite");
+    let w = local_with(
+        Arc::new(SqliteStore::open(&db).unwrap()),
+        Preset::Tutorial,
+        "Ada Lovelace",
+    );
+    // What is on the disk when the computer goes off: the log, with the Preset only in it.
+    for name in ["workspace.sqlite", "workspace.sqlite-wal"] {
+        std::fs::copy(running.join(name), left.join(name)).unwrap();
+    }
+    drop(w);
+    let before = folder(&left);
+    assert!(!before["workspace.sqlite-wal"].0.is_empty());
+    assert_eq!(
+        preset_of(&left.join("workspace.sqlite")),
+        Some(Preset::Tutorial)
+    );
+    let after = folder(&left);
+    for name in ["workspace.sqlite", "workspace.sqlite-wal"] {
+        assert!(after[name] == before[name], "{name} was changed");
+    }
+    // It opens afterwards as it would have.
+    let w = local_with(
+        Arc::new(SqliteStore::open(&left.join("workspace.sqlite")).unwrap()),
+        Preset::Blank,
+        "Someone Else",
+    );
+    assert_eq!(
+        w.app.store.setting("preset").unwrap().as_deref(),
+        Some("tutorial")
+    );
 }

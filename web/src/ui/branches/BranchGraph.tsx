@@ -9,6 +9,7 @@ import { branches, formatWhen, graph, mergeOptions, startLabel, useBoard, useGra
 import type { BranchInfo, GraphLayout } from '../../lib'
 import { personOf } from '../history/format'
 import { graphPreview } from '../history/fromGraph'
+import { letter } from '../keys'
 import { usePrefs } from '../settings/prefs'
 import { newBranchIntent, useNewBranchIntent } from '../shell/newBranchIntent'
 import { MAIN } from '../shell/router'
@@ -264,6 +265,11 @@ export function BranchGraph({ current }: { current: string }) {
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (!layout || !display || e.altKey || e.ctrlKey || e.metaKey) return
+    if (letter(e) === 'n') {
+      e.preventDefault()
+      nameRef.current?.focus()
+      return
+    }
     let next: Selection | null = null
     switch (e.key) {
       case 'ArrowUp':
@@ -296,11 +302,6 @@ export function BranchGraph({ current }: { current: string }) {
           focusAfter.current = 'actions' // once the detail of the dot it selects is there
           choose(fallback)
         }
-        return
-      case 'n':
-      case 'N':
-        e.preventDefault()
-        nameRef.current?.focus()
         return
       case 'Escape':
         if (!sel) return

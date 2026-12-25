@@ -7,7 +7,8 @@ use axum::extract::{Path, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
 use infall_core::{
-    Board, Branch, BranchId, Change, MemberId, Moment, Op, Value as FieldValue, Workspace, WsError,
+    Board, Branch, BranchId, Change, ChangeId, MemberId, Moment, Op, Value as FieldValue,
+    Workspace, WsError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -146,6 +147,12 @@ pub fn changes_after(branch: &Branch, after: u64) -> Option<&[Change]> {
     branch.changes().get(after..)
 }
 
+/// The id of the Change of `branch` at `seq` (1 is its first); `None` at 0, before any.
+fn last_change(branch: &Branch, seq: u64) -> Option<ChangeId> {
+    let index = usize::try_from(seq.checked_sub(1)?).ok()?;
+    branch.changes().get(index).map(|c| c.id)
+}
+
 pub async fn list_branches(State(st): State<Shared>, who: SignedIn) -> Json<Value> {
     let ws = st.workspace.read().await;
     let list: Vec<BranchInfo> = ws
@@ -167,6 +174,10 @@ pub async fn list_branches(State(st): State<Shared>, who: SignedIn) -> Json<Valu
 struct BoardView<'b> {
     branch: BranchId,
     seq: u64,
+    /// The id of the Change at `seq`: `Some(None)` when the Branch has none of its own up to
+    /// there, `None` (left out) for a Guest, who has no history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last: Option<Option<ChangeId>>,
     entities: Entities<'b>,
 }
 
@@ -226,10 +237,12 @@ pub async fn get_board(
     } else {
         Arc::new(ws.board_at(moment).map_err(ApiError::internal)?)
     };
+    let last = (!guest).then(|| last_change(branch, moment.seq));
     drop(ws);
     let view = BoardView {
         branch: moment.branch,
         seq: moment.seq,
+        last,
         entities: Entities {
             board: &board,
             guest,

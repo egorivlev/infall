@@ -19,13 +19,15 @@ Two things to know before you start:
 ## 1. A Card
 
 1. On an empty Board, press **+ Card** at the top left (or double-click empty space). A Card appears with its title ready to type.
-2. Type `Surface code` and press Enter. Esc would have cancelled.
+2. Type `Surface code` and press Enter. (Esc would leave the Card without a title; ⌘Z takes it away again.)
 3. Click the Card once to select it. A panel headed **Card** opens on the right with **Title**, **Summary**, **Status** and **Connections**.
 4. Type a line under **Summary** and click outside the field (or press ⌘Enter; a summary can have several lines, so Enter alone makes a new one).
 5. Under **Status**, choose **Reading**. The five statuses are Idea, Reading, Understood, Open question and Dead end · kept. A dead end stays on the Board on purpose.
 6. Make a second Card, `Threshold theorem`, and drag it beside the first.
 
-Drag empty space or scroll to move around the Board; hold ⌘ and scroll to zoom. **Fit** at the bottom right shows everything. Zoomed far out, Cards show only a title or a status, and their text cannot be edited until you zoom back in.
+Drag empty space or scroll to move around the Board; hold ⌘ and scroll to zoom. **Fit** at the bottom right shows everything. Zoomed far out, Cards show only a title and a status, and their text cannot be edited until you zoom back in.
+
+The Board also works without a mouse: Tab goes from Card to Card, Space keeps the one you are on selected while you go on, and the arrows move what is selected. **Settings → Board** lists all the keys.
 
 **Search Cards** at the top (⌘K) finds a Card by its title or summary on the Branch that is open, and jumps to it. It also finds words inside the PDFs of Sources (part 16). It does not search the text of Pages.
 
@@ -100,7 +102,7 @@ Without the mouse: in the Card's panel, under **Connections**, press **Connect t
 
 ## 4. A Frame
 
-1. Press **+ Frame**. Type `Error correction` and press Enter.
+1. Press **+ Frame**. Type `Error correction` and press Enter. The view moves to the new Frame; press **Fit** at the bottom right to see the Cards again.
 2. Click the Frame's title to select it, then drag its corners until both Cards are inside. The count beside the title becomes "2 Cards".
 
 A Card belongs to a Frame when its centre is inside it. Dragging a Frame by its title moves only the Frame: the Cards stay where they are. Connections may cross Frames. The left rail lists every Frame under **Frames**; click one to jump to it.
@@ -139,7 +141,7 @@ Then branch:
 4. Add a Card, `Colour code`, and change the summary of `Surface code`.
 5. Open the Branch control again and choose `main`. Neither change is there.
 
-The Branch Graph draws every Branch from the first Change: one row per stretch of someone's work (an Activity), newest at the top, each Branch a line of its own colour with its name on a label at the top end of the line, a **◆** where a Checkpoint is. To start a Branch from an earlier moment, click a dot or a **◆**, on any Branch, before pressing Enter: the line under the field says where it will start ("from Checkpoint Before trying colour codes on main"). Keyboard: ↑ ↓ move between rows, ← → to the neighbouring line, Enter shows what can be done there, N goes to the field, Esc goes back.
+The Branch Graph draws every Branch from the first Change: one row per stretch of someone's work (an Activity), newest at the top, each Branch a line of its own colour with its name on a label at the top end of the line, a **◆** where a Checkpoint is. To start a Branch from an earlier moment, click a dot or a **◆**, on any Branch, before pressing Enter: the line under the field says where it will start ("from Checkpoint Before trying colour codes on main"). Keyboard: ↑ ↓ move between rows, ← → to the neighbouring line, Enter shows what can be done there, N goes to the field, Esc leaves the field and then lets go of the row.
 
 Then merge:
 
@@ -216,7 +218,7 @@ What to know:
 
 A Guest is an outside reader with an end date. Guests exist only in a Team Workspace; a Local Workspace has no invites. Only an Admin can invite one: **Members**, then **Invite someone**, role **Guest**, and a date under **Access until**. The steps are in [The first day](first-day.md#the-admin).
 
-What a Guest gets: the Board and the Pages of `main`, read-only, with Visuals that work and the captured output of Runs. The top bar reads "main · read-only" and "Guest — access until …". What a Guest does not get: editing, other Branches, History, To-dos, Suggestions, the AI sidebar, or the names of who else is here. Access ends by itself on the date.
+What a Guest gets: the Board and the Pages of `main`, read-only, with Visuals that work and the captured output of Runs. The top bar reads "main · read-only" and "Guest · access until …". What a Guest does not get: editing, other Branches, History, To-dos, Suggestions, the AI sidebar, or the names of who else is here. Access ends by itself on the date.
 
 ## 12. Getting work in and out
 
@@ -293,7 +295,7 @@ The backups are on the same computer, inside the Workspace's folder. **Remove…
 Open **Settings** from the menu under your name, or press ⌘, anywhere. The sections are listed on the left; every change applies at once, and a changed setting offers **Reset**.
 
 - **Appearance**, kept on this device only: **Theme** (Light, Dark, Match system); **Interface scale** (bars, panels, menus and Page text; not the Board); **Text size** (text only, on top of the interface scale; Visuals keep their own sizes); **Reduce motion** (Match system, On, Off).
-- **Board**, kept on this device only: **Board scale**, how large Cards, Frames and Connections are drawn at the Board's 100%. On the Board, when you are not typing in a field, ⇧+ makes it larger, ⇧− smaller, and ⇧0 puts it back to 100%.
+- **Board**, kept on this device only: **Board scale**, how large Cards, Frames and Connections are drawn at the Board's 100%. On the Board, when you are not typing in a field, ⇧+ makes it larger, ⇧− smaller, and ⇧0 puts it back to 100%. **Keys on the Board** lists the others.
 - **AI access**: the AI sidebar and access tokens (part 9).
 - **Runs**: which Python the Runner uses, the languages and environments set up on this computer, and **Open Runner settings** (desktop app only; parts 10 and 17).
 - **Workspace**: which kind of Workspace this is, and your name and role. In a Local Workspace, **Change name** and **Switch workspace…**; in a Team Workspace, **Members** (Admin only) and **Sign out**, and for an Admin **Export Workspace file…** (part 14).
@@ -318,7 +320,7 @@ What happens to the copy on your computer: it stays, and nothing of it is delete
 
 If the server refuses, or you close the window before step 3, the copy stays as it was and the file waits: open the server again and the button is there. The app forgets a waiting file after 7 days.
 
-A Workspace file over 512 MB is refused by a server set up as the guide says; a Workspace with many PDFs can pass that, and the Admin raises the limit ([deploy guide](../deploy/README.md)).
+A server takes a Workspace file of up to 8 GB unless its Admin has set another limit ([deploy guide](../deploy/README.md)). The desktop app sends a move itself, from disk; with a server of version 0.9.3 or older it can move at most 512 MB, and says so before it copies anything.
 
 ### Bringing a Workspace file into an empty server
 
@@ -371,7 +373,7 @@ A Source can carry one PDF of the paper. Which PDF a Source has is part of the B
 
 **BibTeX with files** (desktop app). Zotero can export a collection with its files: in its export dialog, tick **Export Files**. The `.bib` file then names each PDF in a `file` field. In Infall's **Import BibTeX…**, once the file is chosen, the window says how many entries name a PDF and offers **Attach the PDFs…**: pick the folder the paths start from (the one Zotero exported to, or Zotero's storage folder). **Import** then attaches each PDF to its entry's Source, in the same one step of Undo, and says how many were attached and which were not found. Infall reads only PDFs inside the folder you picked. JabRef's and Mendeley's `file` fields are read too. In a browser the entries come in without their PDFs, and the window says how many had one.
 
-**Workspace files.** Every Workspace file carries the PDFs: **Export…** on the start screen unless you untick **Include PDFs** (part 12), every automatic backup, a move to a Team server, and a Team Workspace's **Export Workspace file…**. A Source whose PDF was left out of a file still names it; its reader says "The server does not have this PDF’s file." until the same file is attached again.
+**Workspace files.** Every Workspace file carries the PDFs: **Export…** on the start screen unless you untick **Include PDFs** (part 12), every automatic backup, a move to a Team server, and a Team Workspace's **Export Workspace file…**. A Source whose PDF was left out of a file still names it; its reader says "This PDF was not included in the Workspace file." until the same file is attached again.
 
 A Guest can open the PDFs of Sources on `main`, and nothing else.
 

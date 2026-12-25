@@ -11,6 +11,9 @@ export const NUDGE_BIG = 24
 export const FRAME_TITLE_SPACE = 40 // the Frame title sits above the box
 export const NEW_FRAME_W = 520
 export const NEW_FRAME_H = 360
+/** The smallest a Frame gets, by its corners or from the keyboard. */
+export const FRAME_MIN_W = 160
+export const FRAME_MIN_H = 120
 
 export function zoomLevel(zoom: number): ZoomLevel {
   return zoom < 0.3 ? 'tile' : zoom < 0.55 ? 'compact' : 'full'
@@ -85,6 +88,27 @@ export function readingOrder<C extends Rect & { id: string }, F extends Rect & {
   return out
 }
 
+/** The Frame a Card sits in: the smallest of those around its centre. */
+export function frameAround<F extends Rect>(card: Rect, frames: readonly F[]): F | undefined {
+  const p = centre(card)
+  return frames.filter((f) => containsPoint(f, p)).sort((a, b) => a.w * a.h - b.w * b.h)[0]
+}
+
+/** The first Card of a Frame in reading order. */
+export function firstCardIn<C extends Rect & { id: string }, F extends Rect & { id: string }>(
+  frame: F,
+  cards: readonly C[],
+  frames: readonly F[],
+): string | undefined {
+  const inside = new Set(frameMembers([frame], cards).get(frame.id))
+  return readingOrder(cards, frames).find((id) => inside.has(id))
+}
+
+/** What to show of a Frame in a view of `w` × `h`: all of it and its title, or as much as fits from the title on. */
+export function frameToShow(f: Rect, w: number, h: number): Rect {
+  return { x: f.x, y: f.y - FRAME_TITLE_SPACE, w: Math.min(f.w, 0.9 * w), h: Math.min(f.h + FRAME_TITLE_SPACE, 0.9 * h) }
+}
+
 function c0h(items: readonly Rect[]): number {
   return (items[0]?.h ?? 132) / 2
 }
@@ -128,8 +152,19 @@ export function nudgeDelta(key: string, shift: boolean): { dx: number; dy: numbe
   }
 }
 
-export function nudge(items: readonly Positioned[], d: { dx: number; dy: number }): Positioned[] {
-  return items.map((it) => ({ id: it.id, x: it.x + d.dx, y: it.y + d.dy }))
+export function nudge<T extends Positioned>(items: readonly T[], d: { dx: number; dy: number }): T[] {
+  return items.map((it) => ({ ...it, x: it.x + d.dx, y: it.y + d.dy }))
+}
+
+/** Alt + arrow → how far the right or bottom edge of a Frame goes: 24 units (8 with Shift). Null for any other key. */
+export function edgeDelta(key: string, shift: boolean): { dx: number; dy: number } | null {
+  return nudgeDelta(key, !shift)
+}
+
+/** Frames with their right and bottom edges moved: not below the smallest size, and one already smaller stays so. */
+export function moveEdges<T extends Rect>(frames: readonly T[], d: { dx: number; dy: number }): T[] {
+  const to = (size: number, by: number, min: number) => Math.max(Math.min(size, min), size + by)
+  return frames.map((f) => ({ ...f, w: to(f.w, d.dx, FRAME_MIN_W), h: to(f.h, d.dy, FRAME_MIN_H) }))
 }
 
 export type RouteEnd = { x: number; y: number; dx: number; dy: number } // dx/dy: unit direction of travel

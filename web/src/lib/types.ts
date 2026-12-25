@@ -55,7 +55,8 @@ export type BranchInfo = {
 
 export type Checkpoint = { name: string; moment: Moment; author: string; at: number }
 
-export type BoardResponse = { branch: string; seq: number; entities: Record<string, Entity> }
+/** `last`: the id of the Change at `seq`, null when the Branch has none of its own. Left out for a Guest, and by a server from before 25 December 2026. */
+export type BoardResponse = { branch: string; seq: number; last?: string | null; entities: Record<string, Entity> }
 export type ChangesResponse = { seq: number; changes: Change[] }
 
 export type ServerFrame =
@@ -390,8 +391,10 @@ export type InfallDesktop = {
    * with a sentence when the app could not make the file again; the move stays pending.
    */
   moveHandover?: () => Promise<{ name: string; size: number; sent?: boolean } | null>
-  /** M18: the pending move's Workspace file. */
+  /** M18: the pending move's Workspace file, at most 512 MB: the way for a server without import tickets, or an app without `sendMove`. */
   moveFile?: () => Promise<Uint8Array>
+  /** Since 25 December 2026: the app sends that file to this server itself, from disk. Absent in an older app. */
+  sendMove?: SendMove
   /**
    * M18: the import answered (`ok`) or failed; ok marks the Local Workspace Moved and forgets the move. `cancel` with
    * ok false drops the pending move and its file (the Local Workspace stays as it was); an older app ignores it.
@@ -692,6 +695,17 @@ export type GraphSnapshot = {
 export type GraphChangeLine = { id: string; author: string; at: number; line: string }
 
 // ---- M18: moving a Workspace (docs/specs/team-move.md, Contract B) ----
+
+/**
+ * The desktop app sends the file of its move with an import ticket (team-move.md, Contract C; api.md §19). Resolves with
+ * the server's answer, whatever its status (`body` null when it could not be read). Rejects with a sentence when the file
+ * did not go out whole, and with `sent: true` on the error when it did and no answer came. A stop after that is too late.
+ */
+export type SendMove = (options: {
+  ticket: string
+  onProgress?: (sent: number, total: number) => void
+  signal?: AbortSignal
+}) => Promise<{ status: number; body: unknown }>
 
 /** `POST /api/workspace/import`'s answer: every Member the file brought, and the name the importing Admin's work had. */
 export type ImportResult = { members: { id: string; name: string; claimed: boolean }[]; you_were: string }

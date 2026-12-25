@@ -21,6 +21,7 @@ use crate::ai::{self, AiState};
 use crate::auth::{self, Throttle};
 use crate::config::Config;
 use crate::error::ApiError;
+use crate::import_ticket::{self, ImportTickets};
 use crate::live::{self, Hub};
 use crate::store::{Store, StoreResult};
 use crate::tokens::RateLimit;
@@ -55,12 +56,15 @@ struct OwnSecurityHeaders;
 pub struct AppState {
     pub config: Config,
     pub store: Arc<dyn Store>,
-    /// The one Workspace, read from the store at start.
-    pub workspace: RwLock<Workspace>,
+    /// The one Workspace, read from the store at start. Shared, so that a write that runs
+    /// `to_its_end` can take a read guard along.
+    pub workspace: Arc<RwLock<Workspace>>,
     pub hub: Hub,
     pub throttle: Throttle,
     /// Requests per access token on the tool endpoint.
     pub tool_rate: RateLimit,
+    /// The import tickets that wait to be used (contract §19).
+    pub import_tickets: ImportTickets,
     /// Source lookups per Member (contract §17).
     pub lookup_rate: RateLimit,
     /// PDFs fetched from arXiv per Member (M19, api.md §20).
@@ -276,6 +280,7 @@ pub fn router(st: Shared) -> Router {
             "/workspace/import",
             post(transfer::import).layer(DefaultBodyLimit::disable()),
         )
+        .route("/workspace/import-ticket", post(import_ticket::ask))
         .route("/workspace/export", get(transfer::export))
         .route(
             "/cards/{card}/comments",

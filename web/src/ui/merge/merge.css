@@ -1,7 +1,7 @@
 /* Merge review (screen 9a). Tokens from ../../styles/tokens.css; spacing, radii and fonts from base.css.
    The screen fills the work area and scrolls inside: the header is a grid row of its own, so it stays put
    without z-index (`.q-work` is its own stacking context). */
-.q-merge { position: absolute; inset: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); background: var(--q-canvas); color: var(--q-ink); font-size: calc(13px * var(--q-text, 1)); }
+.q-merge { container: qm / inline-size; position: absolute; inset: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); background: var(--q-canvas); color: var(--q-ink); font-size: calc(13px * var(--q-text, 1)); }
 
 /* Branch names: mono, exactly as written. */
 .q-merge-name { font-family: var(--q-mono); font-size: .95em; font-weight: 600; text-transform: none; letter-spacing: 0; overflow-wrap: anywhere; }
@@ -10,26 +10,32 @@
 .q-merge-name--chip.q-merge-name--branch { border-color: var(--q-branch); color: var(--q-branch); background: color-mix(in oklch, var(--q-branch) 12%, transparent); }
 
 /* ---- header bar ---- */
-.q-merge__head { display: flex; align-items: center; gap: 20px; padding: var(--q-s4) 28px; border-bottom: 1px solid var(--q-line); background: var(--q-surface); }
-.q-merge__intro { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.q-merge__head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--q-s3) 20px; padding: var(--q-s4) 28px; border-bottom: 1px solid var(--q-line); background: var(--q-surface); }
+.q-merge__intro { flex: 1 1 340px; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
 .q-merge__h { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font: 600 calc(22px * var(--q-text, 1))/1.25 var(--q-serif); }
 .q-merge__lead { margin: 0; font-size: calc(12.5px * var(--q-text, 1)); line-height: 1.45; color: var(--q-ink-3); }
 .q-merge__lead .q-merge-name { font-weight: 500; color: var(--q-ink-2); }
-.q-merge__side { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; max-width: 60%; }
+.q-merge__side { flex: 0 1 auto; min-width: 0; max-width: 100%; margin-left: auto; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
 .q-merge__failure { margin: 0; text-align: right; }
-.q-merge__actions { display: flex; align-items: center; gap: var(--q-s3); }
-.q-merge__progress { width: 220px; display: flex; flex-direction: column; gap: 6px; margin-right: var(--q-s2); }
+.q-merge__actions { max-width: 100%; display: flex; align-items: center; gap: var(--q-s3); }
+.q-merge__progress { flex: 0 1 auto; width: 220px; min-width: 130px; display: flex; flex-direction: column; gap: 6px; margin-right: var(--q-s2); }
 .q-merge__progress b { font-weight: 600; }
 .q-merge__segments { display: grid; gap: 3px; }
 .q-merge__segment { height: 5px; border-radius: 1px; background: var(--q-line); }
 .q-merge__segment[data-decided="true"] { background: var(--q-accent); }
-.q-merge__cancel, .q-merge__go { height: 34px; }
+.q-merge__cancel, .q-merge__go { flex: none; height: 34px; }
 a.q-merge__cancel { color: var(--q-ink); }
 a.q-merge__cancel:hover { text-decoration: none; color: var(--q-ink); background: var(--q-hover); }
 .q-merge__go { padding: 0 16px; font-weight: 600; max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
 
+/* Too narrow for both beside each other: how far the review is and its buttons take a line of their own. */
+@container qm (max-width: 860px) {
+  .q-merge__side { flex-basis: 100%; align-items: stretch; }
+  .q-merge__progress { flex: 1 1 auto; max-width: 320px; margin-right: auto; }
+}
+
 /* ---- columns ---- */
-.q-merge__cols { display: grid; grid-template-columns: 240px minmax(0, 1fr); min-height: 0; }
+.q-merge__cols { display: grid; grid-template-columns: clamp(180px, 30%, 240px) minmax(0, 1fr); min-height: 0; }
 .q-merge__scroll { min-height: 0; overflow: auto; }
 .q-merge__main { max-width: 860px; margin: 0 auto; padding: 22px var(--q-s6) 60px; display: flex; flex-direction: column; gap: var(--q-s4); }
 
@@ -95,19 +101,23 @@ button.q-merge-auto__toggle:hover { background: var(--q-hover); }
 
 .q-merge-opts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .q-merge-opts[data-cols="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@container qm (max-width: 880px) {
+  .q-merge-opts, .q-merge-opts[data-cols="3"] { grid-template-columns: minmax(0, 1fr); }
+}
 .q-merge-opt { min-width: 0; display: flex; flex-direction: column; gap: 7px; padding: 11px 12px; border-radius: var(--q-r); border: 1px solid var(--q-line); background: var(--q-raised); color: var(--q-ink); text-align: left; cursor: pointer; transition: background var(--q-fast) var(--q-ease), border-color var(--q-fast) var(--q-ease); }
 .q-merge-opt:hover:not([aria-disabled="true"]) { background: var(--q-hover); }
 .q-merge-opt[aria-checked="true"], .q-merge-opt[aria-checked="true"]:hover { border-color: var(--q-accent); background: var(--q-accent-soft); box-shadow: 0 0 0 1px var(--q-accent); }
 .q-merge-opt[aria-disabled="true"] { cursor: default; }
-.q-merge-opt__top { display: flex; align-items: center; gap: var(--q-s2); width: 100%; min-width: 0; }
-.q-merge-opt__dot { flex: none; width: 14px; height: 14px; border-radius: 50%; border: 1.4px solid var(--q-ink-3); display: flex; align-items: center; justify-content: center; }
+/* A Branch name keeps the line to itself when who and when do not fit beside it; only a name longer than that breaks. */
+.q-merge-opt__top { position: relative; display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px var(--q-s2); width: 100%; min-width: 0; padding-left: 22px; }
+.q-merge-opt__dot { position: absolute; left: 0; top: calc((15.6px * var(--q-text, 1) - 14px) / 2); width: 14px; height: 14px; border-radius: 50%; border: 1.4px solid var(--q-ink-3); display: flex; align-items: center; justify-content: center; }
 .q-merge-opt__dot::after { content: ''; width: 6px; height: 6px; border-radius: 50%; background: transparent; }
 .q-merge-opt[aria-checked="true"] .q-merge-opt__dot { border-color: var(--q-accent); }
 .q-merge-opt[aria-checked="true"] .q-merge-opt__dot::after { background: var(--q-accent); }
 .q-merge-opt__side { min-width: 0; font: 600 calc(12px * var(--q-text, 1))/1.3 var(--q-mono); color: var(--q-ink); text-transform: none; overflow-wrap: anywhere; }
 .q-merge-opt__side--branch { color: var(--q-branch); }
 .q-merge-opt__side--plain { color: var(--q-ink-2); font-family: var(--q-sans); }
-.q-merge-opt__who { margin-left: auto; flex: none; max-width: 60%; font-size: calc(11.5px * var(--q-text, 1)); color: var(--q-ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.q-merge-opt__who { min-width: 0; max-width: 100%; font-size: calc(11.5px * var(--q-text, 1)); color: var(--q-ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .q-merge-opt__value { font-size: calc(13px * var(--q-text, 1)); line-height: 1.4; overflow-wrap: anywhere; white-space: pre-wrap; }
 .q-merge-opt__value--text { font: calc(15px * var(--q-text, 1))/1.4 var(--q-serif); }
 .q-merge-opt__value--status { display: flex; align-items: center; gap: 6px; font: calc(15px * var(--q-text, 1))/1.4 var(--q-serif); }

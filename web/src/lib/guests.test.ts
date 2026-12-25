@@ -327,6 +327,20 @@ describe('a Guest', () => {
     expect(timers.pending).toEqual([])
   })
 
+  it('fetches again too when the first connection after opening failed', async () => {
+    seed()
+    await sync.open()
+    FakeSocket.last().drop()
+    server.commit([card('late')], OTHER.id)
+    timers.fireNext()
+    const next = FakeSocket.last()
+    next.open()
+    next.receive({ type: 'subscribed', branch: 'main-id', seq: server.seq })
+    await settle()
+    expect(gets('/board')).toHaveLength(2)
+    expect(snap().cards.map((c) => c.id)).toContain('late')
+  })
+
   it('drops a refetch that answers after the Board closed', async () => {
     seed()
     const ws = await openLive()
@@ -384,7 +398,7 @@ describe('a Member is unaffected', () => {
     expect(gets('/changes')).toEqual([])
     ws.receive(server.external([card('d')])) // leaves a gap
     await settle()
-    expect(gets('/changes').map((r) => r.path)).toEqual(['/api/branches/main-id/changes?after=16'])
+    expect(gets('/changes').map((r) => r.path)).toEqual(['/api/branches/main-id/changes?after=15']) // with the last one of the Board, to compare
     expect(gets('/board')).toHaveLength(1)
     expect(snap().cards.map((c) => c.id)).toEqual(['a', 'b', 'c', 'd'])
     expect(snap().seq).toBe(18)

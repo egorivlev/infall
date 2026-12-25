@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { BoardSnapshot, Member, SessionSnapshot } from '../../lib'
@@ -264,6 +264,34 @@ describe('top bar and rail', () => {
 })
 
 describe('search', () => {
+  it.each([
+    ['Latin', { key: 'k', code: 'KeyK', metaKey: true }],
+    ['Russian', { key: 'л', code: 'KeyK', metaKey: true }],
+    ['Greek', { key: 'κ', code: 'KeyK', ctrlKey: true }],
+  ])('⌘K goes to Search on a %s keyboard', (_, keys) => {
+    signedIn(MEMBER)
+    render(<App />)
+    expect(fireEvent.keyDown(document.body, keys)).toBe(false) // taken
+    expect(screen.getByRole('combobox', { name: 'Search Cards' })).toHaveFocus()
+  })
+
+  it('leaves AltGr and K alone: it types a letter on some keyboards', () => {
+    signedIn(MEMBER)
+    render(<App />)
+    expect(fireEvent.keyDown(document.body, { key: 'ł', code: 'KeyK', ctrlKey: true, altKey: true })).toBe(true)
+    expect(fireEvent.keyDown(document.body, { key: 'k', code: 'KeyK', ctrlKey: true, altKey: true })).toBe(true)
+    expect(screen.getByRole('combobox', { name: 'Search Cards' })).not.toHaveFocus()
+  })
+
+  it('⌘, opens Settings on a Russian keyboard too, and not from another sign in the place of the comma', () => {
+    signedIn(MEMBER)
+    render(<App />)
+    expect(fireEvent.keyDown(document.body, { key: 'w', code: 'Comma', metaKey: true })).toBe(true) // Dvorak: ⌘W
+    expect(window.location.pathname).toBe('/')
+    expect(fireEvent.keyDown(document.body, { key: 'б', code: 'Comma', metaKey: true })).toBe(false)
+    expect(window.location.pathname).toMatch(/^\/settings/)
+  })
+
   it('focuses on Ctrl-K and on Cmd-K', async () => {
     signedIn(MEMBER)
     const user = userEvent.setup()

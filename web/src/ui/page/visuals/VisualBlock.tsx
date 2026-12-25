@@ -7,6 +7,7 @@ import type { BlockHandlers, Draft, VisualResult } from '../BlockTools'
 import { keyboardTaken } from '../../board/focus'
 import { inOneLine, inTextArea } from '../../board/typedIn'
 import { UNSENT_MESSAGE, offerUnsent } from '../../board/useBoardActions'
+import { useUnsent } from '../../unsent'
 import { VisualFrame } from './VisualFrame'
 
 const INDENT = '  '
@@ -74,6 +75,17 @@ function VisualEditor({ n, title, source, draft, onFinish, onAbandon }: EditorPr
     if (!commit && start.restored) offerUnsent([result.title, result.source].filter(Boolean).join('\n\n'), () => UNSENT_MESSAGE)
     onFinish(result)
   }
+  // Not saved by leaving it, so not by leaving the page either.
+  useUnsent({
+    words: () => {
+      const typed = []
+      const name = titleRef.current?.value ?? initial.title
+      const code = sourceRef.current?.value ?? initial.source
+      if (name !== initial.title) typed.push(name)
+      if (code !== initial.source) typed.push(code)
+      return finished.current || typed.length === 0 ? null : typed.join('\n')
+    },
+  })
   const run = () => setPreview((p) => ({ source: sourceRef.current?.value ?? p.source, run: p.run + 1 }))
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {

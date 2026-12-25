@@ -228,6 +228,10 @@ describe('a result of other code', () => {
 })
 
 describe('the editor', () => {
+  const tabOut = (field: HTMLElement) => {
+    fireEvent.keyDown(field, { key: 'Tab' })
+    fireEvent.blur(field)
+  }
   const edit = () => {
     open()
     fireEvent.click(button('Edit'))
@@ -268,13 +272,36 @@ describe('the editor', () => {
       { fake: 'setRunEnv', block: 'r1', env: 'analysis' },
     ])
   })
+  it('what is wrong in a field is said when Tab leaves it, never when a press does: the button pressed would move', () => {
+    desktop()
+    setRun(undefined, '')
+    edit()
+    const env = envField()!
+    fireEvent.change(env, { target: { value: 'my lab​' } })
+    fireEvent.blur(env)
+    expect(env).not.toHaveAttribute('aria-invalid')
+    tabOut(env)
+    expect(env).toHaveAttribute('aria-invalid', 'true')
+    fireEvent.blur(env)
+    expect(env).toHaveAttribute('aria-invalid', 'true')
+
+    fireEvent.change(language(), { target: { value: 'other' } })
+    const id = inRow().getByRole('textbox', { name: 'Language id' })
+    tabOut(id)
+    expect(id).not.toHaveAttribute('aria-invalid') // merely left
+    fireEvent.change(id, { target: { value: 'Has kell' } })
+    fireEvent.blur(id)
+    expect(id).not.toHaveAttribute('aria-invalid')
+    tabOut(id)
+    expect(id).toHaveAttribute('aria-invalid', 'true')
+  })
   it('free text is allowed for the environment; one that cannot be a name is said under the field', () => {
     setRun(undefined, 'analysis')
     edit()
     const env = envField()!
     expect(env).toHaveValue('analysis')
     fireEvent.change(env, { target: { value: 'my lab​' } })
-    fireEvent.blur(env)
+    tabOut(env)
     expect(inRow().getByText(/An environment name is one line of at most 60 characters/)).toBeInTheDocument()
     expect(env).toHaveAttribute('aria-invalid', 'true')
     fireEvent.click(button('Done'))

@@ -69,8 +69,21 @@ describe('header and list', () => {
     expect(b.getByText('Connection')).toHaveClass('qs-kind', 'qs-kind--connection')
     expect(b.getByText('Board: main')).toBeInTheDocument()
     expect(block('k1').querySelector('.qs-item__title')).toHaveTextContent('Noise-induced plateaus → Reward plateaus')
-    expect(b.getByText('may explain')).toHaveClass('qs-item__meta')
+    expect(b.getByText('directed · may explain')).toHaveClass('qs-item__meta')
     expect(b.getByText("via Mei's AI · 14 Nov")).toBeInTheDocument()
+  })
+
+  it.each([
+    ['contradicts', 'at large depth', 'contradicts · at large depth'],
+    ['directed', 'is redirected to', 'directed · is redirected to'],
+    ['contradicts', 'Contradicts the bound', 'Contradicts the bound'],
+    ['related', 'same method', 'same method'],
+    ['contradicts', undefined, 'contradicts'],
+  ] as const)('names the kind of a Connection (%s, label %s)', async (kind, label, meta) => {
+    fake.show(connectionSuggestion('k1', { connection: { from: 'c1', to: 'c2', kind, label } }, { meta: label ?? kind }))
+    renderPanel()
+    await settle()
+    expect(block('k1').querySelector('.qs-item__meta')!.textContent).toBe(meta)
   })
 
   it('says "a former Member" for someone who is no longer on the team', async () => {
@@ -363,7 +376,7 @@ describe('empty and loading', () => {
     await settle()
     expect(screen.getByRole('heading', { name: 'No Suggestions' })).toBeInTheDocument()
     expect(
-      screen.getByText("When a Member's AI proposes a Source or a Connection, it appears here for the team to review."),
+      screen.getByText("What a Member's AI proposes appears here for the team to review: a Source, a Connection, a new Card, text or a Visual for a Page, or a group of Cards."),
     ).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Set up AI access' })).toHaveAttribute('href', '/settings/ai')
     expect(screen.getByTestId('suggestions-count')).toHaveTextContent('0 pending')
@@ -462,6 +475,20 @@ describe('M20: a new Card', () => {
     expect(excerpt).not.toHaveTextContent('Fifth line')
     expect(b.getByText("via Mei's AI · claude-opus-4 · 14 Nov")).toBeInTheDocument()
     expect(b.getByRole('button', { name: 'Accept' })).toBeEnabled()
+  })
+
+  it('shows its text as its Page will, without the marks', async () => {
+    const text = '# Limits\n\nA **hard** bound:\n\n$$\nn \\ge 3\n$$\n\nThe rest'
+    fake.show(cardSuggestion('n1', { new_card: { title: 'Decoder limits', status: 'idea', text } }))
+    renderPanel()
+    await settle()
+    const excerpt = block('n1').querySelector<HTMLElement>('.qs-item__excerpt')!
+    expect(within(excerpt).getByRole('heading', { name: 'Limits' })).toBeInTheDocument()
+    expect(within(excerpt).getByText('hard').tagName).toBe('STRONG')
+    // The fourth line is in a formula: that is shown whole.
+    expect(excerpt.querySelector('.katex-display')).not.toBeNull()
+    expect(excerpt.textContent).not.toMatch(/[#*]|\$\$|The rest/)
+    expect(excerpt.textContent).toMatch(/…$/)
   })
 
   it('accepting calls suggestions.accept, shows the new Card on the Board and opens its Page', async () => {
@@ -597,7 +624,7 @@ describe('a group Suggestion', () => {
   const GROUP = {
     new_frame: 'Decoders',
     cards: [
-      { key: 'n1', title: 'Union-find decoder', summary: 'Near-linear time', status: 'reading' as const, text: 'Line one\nLine two' },
+      { key: 'n1', title: 'Union-find decoder', summary: 'Near-linear time', status: 'reading' as const, text: 'Line **one**\nLine two' },
       { key: 'n2', title: 'MWPM decoder', visuals: [{ title: 'Matching graph', source: '<b id="secret">graph</b>' }] },
     ],
     connections: [{ from: 'n1', to: 'n2', kind: 'directed' as const, label: 'is faster than' }],

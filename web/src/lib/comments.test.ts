@@ -213,3 +213,211 @@ describe('For you', () => {
     expect(state().counts).toEqual({})
   })
 })
+
+describe('after a reconnect that could not bring them', () => {
+  let down: string[] = [] // paths that fail
+  const status = () => sync.store.getState().snapshot.status
+
+  async function reconnect(ws: FakeSocket) {
+    ws.drop()
+    await vi.advanceTimersByTimeAsync(1000)
+    const next = FakeSocket.last()
+    next.open()
+    next.receive({ type: 'subscribed', branch: server.branch.id, seq: server.seq })
+    await settle()
+    return next
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    down = []
+    vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+      const res = await server.fetch(path, init)
+      if (down.includes(path)) throw new Error('down')
+      return res
+    })
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('the counts, For you and the open thread are tried again until they are in, each for itself, and the state says so', async () => {
+    server.addComment('c1', 'First', [], OTHER.id)
+    const ws = await openLive()
+    const stop = comments.watch('c1')
+    await settle()
+    const told: string[] = []
+    const off = forYou.onMention((i) => told.push(i.comment))
+    down = ['/api/comments/counts', '/api/for-you', '/api/cards/c1/comments']
+    server.now = 5000
+    const mention = server.addComment('c1', 'While away @Me', [ME.id], OTHER.id)
+    await reconnect(ws)
+    expect(status()).toBe('reconnecting')
+    expect(thread('c1')).toMatchObject({ status: 'ready' }) // what was there stays
+    expect(thread('c1')!.comments).toHaveLength(1)
+    expect(vi.getTimerCount()).toBe(3)
+    down = ['/api/for-you']
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(state().counts.c1).toEqual({ open: 2, resolved: false })
+    expect(thread('c1')!.comments).toHaveLength(2)
+    expect(told).toEqual([])
+    expect(status()).toBe('reconnecting')
+    expect(vi.getTimerCount()).toBe(1)
+    down = []
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(state().forYou).toMatchObject({ status: 'ready', unseen: 1 })
+    expect(told).toEqual([mention.id]) // the notice comes with it
+    expect(status()).toBe('live')
+    expect(vi.getTimerCount()).toBe(0)
+    expect(['/api/comments/counts', '/api/for-you', '/api/cards/c1/comments'].map(asked)).toEqual([3, 4, 3])
+    off()
+    stop()
+  })
+
+  it('so are those a frame says are new', async () => {
+    const ws = await openLive()
+    comments.watch('c1')
+    await settle()
+    down = ['/api/comments/counts', '/api/for-you', '/api/cards/c1/comments']
+    server.addComment('c1', 'New @Me', [ME.id], OTHER.id)
+    ws.receive(server.commentsFrame('c1'))
+    ws.receive(server.forYouFrame())
+    await settle()
+    expect(status()).toBe('reconnecting')
+    down = []
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(state().counts.c1).toEqual({ open: 1, resolved: false })
+    expect(thread('c1')!.comments).toHaveLength(1)
+    expect(state().forYou.items).toHaveLength(1)
+    expect(status()).toBe('live')
+  })
+
+  /** Opens another Branch while they are owed, or while the connection is down, and brings its connection up. */
+  async function openOther() {
+    await sync.open('try')
+    await settle()
+    const next = FakeSocket.last()
+    next.open()
+    next.receive({ type: 'subscribed', branch: 'try-id', seq: 0 })
+    await settle()
+  }
+  it.each(['they are still owed', 'the connection is down'] as const)('another Branch opened while %s: they are not forgotten', async (when) => {
+    server.fork('try', { branch: 'main-id', seq: 0 })
+    server.addComment('c1', 'First', [], OTHER.id)
+    const ws = await openLive()
+    comments.watch('c1')
+    await settle()
+    const told: string[] = []
+    const off = forYou.onMention((i) => told.push(i.comment))
+    down = ['/api/comments/counts', '/api/for-you', '/api/cards/c1/comments']
+    server.now = 5000
+    const mention = server.addComment('c1', 'While away @Me', [ME.id], OTHER.id)
+    if (when === 'they are still owed') await reconnect(ws)
+    else ws.drop()
+    await openOther()
+    expect(status()).toBe('reconnecting') // what is shown is from before
+    down = []
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(state().counts.c1).toEqual({ open: 2, resolved: false })
+    expect(thread('c1')!.comments).toHaveLength(2)
+    expect(state().forYou).toMatchObject({ status: 'ready', unseen: 1 })
+    expect(told).toEqual([mention.id])
+    expect(status()).toBe('live')
+    expect(vi.getTimerCount()).toBe(0)
+    off()
+  })
+  it('another Branch opened as usual asks for each once', async () => {
+    server.fork('try', { branch: 'main-id', seq: 0 })
+    await openLive()
+    const before = ['/api/comments/counts', '/api/for-you'].map(asked)
+    await openOther()
+    expect(['/api/comments/counts', '/api/for-you'].map(asked)).toEqual(before.map((n) => n + 1))
+    expect(status()).toBe('live')
+  })
+  it('are refetched when the first connection after opening failed', async () => {
+    await sync.open()
+    await settle()
+    server.addComment('c1', 'Meanwhile @Me', [ME.id], OTHER.id)
+    await reconnect(FakeSocket.last())
+    expect(state().counts.c1).toEqual({ open: 1, resolved: false })
+    expect(state().forYou.unseen).toBe(1)
+  })
+
+  it('a thread nobody looks at any more is not asked for', async () => {
+    const ws = await openLive()
+    const stop = comments.watch('c1')
+    await settle()
+    down = ['/api/cards/c1/comments']
+    await reconnect(ws)
+    expect(status()).toBe('reconnecting')
+    stop()
+    const before = asked('/api/cards/c1/comments')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(asked('/api/cards/c1/comments')).toBe(before)
+    expect(status()).toBe('live')
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it.each(['close', 'sign out'] as const)('nothing is left running on %s', async (how) => {
+    const ws = await openLive()
+    comments.watch('c1')
+    await settle()
+    down = ['/api/comments/counts', '/api/for-you', '/api/cards/c1/comments']
+    await reconnect(ws)
+    expect(vi.getTimerCount()).toBe(3)
+    if (how === 'close') sync.close()
+    else sessionStore.setState({ status: 'signed_out' }, true)
+    expect(vi.getTimerCount()).toBe(0)
+    const before = server.requests.length
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(server.requests).toHaveLength(before)
+  })
+
+  it('what comes while one is asked for is asked for once more after it, not beside it', async () => {
+    const ws = await openLive()
+    let release!: () => void
+    const slow = new Promise<void>((r) => (release = r))
+    let open = 0
+    let most = 0
+    vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+      if (path !== '/api/comments/counts') return server.fetch(path, init)
+      most = Math.max(most, ++open)
+      const res = await server.fetch(path, init)
+      await slow
+      open--
+      return res
+    })
+    const before = asked('/api/comments/counts')
+    for (const text of ['one', 'two', 'three']) {
+      server.addComment('c1', text, [], OTHER.id)
+      ws.receive(server.commentsFrame('c1'))
+    }
+    await settle()
+    release()
+    await settle()
+    expect(asked('/api/comments/counts')).toBe(before + 2)
+    expect(state().counts.c1).toEqual({ open: 3, resolved: false })
+    // nor beside one the interface asks for itself
+    server.addComment('c1', 'four', [], OTHER.id)
+    const own = comments.reloadCounts()
+    ws.receive(server.commentsFrame('c1'))
+    await own
+    await settle()
+    expect(most).toBe(1)
+    expect(state().counts.c1).toEqual({ open: 4, resolved: false })
+  })
+})
+
+describe('a Comment the server took although the session ended meanwhile', () => {
+  it('is said to be in, and is not put into the next session’s thread', async () => {
+    let answer!: () => void
+    server.commentGate = new Promise<void>((done) => (answer = done))
+    const posted = comments.post('c1', 'Once')
+    await settle()
+    sessionStore.setState({ status: 'signed_out' }, true)
+    sessionStore.setState({ status: 'signed_in', member: ME }, true)
+    answer()
+    expect((await posted).text).toBe('Once')
+    expect(commentsInternal.store.getState().threads.c1?.comments ?? []).toEqual([])
+  })
+})

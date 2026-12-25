@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::app::{Shared, blocking, in_order};
+use crate::app::{Shared, blocking, in_order, to_its_end};
 use crate::auth::MemberOrAdmin;
 use crate::error::{ApiError, ApiJson};
 use crate::live::Hub;
@@ -113,17 +113,22 @@ pub async fn create_todo(
         created_at: st.clock.now(),
         card,
     };
-    let _order = st.hub.todo_order.lock().await;
-    let stored = blocking(&st, {
-        let todo = todo.clone();
-        move |s| s.insert_todo(&todo)
+    let own = st.clone();
+    to_its_end(&st, async move {
+        let st = own;
+        let _order = st.hub.todo_order.lock().await;
+        let stored = blocking(&st, {
+            let todo = todo.clone();
+            move |s| s.insert_todo(&todo)
+        })
+        .await?;
+        if !stored {
+            return Err(ApiError::BadRequest(BAD_OWNER.to_string()));
+        }
+        broadcast(&st).await?;
+        Ok(Json(json!({ "todo": todo })))
     })
-    .await?;
-    if !stored {
-        return Err(ApiError::BadRequest(BAD_OWNER.to_string()));
-    }
-    broadcast(&st).await?;
-    Ok(Json(json!({ "todo": todo })))
+    .await
 }
 
 /// Tells an absent field from an explicit `null`.
@@ -151,48 +156,53 @@ pub async fn patch_todo(
     ApiJson(body): ApiJson<PatchTodo>,
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_id(&id)?;
-    // Held from the read to the broadcast, so the rules are checked against what is
-    // then changed.
-    let _order = in_order(&st, &st.hub.todo_order).await?;
-    let mut todo = blocking(&st, move |s| s.todo(id))
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    let is_owner = todo.owner == who.id() || acts_for_a_name(&st, &todo).await?;
-    if !is_owner && todo.created_by != who.id() {
-        return Err(ApiError::Forbidden(
-            "Only its owner or whoever added it can change a To-do.",
-        ));
-    }
-    if body.done.is_some() && !is_owner {
-        return Err(ApiError::Forbidden(
-            "Only its owner can tick or untick a To-do.",
-        ));
-    }
-    let before = todo.clone();
-    if let Some(text) = &body.text {
-        todo.text = clean_text(text)?;
-    }
-    if let Some(card) = body.card {
-        todo.card = card.map(clean_card).transpose()?;
-    }
-    if let Some(done) = body.done
-        && done != todo.done
-    {
-        todo.done = done;
-        todo.done_at = done.then(|| st.clock.now());
-    }
-    if todo != before {
-        let stored = blocking(&st, {
-            let todo = todo.clone();
-            move |s| s.update_todo(&todo)
-        })
-        .await?;
-        if !stored {
-            return Err(ApiError::NotFound);
+    let own = st.clone();
+    to_its_end(&st, async move {
+        let st = own;
+        // Held from the read to the broadcast, so the rules are checked against what is
+        // then changed.
+        let _order = in_order(&st, &st.hub.todo_order).await?;
+        let mut todo = blocking(&st, move |s| s.todo(id))
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        let is_owner = todo.owner == who.id() || acts_for_a_name(&st, &todo).await?;
+        if !is_owner && todo.created_by != who.id() {
+            return Err(ApiError::Forbidden(
+                "Only its owner or whoever added it can change a To-do.",
+            ));
         }
-        broadcast(&st).await?;
-    }
-    Ok(Json(json!({ "todo": todo })))
+        if body.done.is_some() && !is_owner {
+            return Err(ApiError::Forbidden(
+                "Only its owner can tick or untick a To-do.",
+            ));
+        }
+        let before = todo.clone();
+        if let Some(text) = &body.text {
+            todo.text = clean_text(text)?;
+        }
+        if let Some(card) = body.card {
+            todo.card = card.map(clean_card).transpose()?;
+        }
+        if let Some(done) = body.done
+            && done != todo.done
+        {
+            todo.done = done;
+            todo.done_at = done.then(|| st.clock.now());
+        }
+        if todo != before {
+            let stored = blocking(&st, {
+                let todo = todo.clone();
+                move |s| s.update_todo(&todo)
+            })
+            .await?;
+            if !stored {
+                return Err(ApiError::NotFound);
+            }
+            broadcast(&st).await?;
+        }
+        Ok(Json(json!({ "todo": todo })))
+    })
+    .await
 }
 
 pub async fn delete_todo(
@@ -201,19 +211,26 @@ pub async fn delete_todo(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_id(&id)?;
-    let _order = in_order(&st, &st.hub.todo_order).await?;
-    let todo = blocking(&st, move |s| s.todo(id))
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    if todo.owner != who.id() && todo.created_by != who.id() && !acts_for_a_name(&st, &todo).await?
-    {
-        return Err(ApiError::Forbidden(
-            "Only its owner or whoever added it can delete a To-do.",
-        ));
-    }
-    if !blocking(&st, move |s| s.delete_todo(id)).await? {
-        return Err(ApiError::NotFound);
-    }
-    broadcast(&st).await?;
-    Ok(Json(json!({})))
+    let own = st.clone();
+    to_its_end(&st, async move {
+        let st = own;
+        let _order = in_order(&st, &st.hub.todo_order).await?;
+        let todo = blocking(&st, move |s| s.todo(id))
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        if todo.owner != who.id()
+            && todo.created_by != who.id()
+            && !acts_for_a_name(&st, &todo).await?
+        {
+            return Err(ApiError::Forbidden(
+                "Only its owner or whoever added it can delete a To-do.",
+            ));
+        }
+        if !blocking(&st, move |s| s.delete_todo(id)).await? {
+            return Err(ApiError::NotFound);
+        }
+        broadcast(&st).await?;
+        Ok(Json(json!({})))
+    })
+    .await
 }

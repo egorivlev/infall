@@ -402,6 +402,7 @@ export function createSuggestions(boardSync: BoardSync) {
   let pending: Edit[] = []
   // What the items on show were built from: nothing is rebuilt while all of it is the same.
   let shown: { list: Suggestion[]; world: SuggestionWorld } | null = null
+  let frames = 0 // how many lists `suggestions` frames have brought: an answer one of them overtook is left aside
 
   function worldNow(): SuggestionWorld {
     const { snapshot, pages } = boardSync.store.getState()
@@ -472,8 +473,9 @@ export function createSuggestions(boardSync: BoardSync) {
   async function reload(): Promise<void> {
     const me = member('read')
     const at = open()
+    const before = frames
     const { suggestions: list } = await request<{ suggestions: Suggestion[] }>('GET', `/api/suggestions?branch=${encodeURIComponent(at.id)}`)
-    if (boardSync.internal.target()?.token === at.token && self()?.id === me.id) setList(list)
+    if (boardSync.internal.target()?.token === at.token && self()?.id === me.id && before === frames) setList(list)
   }
 
   // Shows `edit` at once, sends the request, then takes the server's answer; a failure takes the edit back.
@@ -593,8 +595,11 @@ export function createSuggestions(boardSync: BoardSync) {
     boardSync.internal.watch((e) => {
       if (e.type === 'closed') forget()
       else if (!isMember()) return
-      else if (e.type === 'suggestions') setList(e.suggestions)
-      else void reload().catch(() => {}) // opened, or back after a drop: frames sent meanwhile are not repeated
+      else if (e.type === 'suggestions') {
+        frames++
+        setList(e.suggestions)
+      } else if (e.type === 'opened') void reload().catch(() => {})
+      else if (e.type === 'reconnected') boardSync.internal.owe(open().token, reload) // frames sent meanwhile are not repeated
     }),
     // Forget the list when the session ends, becomes a Guest's, or changes hands.
     (() => {

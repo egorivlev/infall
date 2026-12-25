@@ -14,6 +14,17 @@ describe('cardChoices', () => {
     expect(choose(cards, 'quark').shown).toEqual([])
   })
 
+  it('finds across accents, Unicode forms and spaces, as Search Cards does', () => {
+    const choose = createCardChoices()
+    const cards = [c('1', 'Schro\u0308dinger  equation'), c('2', 'P ≠ NP'), c('3', 'P = NP'), c('4', 'Infall™'), c('5', 'Мой учёт'), c('6', '')]
+    expect(ids(choose(cards, 'schrodinger   equation'))).toEqual(['1'])
+    expect(ids(choose(cards, 'Schrödinger'))).toEqual(['1'])
+    expect(ids(choose(cards, 'p = np'))).toEqual(['3'])
+    expect(ids(choose(cards, '™'))).toEqual(['4'])
+    expect(ids(choose(cards, 'мой учет'))).toEqual(['5'])
+    expect(choose(cards, '\u0301').total).toBe(0) // an accent by itself is not every Card
+  })
+
   it('shows at most 50 and says how many there are', () => {
     const r = createCardChoices()(Array.from({ length: 120 }, (_, i) => c(String(i), `Card ${i}`)), '')
     expect(r.shown).toHaveLength(50)

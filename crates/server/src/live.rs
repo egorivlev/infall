@@ -117,7 +117,8 @@ pub struct Hub {
     editing: Mutex<Editing>,
     next_connection: AtomicU64,
     /// Held across a To-do change and its `todos` frame, so frames go out in the order of
-    /// the changes.
+    /// the changes; also while a Member is removed, whose To-dos go too, and while a Workspace
+    /// file is brought in. Taken after the Workspace lock by whoever needs both.
     pub todo_order: tokio::sync::Mutex<()>,
     /// How many `todos` frames have been broadcast; changed only under `todo_order`.
     todos_version: AtomicU64,
@@ -946,10 +947,11 @@ pub(crate) mod tests {
         let st = Arc::new(AppState {
             config: Config::for_tests("."),
             store: Arc::new(MemoryStore::new()),
-            workspace: RwLock::new(workspace),
+            workspace: Arc::new(RwLock::new(workspace)),
             hub: Hub::default(),
             throttle: Throttle::default(),
             tool_rate: RateLimit::default(),
+            import_tickets: Default::default(),
             lookup_rate: RateLimit::default(),
             pdf_fetch_rate: RateLimit::default(),
             searching: crate::files::SearchTurns::default(),

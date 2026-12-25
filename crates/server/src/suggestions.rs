@@ -12,6 +12,7 @@ use infall_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::OwnedRwLockReadGuard;
 use uuid::Uuid;
 
 use crate::app::{Shared, blocking, in_order, to_its_end};
@@ -961,11 +962,12 @@ fn told(s: &SuggestionRecord) -> Option<MemberId> {
 /// `who` may see (not held, or their own) is returned instead. The inner `Err` is a
 /// sentence for the model. Reads the Workspace and never changes it.
 ///
-/// `ws` is the caller's read guard: holding it means the Board the draft is checked
-/// against is still the head when the Suggestion is stored.
+/// `ws` is the caller's read guard: holding it until the Suggestion is stored means the Board
+/// the draft was checked against is still the head then. Storing it and telling the others
+/// run `to_its_end`.
 pub async fn propose(
     st: &Shared,
-    ws: &Workspace,
+    ws: OwnedRwLockReadGuard<Workspace>,
     branch: BranchId,
     who: MemberId,
     hold: bool,
@@ -981,45 +983,50 @@ pub async fn propose(
         Ok(d) => d,
         Err(sentence) => return Ok(Err(sentence)),
     };
-    let _order = in_order(st, &st.hub.suggestion_order).await?;
-    let waiting = pending(st, branch).await?;
-    if let Some(existing) = waiting
-        .iter()
-        .find(|s| visible_to(s, who) && same_proposal(s, &draft))
-    {
-        return Ok(Ok(existing.clone()));
-    }
-    if waiting.len() >= MAX_PENDING_PER_BRANCH {
-        return Ok(Err(format!(
-            "This Branch already has {MAX_PENDING_PER_BRANCH} pending Suggestions. A Member has to review some before more can be added."
-        )));
-    }
-    let suggestion = SuggestionRecord {
-        id: Uuid::new_v4(),
-        branch,
-        kind: draft.kind,
-        card: draft.card,
-        source: draft.source,
-        connection: draft.connection,
-        new_card: draft.new_card,
-        block: draft.block,
-        group: draft.group,
-        reason: draft.reason,
-        created_by: who,
-        model: draft.model,
-        created_at: st.clock.now(),
-        state: SuggestionState::Pending,
-        decided_by: None,
-        decided_at: None,
-        held: hold,
-    };
-    blocking(st, {
-        let suggestion = suggestion.clone();
-        move |s| s.insert_suggestion(&suggestion)
+    let own = st.clone();
+    to_its_end(st, async move {
+        let (st, _head) = (&own, ws);
+        let _order = in_order(st, &st.hub.suggestion_order).await?;
+        let waiting = pending(st, branch).await?;
+        if let Some(existing) = waiting
+            .iter()
+            .find(|s| visible_to(s, who) && same_proposal(s, &draft))
+        {
+            return Ok(Ok(existing.clone()));
+        }
+        if waiting.len() >= MAX_PENDING_PER_BRANCH {
+            return Ok(Err(format!(
+                "This Branch already has {MAX_PENDING_PER_BRANCH} pending Suggestions. A Member has to review some before more can be added."
+            )));
+        }
+        let suggestion = SuggestionRecord {
+            id: Uuid::new_v4(),
+            branch,
+            kind: draft.kind,
+            card: draft.card,
+            source: draft.source,
+            connection: draft.connection,
+            new_card: draft.new_card,
+            block: draft.block,
+            group: draft.group,
+            reason: draft.reason,
+            created_by: who,
+            model: draft.model,
+            created_at: st.clock.now(),
+            state: SuggestionState::Pending,
+            decided_by: None,
+            decided_at: None,
+            held: hold,
+        };
+        blocking(st, {
+            let suggestion = suggestion.clone();
+            move |s| s.insert_suggestion(&suggestion)
+        })
+        .await?;
+        broadcast(st, branch, told(&suggestion)).await?;
+        Ok(Ok(suggestion))
     })
-    .await?;
-    broadcast(st, branch, told(&suggestion)).await?;
-    Ok(Ok(suggestion))
+    .await
 }
 
 // ---------------------------------------------------------------- handlers
@@ -1175,24 +1182,29 @@ async fn seen_by(st: &Shared, raw_id: &str, who: MemberId) -> Result<SuggestionR
 /// Moves a Suggestion from `from` to `to` and tells the Branch's subscribers.
 async fn decide(
     st: &Shared,
-    raw_id: &str,
+    raw_id: String,
     who: MemberId,
     from: SuggestionState,
     to: SuggestionState,
     by: Option<MemberId>,
 ) -> Result<Json<Value>, ApiError> {
-    let _order = in_order(st, &st.hub.suggestion_order).await?;
-    let id = seen_by(st, raw_id, who).await?.id;
-    let decided = by.map(|by| (by, st.clock.now()));
-    let moved = blocking(st, move |s| s.decide_suggestion(id, from, to, decided)).await?;
-    let suggestion = blocking(st, move |s| s.suggestion(id))
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    if !moved {
-        return Err(ApiError::AlreadyDecided);
-    }
-    broadcast(st, suggestion.branch, told(&suggestion)).await?;
-    Ok(Json(json!({ "suggestion": suggestion })))
+    let own = st.clone();
+    to_its_end(st, async move {
+        let st = own;
+        let _order = in_order(&st, &st.hub.suggestion_order).await?;
+        let id = seen_by(&st, &raw_id, who).await?.id;
+        let decided = by.map(|by| (by, st.clock.now()));
+        let moved = blocking(&st, move |s| s.decide_suggestion(id, from, to, decided)).await?;
+        let suggestion = blocking(&st, move |s| s.suggestion(id))
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        if !moved {
+            return Err(ApiError::AlreadyDecided);
+        }
+        broadcast(&st, suggestion.branch, told(&suggestion)).await?;
+        Ok(Json(json!({ "suggestion": suggestion })))
+    })
+    .await
 }
 
 pub async fn reject(
@@ -1202,7 +1214,7 @@ pub async fn reject(
 ) -> Result<Json<Value>, ApiError> {
     decide(
         &st,
-        &id,
+        id,
         who.id(),
         SuggestionState::Pending,
         SuggestionState::Rejected,
@@ -1219,7 +1231,7 @@ pub async fn reopen(
 ) -> Result<Json<Value>, ApiError> {
     decide(
         &st,
-        &id,
+        id,
         who.id(),
         SuggestionState::Rejected,
         SuggestionState::Pending,
@@ -1235,23 +1247,28 @@ pub async fn share(
     MemberOrAdmin(who): MemberOrAdmin,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _order = in_order(&st, &st.hub.suggestion_order).await?;
-    let found = seen_by(&st, &id, who.id()).await?;
-    if !found.held {
-        return Err(ApiError::NotFound);
-    }
-    if found.state != SuggestionState::Pending {
-        return Err(ApiError::AlreadyDecided);
-    }
-    let id = found.id;
-    if !blocking(&st, move |s| s.share_suggestion(id)).await? {
-        return Err(ApiError::AlreadyDecided);
-    }
-    let suggestion = blocking(&st, move |s| s.suggestion(id))
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    broadcast(&st, suggestion.branch, None).await?;
-    Ok(Json(json!({ "suggestion": suggestion })))
+    let own = st.clone();
+    to_its_end(&st, async move {
+        let st = own;
+        let _order = in_order(&st, &st.hub.suggestion_order).await?;
+        let found = seen_by(&st, &id, who.id()).await?;
+        if !found.held {
+            return Err(ApiError::NotFound);
+        }
+        if found.state != SuggestionState::Pending {
+            return Err(ApiError::AlreadyDecided);
+        }
+        let id = found.id;
+        if !blocking(&st, move |s| s.share_suggestion(id)).await? {
+            return Err(ApiError::AlreadyDecided);
+        }
+        let suggestion = blocking(&st, move |s| s.suggestion(id))
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        broadcast(&st, suggestion.branch, None).await?;
+        Ok(Json(json!({ "suggestion": suggestion })))
+    })
+    .await
 }
 
 #[cfg(test)]

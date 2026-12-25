@@ -1,13 +1,17 @@
 // M3: the Merge review screen (9a).
 import { StrictMode } from 'react'
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { ConflictVM } from '../../lib'
 
 const fake = await vi.hoisted(async () => (await import('./testkit')).createFakeLib())
 vi.mock('../../lib', () => fake.lib)
 
 const { MergeReview } = await import('./MergeReview')
+const { toasts, useToasts } = await import('../board/toastStore')
+const { navigate } = await import('../shell/router')
+const { useRoute } = await import('../shell/useRoute')
 const { ALL_DECIDED, apiError, DELETED, decidedWith, IDLE, MAIN, QEC, READY, STATUS, TITLE } = await import('./testkit')
 
 const { store, calls, impl } = fake
@@ -23,7 +27,9 @@ beforeEach(() => {
   go('/merge?from=try-QEC&into=main')
 })
 afterEach(() => {
+  act(() => fake.reset()) // no words left in it: leaving the review would offer them to the next test
   cleanup()
+  toasts.clear()
   vi.useRealTimers()
 })
 
@@ -339,6 +345,27 @@ describe('a Conflict', () => {
     expect(within(block(1)).queryByRole('textbox')).toBeNull()
   })
 
+  it('choosing "Edit by hand" by click, Enter or Space puts the keyboard at the end of its field; the arrows stay on the options', async () => {
+    const user = userEvent.setup()
+    renderReview()
+    const byHand = () => within(block(1)).getByRole('radio', { name: /Edit by hand/ })
+    const field = () => within(block(1)).getByRole<HTMLTextAreaElement>('textbox')
+    await user.click(byHand())
+    expect(field()).toHaveFocus()
+    expect(field().selectionStart).toBe('Threshold ≈ 0.57% (MWPM)'.length)
+
+    await user.click(radios(1)[0]!)
+    await user.keyboard('{ArrowUp}')
+    expect(byHand()).toHaveFocus()
+    expect(byHand()).toBeChecked()
+    await user.keyboard(' ') // chosen already: into its field
+    expect(field()).toHaveFocus()
+    act(() => byHand().focus())
+    await user.keyboard('{Enter}')
+    expect(field()).toHaveFocus()
+    expect(field()).toHaveValue('Threshold ≈ 0.57% (MWPM)')
+  })
+
   it('starts "Edit by hand" empty when the source value is empty', async () => {
     store.setState({ ...READY, conflicts: [{ ...TITLE, source: { text: '(empty)' } }] }, true)
     const user = userEvent.setup()
@@ -480,6 +507,187 @@ describe('merging', () => {
     // The next decision clears it (the data layer does).
     await user.click(radios(1)[0]!)
     expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  describe('words written by hand that the updated review holds no more are offered to copy', () => {
+    const MINE = 'Threshold ≈ 1%, or 0.57% with MWPM'
+    const offered = () => useToasts.getState().items.map((t) => [t.message, t.text])
+    /** A review built anew, as the data layer does: nothing in it is an object of the one before. */
+    const updated = (conflicts: ConflictVM[]) =>
+      act(() => {
+        store.setState({ status: 'loading' })
+        store.setState({ ...READY, conflicts: structuredClone(conflicts), decided: conflicts.filter((c) => c.choice !== null).length, replanned: true }, true)
+      })
+    const write = async (text: string) => {
+      const user = userEvent.setup()
+      renderReview()
+      await user.click(within(block(1)).getByRole('radio', { name: /Edit by hand/ }))
+      fireEvent.change(within(block(1)).getByRole('textbox'), { target: { value: text } })
+      return user
+    }
+
+    it('its Conflict is gone', async () => {
+      await write(MINE)
+      updated([STATUS, DELETED])
+      expect(offered()).toEqual([['“Threshold ≈ 1% · Title” is no longer a Conflict, so what you wrote for it is not used. What you typed is below.', MINE]])
+    })
+
+    it('its Conflict is about other values now', async () => {
+      await write(MINE)
+      updated([{ ...TITLE, target: { text: 'Threshold ≈ 1.1%' } }, STATUS])
+      expect(offered()).toEqual([['“Threshold ≈ 1% · Title” was changed again, so it needs a new decision. What you typed is below.', MINE]])
+    })
+
+    it('the review could not be prepared again', async () => {
+      await write(MINE)
+      act(() => store.setState({ ...IDLE, status: 'error', errorCode: 'network', source: QEC, target: MAIN }, true))
+      expect(offered()).toEqual([['The review could not be updated, so what you wrote for “Threshold ≈ 1% · Title” is not used. What you typed is below.', MINE]])
+    })
+
+    it('not when they are still there, were never typed, or were given up for a Branch’s value', async () => {
+      const user = await write(MINE)
+      updated([{ ...TITLE, choice: { custom: MINE } }, STATUS])
+      expect(within(block(1)).getByRole('textbox')).toHaveValue(MINE)
+      await user.click(radios(1)[0]!)
+      updated([STATUS])
+      updated([TITLE])
+      await user.click(within(block(1)).getByRole('radio', { name: /Edit by hand/ })) // only what it starts from
+      updated([STATUS])
+      expect(offered()).toEqual([])
+    })
+
+    it('not after the Merge went through', async () => {
+      await write(MINE)
+      act(() => store.setState({ status: 'merged', result: { seq: 41, changes: 3 } }))
+      expect(offered()).toEqual([])
+    })
+  })
+
+  describe('leaving the review offers the words written by hand to copy', () => {
+    const MINE = 'Threshold ≈ 1%, or 0.57% with MWPM'
+    const SUMMARY: ConflictVM = { ...TITLE, id: 'c1:summary', key: { entity: 'c1', field: 'summary' }, field: 'summary', source: { text: 'Measured' }, target: { text: 'Computed' } }
+    const offered = () => useToasts.getState().items.map((t) => [t.message, t.text])
+    const settled = () => act(() => new Promise<void>((done) => setTimeout(done, 20)))
+    /** The review where the shell has it: on its own address, and gone from any other. */
+    const Host = () => (useRoute().name === 'merge' ? <MergeReview from="try-QEC" into="main" /> : <p>Another screen</p>)
+    const written = (...conflicts: [ConflictVM, string][]) =>
+      store.setState({ ...READY, conflicts: conflicts.map(([c, custom]) => ({ ...c, choice: { custom } })), decided: conflicts.length }, true)
+    const asks = () => {
+      const e = new Event('beforeunload', { cancelable: true })
+      act(() => void window.dispatchEvent(e))
+      return e.defaultPrevented
+    }
+    const LEFT = 'You left the review before merging, so what you wrote for “Threshold ≈ 1% · Title” is not used. What you typed is below.'
+
+    it.each([
+      ['Cancel', () => userEvent.click(screen.getByRole('link', { name: 'Cancel' }))],
+      ['another screen', async () => act(() => navigate('/todos'))],
+      ['Back', async () => act(() => (go('/'), void window.dispatchEvent(new PopStateEvent('popstate'))))],
+    ])('by %s', async (_how, leave) => {
+      written([TITLE, MINE])
+      render(<Host />)
+      await leave()
+      expect(screen.getByText('Another screen')).toBeInTheDocument()
+      await waitFor(() => expect(offered()).toEqual([[LEFT, MINE]]))
+    })
+
+    it('all of them in one message, each with its name', async () => {
+      written([TITLE, MINE], [SUMMARY, 'Measured, and computed'])
+      renderReview().unmount()
+      await waitFor(() =>
+        expect(offered()).toEqual([
+          [
+            'You left the review before merging, so what you wrote for 2 Conflicts is not used. What you typed is below.',
+            `Threshold ≈ 1% · Title:\n${MINE}\n\nThreshold ≈ 1% · Summary:\nMeasured, and computed`,
+          ],
+        ]),
+      )
+    })
+
+    it('when the session ends, which empties the review before it goes', async () => {
+      written([TITLE, MINE])
+      const { unmount } = renderReview()
+      act(() => store.setState(IDLE, true))
+      unmount()
+      await waitFor(() => expect(offered()).toEqual([[LEFT, MINE]]))
+    })
+
+    it('not when nothing was typed, or after the Merge', async () => {
+      written([TITLE, TITLE.source.text])
+      renderReview().unmount()
+      written([TITLE, MINE])
+      const { unmount } = renderReview()
+      act(() => store.setState({ status: 'merged', result: { seq: 41, changes: 3 } }))
+      unmount()
+      await settled()
+      expect(offered()).toEqual([])
+    })
+
+    it('not while the review only starts twice under StrictMode', async () => {
+      written([TITLE, MINE])
+      render(
+        <StrictMode>
+          <MergeReview from="try-QEC" into="main" />
+        </StrictMode>,
+      )
+      await settled()
+      expect(offered()).toEqual([])
+    })
+
+    it.each([
+      ['goes through: nothing', null, []],
+      [
+        'does not: the words',
+        apiError(409, 'stale'),
+        [['The Merge did not go through after you left the review, so what you wrote for “Threshold ≈ 1% · Title” is not used. What you typed is below.', MINE]],
+      ],
+    ])('left while the Merge is on its way, and it %s', async (_what, error, expected) => {
+      written([TITLE, MINE])
+      let answer = () => {}
+      impl.apply = () => {
+        store.setState({ status: 'applying' })
+        return new Promise<void>((done, fail) => (answer = () => (error ? fail(error) : done())))
+      }
+      const { unmount } = renderReview()
+      await userEvent.click(mergeButton())
+      unmount()
+      await settled()
+      expect(offered()).toEqual([])
+      expect(asks()).toBe(true) // not known to have arrived
+      answer()
+      await settled()
+      expect(offered()).toEqual(expected)
+      toasts.clear()
+      expect(asks()).toBe(false)
+    })
+
+    it('signed out while the Merge is on its way: nothing is kept, also when someone else is there by then', async () => {
+      act(() => toasts.signedIn('ana'))
+      written([TITLE, MINE])
+      let answer = () => {}
+      impl.apply = () => {
+        store.setState({ status: 'applying' })
+        return new Promise<void>((_, fail) => (answer = () => fail(apiError(409, 'stale'))))
+      }
+      const { unmount } = renderReview()
+      await userEvent.click(mergeButton())
+      unmount()
+      act(() => toasts.signedOut())
+      expect(asks()).toBe(false)
+      act(() => toasts.signedIn('mei'))
+      answer()
+      await settled()
+      expect(offered()).toEqual([])
+    })
+
+    it('closing or reloading the window: the browser asks, only while there are such words', () => {
+      renderReview()
+      expect(asks()).toBe(false)
+      act(() => written([TITLE, MINE]))
+      expect(asks()).toBe(true)
+      act(() => store.setState({ status: 'merged', result: { seq: 41, changes: 3 } }))
+      expect(asks()).toBe(false)
+    })
   })
 
   it('shows any other failure as a plain sentence by the buttons, and clears it on the next try', async () => {

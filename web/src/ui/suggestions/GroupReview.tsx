@@ -1,8 +1,20 @@
 import { useEffect, useState } from 'react'
 import { canCheckConnection, groupStart, suggestions, toggleCard } from '../../lib'
 import type { CardVM, GroupChoice, GroupFull, SuggestionVM } from '../../lib'
+import { MarkdownView } from '../page/MarkdownView'
 import { VisualFrame } from '../page/visuals/VisualFrame'
 import { STATUS_WORD, acceptGroupWords, firstLines } from './words'
+
+/** The first lines of a suggested Card's text, as its Page will show them. */
+export function CardText({ text }: { text: string }) {
+  const { first, more } = firstLines(text)
+  return (
+    <div className="qs-item__excerpt qs-item__excerpt--text">
+      <MarkdownView text={first} />
+      {more && '…'}
+    </div>
+  )
+}
 
 /** A Visual a Suggestion proposes: its caption and **Show**. Its source is not run, nor put in the page, until Show. */
 export function ShowVisual({ caption, source }: { caption: string; source: string }) {
@@ -143,7 +155,7 @@ export function GroupReview({ vm, cards, pending, busy, held, onAccept, children
                   <span className="qs-part__status">{STATUS_WORD[c.status ?? 'idea']}</span>
                   {why && <span className="qs-part__why">{why}</span>}
                   {c.summary && <p className="qs-item__excerpt">{c.summary}</p>}
-                  {c.text && <p className="qs-item__excerpt">{firstLines(c.text)}</p>}
+                  {c.text && <CardText text={c.text} />}
                   {(c.visuals ?? []).map((v, i) => (
                     <ShowVisual key={i} caption={v.title ?? ''} source={v.source} />
                   ))}

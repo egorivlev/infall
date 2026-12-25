@@ -3,6 +3,7 @@
 import { create } from 'zustand'
 import { undo } from '../../lib'
 import type { UndoResult } from '../../lib'
+import { letter } from '../keys'
 import { arrowRun } from './arrowRun'
 import { toasts, useToasts } from './toastStore'
 
@@ -36,14 +37,6 @@ export function ariaKeys(direction: UndoDirection): string {
 }
 
 type KeyLike = Pick<KeyboardEvent, 'key' | 'code' | 'shiftKey' | 'metaKey' | 'ctrlKey' | 'altKey' | 'isComposing'>
-
-// The letter of a key: what the layout produces when that is a Latin letter, else the physical key (a Cyrillic or
-// Greek layout still has its Z where QWERTY has it).
-function letter(e: KeyLike): string {
-  if (e.key.length === 1 && /[a-z]/i.test(e.key)) return e.key.toLowerCase()
-  const m = /^Key([A-Z])$/.exec(e.code ?? '')
-  return m ? m[1]!.toLowerCase() : ''
-}
 
 /**
  * Cmd+Z / Shift+Cmd+Z on a Mac; Ctrl+Z / Shift+Ctrl+Z / Ctrl+Y elsewhere. Never with Alt (Option), never with both

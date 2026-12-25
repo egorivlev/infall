@@ -2,18 +2,18 @@ import { memo } from 'react'
 import { NodeResizeControl } from '@xyflow/react'
 import type { NodeProps, ResizeDragEvent, ResizeParams } from '@xyflow/react'
 import { ops } from '../../../lib'
+import { FRAME_MIN_H, FRAME_MIN_W } from '../geometry'
 import { InlineText } from '../InlineText'
+import { KeptMark } from '../KeptMark'
 import type { FrameNodeType } from '../types'
 import { ui, useBoardUi } from '../uiStore'
 import { useBoardActions } from '../useBoardActions'
 import { useZoomLevel } from '../useZoomLevel'
 
 const CORNERS = ['top-left', 'top-right', 'bottom-left', 'bottom-right'] as const
-const MIN_W = 160
-const MIN_H = 120
 
 function FrameNodeImpl({ id, data, selected }: NodeProps<FrameNodeType>) {
-  const { frame, count } = data
+  const { frame, count, kept } = data
   const level = useZoomLevel()
   const readOnly = useBoardUi((s) => s.readOnly)
   const editing = useBoardUi((s) => s.editing?.id === id && s.editing.field === 'title')
@@ -37,6 +37,7 @@ function FrameNodeImpl({ id, data, selected }: NodeProps<FrameNodeType>) {
       data-testid={`frame-${id}`}
     >
       <div className="qb-frame__label">
+        {kept && <KeptMark />}
         {editing ? (
           <InlineText
             initial={frame.title}
@@ -66,8 +67,8 @@ function FrameNodeImpl({ id, data, selected }: NodeProps<FrameNodeType>) {
           <NodeResizeControl
             key={c}
             position={c}
-            minWidth={MIN_W}
-            minHeight={MIN_H}
+            minWidth={FRAME_MIN_W}
+            minHeight={FRAME_MIN_H}
             className="qb-frame__corner"
             onResizeEnd={onResizeEnd}
           />

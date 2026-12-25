@@ -95,4 +95,31 @@ describe('Login', () => {
     await user.tab()
     expect(screen.getByText('Enter your password.')).toBeInTheDocument()
   })
+
+  it('says nothing of an empty field that is merely left', async () => {
+    const user = userEvent.setup()
+    render(<Login />)
+    await user.click(screen.getByLabelText('Email'))
+    await user.tab() // to the password
+    await user.tab()
+    expect(screen.queryByText(/^Enter your/)).toBeNull()
+    await user.click(screen.getByLabelText('Email'))
+    await user.click(screen.getByLabelText('Password'))
+    expect(screen.queryByText(/^Enter your/)).toBeNull()
+  })
+
+  it('never moves the form under a press; a wrong address left by Tab is said', async () => {
+    const user = userEvent.setup()
+    render(<Login />)
+    await user.type(screen.getByLabelText('Email'), 'mei@')
+    await user.pointer({ keys: '[MouseLeft>]', target: screen.getByRole('button', { name: 'Sign in' }) })
+    expect(screen.queryByText('Enter a valid email address.')).toBeNull()
+    await user.pointer({ keys: '[/MouseLeft]' })
+    expect(screen.getByText('Enter a valid email address.')).toBeInTheDocument() // the press itself asked
+    cleanup()
+    render(<Login />)
+    await user.type(screen.getByLabelText('Email'), 'mei@')
+    await user.tab()
+    expect(screen.getByText('Enter a valid email address.')).toBeInTheDocument()
+  })
 })

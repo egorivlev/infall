@@ -1,4 +1,4 @@
-import { useId } from 'react'
+import { useId, useRef } from 'react'
 import type { Ref } from 'react'
 
 type Props = {
@@ -6,7 +6,12 @@ type Props = {
   name: string
   value: string
   onChange: (value: string) => void
-  onBlur?: () => void
+  /**
+   * Called when Tab leaves the field with something in it: the moment to say what is wrong with that. Not for an empty
+   * field, which was merely left. And not when a press elsewhere takes the focus: an error coming or going then would
+   * move what is being pressed, and the press would miss it. Sending the form checks everything.
+   */
+  onLeave?: () => void
   type?: string
   autoComplete?: string
   hint?: string
@@ -21,8 +26,9 @@ type Props = {
 }
 
 /** Visible label, input, optional hint (always shown), then the error. */
-export function Field({ label, name, value, onChange, onBlur, type = 'text', autoComplete, hint, error, min, mono, disabled, placeholder, maxLength, inputRef }: Props) {
+export function Field({ label, name, value, onChange, onLeave, type = 'text', autoComplete, hint, error, min, mono, disabled, placeholder, maxLength, inputRef }: Props) {
   const id = useId()
+  const tab = useRef(false)
   const hintId = `${id}-hint`
   const errorId = `${id}-error`
   const described = [hint ? hintId : '', error ? errorId : ''].filter(Boolean).join(' ') || undefined
@@ -46,7 +52,13 @@ export function Field({ label, name, value, onChange, onBlur, type = 'text', aut
         aria-invalid={error ? true : undefined}
         aria-describedby={described}
         onChange={(e) => onChange(e.target.value)}
-        onBlur={onBlur}
+        onKeyDown={(e) => {
+          tab.current = e.key === 'Tab'
+        }}
+        onBlur={() => {
+          if (tab.current && value.trim() !== '') onLeave?.()
+          tab.current = false
+        }}
         spellCheck={false}
       />
       {hint && (

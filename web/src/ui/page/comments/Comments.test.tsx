@@ -9,7 +9,9 @@ import { sessionStore } from '../../../lib/session-store'
 import { FakeServer, FakeSocket, GUEST, ME, OTHER, settle } from '../../../lib/testing'
 import type { Member } from '../../../lib'
 import { workspace, workspaceStore } from '../../../lib/workspace'
+import { toasts, useToasts } from '../../board/toastStore'
 import { pagePanel } from '../../bridge'
+import { clearSigningOut, noteSigningOut } from '../../shell/sessionEnd'
 import { Comments } from './Comments'
 
 const ANA: Member = { ...OTHER, name: 'Ana Ruiz' }
@@ -43,6 +45,10 @@ beforeEach(async () => {
 
 afterEach(() => {
   cleanup()
+  noteSigningOut() // nothing written in one test is there in the next
+  act(() => sessionStore.setState({ status: 'signed_out' }, true))
+  clearSigningOut()
+  act(() => toasts.clear())
   board.close()
   act(() => pagePanel.close())
   act(() => sessionStore.setState({ status: 'signed_out' }, true))
@@ -164,6 +170,206 @@ describe('writing', () => {
     render(<Comments card="c1" />)
     await flush()
     expect(section().getByText('Comments here are for you alone: this Workspace has one Member. They went with it to the Team server.')).toBeInTheDocument()
+  })
+})
+
+describe('a Comment that was not sent', () => {
+  const box = () => section().getByRole<HTMLTextAreaElement>('combobox', { name: /Start the thread|Add a Comment/ })
+  const show = async (card = 'c1') => {
+    const shown = render(<Comments card={card} />)
+    await flush()
+    return shown
+  }
+  const write = async (text: string) => {
+    const shown = await show()
+    fireEvent.change(box(), { target: { value: text } })
+    return shown
+  }
+
+  it('is there again when the Page opens again, on its own Card only', async () => {
+    const shown = await write('Half a thought')
+    shown.rerender(<Comments card="c2" />)
+    await flush()
+    expect(box()).toHaveValue('')
+    shown.unmount()
+    await show('c1')
+    expect(box()).toHaveValue('Half a thought')
+    expect(box()).not.toHaveFocus()
+  })
+
+  it('so is the change to one of yours, with its field open, and Cancel gives it up', async () => {
+    server.addComment('c1', 'Mine', [], ME.id)
+    const shown = await show()
+    fireEvent.click(section().getByRole('button', { name: 'Edit your Comment' }))
+    fireEvent.change(section().getByRole('combobox', { name: 'Your Comment' }), { target: { value: 'Mine, better' } })
+    shown.unmount()
+    const again = await show()
+    const field = section().getByRole('combobox', { name: 'Your Comment' })
+    expect(field).toHaveValue('Mine, better')
+    expect(field).not.toHaveFocus()
+    fireEvent.click(section().getByRole('button', { name: 'Cancel' }))
+    expect(section().getByText('Mine')).toBeInTheDocument()
+    again.unmount()
+    await show()
+    expect(section().queryByRole('combobox', { name: 'Your Comment' })).toBeNull()
+  })
+
+  it('that is sent while its Page is closed is not there again', async () => {
+    let answer!: () => void
+    server.commentGate = new Promise<void>((done) => (answer = done))
+    const shown = await write('On its way')
+    fireEvent.click(section().getByRole('button', { name: 'Add Comment' }))
+    shown.unmount()
+    await act(async () => answer())
+    await flush()
+    await show()
+    expect(section().getByText('On its way')).toBeInTheDocument()
+    expect(box()).toHaveValue('')
+  })
+
+  describe('on its way while the Page is closed and opened again', () => {
+    const gate = () => {
+      let answer!: () => void
+      server.commentGate = new Promise<void>((done) => (answer = done))
+      return async () => {
+        await act(async () => answer())
+        await flush()
+      }
+    }
+
+    it('a new one is not sent twice', async () => {
+      const answer = gate()
+      const shown = await write('Once')
+      fireEvent.click(section().getByRole('button', { name: 'Add Comment' }))
+      await flush()
+      shown.unmount()
+      await show()
+      expect(box()).toHaveValue('Once')
+      fireEvent.click(section().getByRole('button', { name: 'Adding…' }))
+      fireEvent.keyDown(box(), { key: 'Enter', metaKey: true })
+      await flush()
+      await answer()
+      expect(sent()).toHaveLength(1)
+      expect(box()).toHaveValue('')
+      expect(section().getAllByText('Once')).toHaveLength(1)
+      expect(section().getByRole('button', { name: 'Add Comment' })).toBeInTheDocument()
+    })
+
+    it('one that fails says so where it is now, and can be sent again', async () => {
+      const answer = gate()
+      server.commentFail = { status: 429, code: 'too_many', message: 'Too many Comments at once.' }
+      const shown = await write('Once')
+      fireEvent.click(section().getByRole('button', { name: 'Add Comment' }))
+      await flush()
+      shown.unmount()
+      await show()
+      await answer()
+      expect(section().getByRole('alert')).toHaveTextContent('The Comment could not be added. Too many Comments at once.')
+      expect(box()).toHaveValue('Once')
+      fireEvent.click(section().getByRole('button', { name: 'Add Comment' }))
+      await flush()
+      expect(section().queryByRole('alert')).toBeNull()
+      expect(section().getAllByText('Once')).toHaveLength(1)
+    })
+
+    it('a change is not sent twice, and its field closes when it is in', async () => {
+      server.addComment('c1', 'Mine', [], ME.id)
+      const answer = gate()
+      const shown = await show()
+      fireEvent.click(section().getByRole('button', { name: 'Edit your Comment' }))
+      fireEvent.change(section().getByRole('combobox', { name: 'Your Comment' }), { target: { value: 'Mine, better' } })
+      fireEvent.click(section().getByRole('button', { name: 'Done' }))
+      await flush()
+      shown.unmount()
+      await show()
+      fireEvent.click(section().getByRole('button', { name: 'Changing…' }))
+      await flush()
+      await answer()
+      expect(sent()).toHaveLength(1)
+      expect(section().queryByRole('combobox', { name: 'Your Comment' })).toBeNull()
+      expect(section().getByText('Mine, better')).toBeInTheDocument()
+    })
+
+    it('one the server took although the session ended is not there to be sent again', async () => {
+      const answer = gate()
+      await write('Once')
+      fireEvent.click(section().getByRole('button', { name: 'Add Comment' }))
+      await flush()
+      act(() => sessionStore.setState({ status: 'signed_out' }, true))
+      act(() => sessionStore.setState({ status: 'signed_in', member: ME }, true))
+      await answer()
+      expect(box()).toHaveValue('')
+      expect(section().queryByRole('alert')).toBeNull()
+    })
+  })
+
+  it('a change opened, typed back and typed on in a Page opened again stays open', async () => {
+    server.addComment('c1', 'Mine', [], ME.id)
+    const shown = await show()
+    fireEvent.click(section().getByRole('button', { name: 'Edit your Comment' }))
+    const field = () => section().getByRole('combobox', { name: 'Your Comment' })
+    fireEvent.change(field(), { target: { value: 'Mine, better' } })
+    shown.unmount()
+    await show()
+    fireEvent.change(field(), { target: { value: 'Mine' } })
+    expect(field()).toHaveValue('Mine')
+  })
+
+  it('stays for the same Member when the session merely ended, and is never shown to another', async () => {
+    const shown = await write('For my eyes')
+    act(() => sessionStore.setState({ status: 'signed_out' }, true))
+    act(() => sessionStore.setState({ status: 'signed_in', member: ME }, true))
+    expect(box()).toHaveValue('For my eyes')
+    act(() => sessionStore.setState({ status: 'signed_in', member: ANA }, true))
+    await flush()
+    expect(box()).toHaveValue('')
+    act(() => sessionStore.setState({ status: 'signed_in', member: ME }, true))
+    await flush()
+    expect(box()).toHaveValue('')
+    shown.unmount()
+  })
+
+  it('goes when the Member signs out', async () => {
+    await write('For my eyes')
+    noteSigningOut()
+    act(() => sessionStore.setState({ status: 'signed_out' }, true))
+    clearSigningOut()
+    act(() => sessionStore.setState({ status: 'signed_in', member: ME }, true))
+    await flush()
+    expect(box()).toHaveValue('')
+  })
+
+  it('is offered for copying when the Comment it was to change is deleted elsewhere', async () => {
+    const mine = server.addComment('c1', 'Mine', [], ME.id)
+    await show()
+    fireEvent.click(section().getByRole('button', { name: 'Edit your Comment' }))
+    fireEvent.change(section().getByRole('combobox', { name: 'Your Comment' }), { target: { value: 'Mine, better' } })
+    server.comments = server.comments.filter((c) => c.id !== mine.id)
+    act(() => ws.receive(server.commentsFrame('c1')))
+    await flush()
+    await act(() => new Promise<void>((done) => setTimeout(done, 5)))
+    expect(section().queryByRole('combobox', { name: 'Your Comment' })).toBeNull()
+    expect(useToasts.getState().items.map((t) => [t.message, t.text])).toEqual([['What you were typing was not saved. What you typed is below.', 'Mine, better']])
+  })
+})
+
+describe('Add Comment', () => {
+  it('cannot be used while there is nothing to add, and the keyboard goes on in the field after it was pressed', async () => {
+    const user = userEvent.setup()
+    render(<Comments card="c1" />)
+    await flush()
+    const button = section().getByRole('button', { name: 'Add Comment' })
+    expect(button).toBeDisabled()
+    const field = section().getByRole('combobox')
+    fireEvent.change(field, { target: { value: '   ' } })
+    expect(button).toBeDisabled()
+    await user.type(field, 'Hello')
+    expect(button).toBeEnabled()
+    await user.click(button)
+    await flush()
+    expect(section().getByText('Hello')).toBeInTheDocument()
+    expect(section().getByRole('button', { name: 'Add Comment' })).toBeDisabled()
+    expect(section().getByRole('combobox')).toHaveFocus()
   })
 })
 

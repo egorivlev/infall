@@ -106,13 +106,15 @@ function Area({ typedOnly = false }: { typedOnly?: boolean }) {
   )
 }
 
-/** The toasts of a Board or a Page. */
-export function Toast() {
+/** The toasts of a Board or a Page. `over`: of a panel in front of those, which then shows them instead (the PDF reader). */
+export function Toast({ over = false }: { over?: boolean }) {
   useLayoutEffect(() => {
-    useToastAreas.setState((s) => ({ count: s.count + 1 }))
-    return () => useToastAreas.setState((s) => ({ count: s.count - 1 }))
-  }, [])
-  return <Area />
+    const add = (n: 1 | -1) => useToastAreas.setState((s) => ({ count: s.count + n, over: s.over + (over ? n : 0) }))
+    add(1)
+    return () => add(-1)
+  }, [over])
+  const covered = useToastAreas((s) => s.over > 0) && !over
+  return covered ? null : <Area />
 }
 
 /** For every other screen of a signed-in Member: the typed words only, and nothing while a Board or a Page shows toasts. */

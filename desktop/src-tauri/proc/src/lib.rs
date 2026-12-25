@@ -190,6 +190,46 @@ pub fn make_private_dir(dir: &Path) -> io::Result<()> {
     builder.create(dir)
 }
 
+/// How many bytes this user can still write to the disk the folder `dir` is on. `None` when
+/// the system does not say.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut disk = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: `dir` ends in a NUL and outlives the call; `disk` has the size it writes.
+        let disk = unsafe {
+            if libc::statvfs(dir.as_ptr(), disk.as_mut_ptr()) != 0 {
+                return None;
+            }
+            disk.assume_init()
+        };
+        // Of different widths on macOS and Linux.
+        #[allow(clippy::unnecessary_cast)]
+        (disk.f_bavail as u64).checked_mul(disk.f_frsize as u64)
+    }
+    #[cfg(windows)]
+    {
+        disk::free_space(dir)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// [`free_space`], with what the system would make room for: macOS keeps files it can delete
+/// when the room is needed (caches, what is in iCloud too), and Finder counts them as free. More
+/// than this cannot be written; that all of it can, at once, is not certain.
+pub fn free_space_at_most(dir: &Path) -> Option<u64> {
+    let now = free_space(dir)?;
+    #[cfg(target_os = "macos")]
+    let now = now.max(purgeable::free_space(dir).unwrap_or(0));
+    Some(now)
+}
+
 /// Is `path` a file this user could execute?
 pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
@@ -304,6 +344,100 @@ mod job {
     }
 }
 
+/// macOS: the room on a disk as the system counts it for something the person asked for. Five
+/// calls into CoreFoundation, which every Mac program links anyway; no crate is needed.
+#[cfg(target_os = "macos")]
+mod purgeable {
+    use std::ffi::c_void;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::null;
+
+    type Ref = *const c_void;
+    /// `kCFNumberSInt64Type`.
+    const SINT64: isize = 4;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        // Since macOS 10.13; the app needs 11.
+        static kCFURLVolumeAvailableCapacityForImportantUsageKey: Ref;
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: Ref,
+            path: *const u8,
+            length: isize,
+            is_directory: u8,
+        ) -> Ref;
+        fn CFURLCopyResourcePropertyForKey(
+            url: Ref,
+            key: Ref,
+            value: *mut Ref,
+            error: *mut Ref,
+        ) -> u8;
+        fn CFNumberGetValue(number: Ref, kind: isize, value: *mut i64) -> u8;
+        fn CFRelease(object: Ref);
+    }
+
+    /// `None` when it is not known; some disks say 0.
+    pub fn free_space(dir: &Path) -> Option<u64> {
+        let path = dir.as_os_str().as_bytes();
+        let mut bytes = 0i64;
+        // SAFETY: `path` is as long as said and outlives the call that copies it. What
+        // "Create" and "Copy" return is this function's own, looked at for null, and released
+        // once. The property of that key is a CFNumber.
+        let known = unsafe {
+            let length = isize::try_from(path.len()).ok()?;
+            let url = CFURLCreateFromFileSystemRepresentation(null(), path.as_ptr(), length, 1);
+            if url.is_null() {
+                return None;
+            }
+            let mut value: Ref = null();
+            let key = kCFURLVolumeAvailableCapacityForImportantUsageKey;
+            let found =
+                CFURLCopyResourcePropertyForKey(url, key, &mut value, std::ptr::null_mut()) != 0;
+            CFRelease(url);
+            if !found || value.is_null() {
+                return None;
+            }
+            let read = CFNumberGetValue(value, SINT64, &mut bytes) != 0;
+            CFRelease(value);
+            read
+        };
+        known.then_some(bytes)?.try_into().ok()
+    }
+}
+
+/// Windows: the room on a disk. One more call into kernel32, as in `job`.
+#[cfg(windows)]
+mod disk {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            free_to_caller: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+
+    pub fn free_space(dir: &Path) -> Option<u64> {
+        let dir: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let mut free = 0u64;
+        // SAFETY: `dir` ends in a NUL and outlives the call; the two others may be null.
+        let known = unsafe {
+            GetDiskFreeSpaceExW(
+                dir.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (known != 0).then_some(free)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,6 +454,53 @@ mod tests {
 
     fn no_warning(old: &str, new: &str) {
         panic!("no warning expected, got {old} for {new}");
+    }
+
+    #[test]
+    fn the_room_left_on_a_disk_is_known_and_a_missing_folder_has_none() {
+        let here = free_space(&std::env::temp_dir()).unwrap();
+        // More than a kilobyte, less than any disk: it is in bytes.
+        assert!(here > 1024 && here < 1 << 60, "{here}");
+        assert_eq!(free_space(Path::new("no such folder")), None);
+    }
+
+    #[test]
+    fn what_the_system_would_make_room_for_is_never_less_than_the_room_there_is() {
+        let dir = std::env::temp_dir();
+        let at_most = free_space_at_most(&dir).unwrap();
+        // Other programs write meanwhile.
+        let now = free_space(&dir).unwrap().saturating_sub(1 << 30);
+        assert!(at_most >= now && at_most < 1 << 60, "{at_most} {now}");
+        assert_eq!(free_space_at_most(Path::new("no such folder")), None);
+        // It is asked for each time, and gives back what it takes.
+        for _ in 0..100 {
+            assert!(free_space_at_most(&dir).is_some());
+        }
+    }
+
+    /// The figure Finder shows, by the system's own tool, for what the two would differ in.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_room_on_a_mac_is_what_the_system_says_for_important_things() {
+        let script = "ObjC.import('Foundation'); \
+            const url = $.NSURL.fileURLWithPath($.NSTemporaryDirectory()); \
+            const key = 'NSURLVolumeAvailableCapacityForImportantUsageKey'; \
+            String(url.resourceValuesForKeysError($([key]), null).objectForKey(key).js)";
+        let said = Command::new("osascript")
+            .args(["-l", "JavaScript", "-e", script])
+            .output();
+        let said = said.ok().and_then(|o| String::from_utf8(o.stdout).ok());
+        let Some(said) = said.and_then(|s| s.trim().parse::<u64>().ok()) else {
+            eprintln!("SKIPPED: osascript did not say the room on this disk");
+            return;
+        };
+        let ours = free_space_at_most(&std::env::temp_dir()).unwrap();
+        let now = free_space(&std::env::temp_dir()).unwrap();
+        // They are asked one after the other, on a disk that is in use.
+        assert!(
+            ours.abs_diff(said.max(now)) < 1 << 30,
+            "{ours} {said} {now}"
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // Settings in the shell: how it opens, which sections each person sees, and that every control applies at once.
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { BoardSnapshot, HistorySnapshot, Member, RunnerSetup, SessionSnapshot } from '../../lib'
 
 const h = vi.hoisted(() => ({
@@ -11,6 +11,7 @@ const h = vi.hoisted(() => ({
   runner: { available: false, reason: 'browser' } as RunnerSetup,
   configure: vi.fn(async () => {}),
   logout: vi.fn(async () => {}),
+  serverVersion: vi.fn(async (): Promise<string | null> => '0.9.3'),
   exportFile: vi.fn(async () => ({ name: 'Physics group.infall', bytes: new Uint8Array([1, 2, 3]) })),
 }))
 const noAi = vi.hoisted(() => ({
@@ -21,7 +22,7 @@ vi.mock('../../lib', () => ({
   useForYou: () => ({ status: 'ready', items: [], unseen: 0 }),
   forYou: { reload: async () => {}, seen: async () => {}, onMention: () => () => {} },
   useWorkspace: () => ({ status: 'ready', kind: h.kind, preset: h.preset }),
-  workspace: { load: async () => {}, current: () => ({ status: 'ready', kind: h.kind, preset: h.preset }), rename: async (n: string) => n, loadTutorial: async () => null, saveTutorial: async () => {}, exportFile: () => h.exportFile() },
+  workspace: { load: async () => {}, current: () => ({ status: 'ready', kind: h.kind, preset: h.preset }), rename: async (n: string) => n, loadTutorial: async () => null, saveTutorial: async () => {}, exportFile: () => h.exportFile(), serverVersion: () => h.serverVersion() },
   useAi: () => noAi.snapshot,
   ai: { refresh: async () => {}, models: async () => [] },
   useSession: () => h.session,
@@ -241,6 +242,19 @@ describe('Board', () => {
     expect(screen.getByText('Larger')).toBeInTheDocument()
     expect(screen.getByText('Back to 100 %')).toBeInTheDocument()
   })
+
+  it.each([
+    ['MacIntel', 'Option', '⌘A', '⌘Z'],
+    ['Win32', 'Alt', 'Ctrl+A', 'Ctrl+Z'],
+  ])('names every key of the Board, as on this computer (%s)', (platform, alt, all, back) => {
+    const spy = vi.spyOn(window.navigator, 'platform', 'get').mockReturnValue(platform)
+    onTestFinished(() => spy.mockRestore())
+    go('/settings/board')
+    render(<App />)
+    const keys = within(screen.getByRole('group', { name: 'Keys on the Board' }))
+    for (const key of ['Tab', 'Space', 'F', 'Enter', 'O', 'I', 'Arrows', 'Delete', 'Esc', alt, all, back]) expect(keys.getAllByText(key, { selector: 'kbd' })).not.toHaveLength(0)
+    expect(keys.getByText('Select it and keep it while Tab moves on; again to let it go')).toBeInTheDocument()
+  })
 })
 
 describe('Runs', () => {
@@ -308,7 +322,7 @@ describe('Workspace and About', () => {
     go('/settings/workspace')
     render(<App />)
     const card = screen.getByRole('group', { name: 'Workspace file' })
-    expect(card).toHaveTextContent(/Members come as names only/)
+    expect(card).toHaveTextContent('One file with every Branch and its history, Checkpoints, To-dos, Comments, Suggestions and the PDFs of Sources. Members come as names only: no emails, passwords, invites, access tokens or AI keys. Guests are left out, and so are Suggestions that only another Member can see.')
     await userEvent.click(within(card).getByRole('button', { name: 'Export Workspace file…' }))
     await waitFor(() => expect(within(card).getByRole('status')).toHaveTextContent('Exported “Physics group.infall”.'))
     expect(saveBinaryFile).toHaveBeenCalledWith({ suggestedName: 'Physics group.infall', bytes: new Uint8Array([1, 2, 3]) })
@@ -353,9 +367,38 @@ describe('Workspace and About', () => {
     expect(screen.getByRole('link', { name: 'Source Serif 4' })).toHaveAttribute('href', '/licenses/LICENSE-Source-Serif-4.txt')
   })
 
-  it('About in a browser', () => {
+  const fact = (name: string) => screen.getByText(name, { selector: 'dt' }).closest('div')!.querySelector('dd')!
+  it('About in a browser: the server’s version, in a row that is there from the start, so nothing moves', async () => {
+    let answer!: (version: string | null) => void
+    h.serverVersion.mockReturnValueOnce(new Promise((r) => (answer = r)))
     go('/settings/about')
     render(<App />)
     expect(screen.getByText('In a browser')).toBeInTheDocument()
+    expect(fact('Server')).toHaveTextContent('…')
+    await act(async () => answer('0.9.3'))
+    expect(fact('Server')).toHaveTextContent(/^0\.9\.3$/)
+  })
+
+  it('About: a server that does not say, or cannot be asked', async () => {
+    h.serverVersion.mockResolvedValueOnce(null)
+    go('/settings/about')
+    const view = render(<App />)
+    await waitFor(() => expect(fact('Server')).toHaveTextContent('Does not say its version'))
+    view.unmount()
+    h.serverVersion.mockRejectedValueOnce(new Error('offline'))
+    render(<App />)
+    await waitFor(() => expect(fact('Server')).toHaveTextContent('Could not be asked for its version'))
+  })
+
+  it('About in the desktop app: a Team server beside the app; a Local Workspace has none', async () => {
+    ;(globalThis as { infallDesktop?: unknown }).infallDesktop = { version: '0.12.0' }
+    go('/settings/about')
+    const view = render(<App />)
+    await waitFor(() => expect(fact('Server')).toHaveTextContent('0.9.3'))
+    expect(fact('Infall')).toHaveTextContent('Desktop app 0.12.0')
+    view.unmount()
+    h.kind = 'local'
+    render(<App />)
+    expect(screen.queryByText('Server')).toBeNull()
   })
 })

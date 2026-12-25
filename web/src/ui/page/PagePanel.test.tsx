@@ -703,6 +703,21 @@ describe('Page panel: Sources', () => {
     expect(screen.queryByRole('alert')).toBeNull() // the error clears as soon as it is fixed
   })
 
+  it('says what is wrong with it when Tab leaves the field, and neither says nor unsays it when a press does', () => {
+    open()
+    fireEvent.click(screen.getByRole('button', { name: '+ Add Source' }))
+    const field = form('Add Source').getByLabelText('URL or DOI')
+    fireEvent.change(field, { target: { value: 'the library' } })
+    fireEvent.blur(field)
+    expect(screen.queryByRole('alert')).toBeNull()
+    fireEvent.keyDown(field, { key: 'Tab' })
+    fireEvent.blur(field)
+    expect(screen.getByRole('alert')).toHaveTextContent('This needs a URL')
+    fireEvent.change(field, { target: { value: '' } })
+    fireEvent.blur(field)
+    expect(screen.getByRole('alert')).toHaveTextContent('This needs a URL')
+  })
+
   it('finds a Source that is already in Infall and attaches that one instead of making a duplicate', () => {
     open()
     fireEvent.click(screen.getByRole('button', { name: '+ Add Source' }))
@@ -792,6 +807,64 @@ describe('Page panel: Sources', () => {
     fireEvent.click(form('Edit Source').getByRole('button', { name: 'Update Source' }))
     expect(submit).not.toHaveBeenCalled()
     expect(screen.queryByRole('form')).toBeNull()
+  })
+
+  describe('a Source without a URL or DOI, such as a book from a .bib file', () => {
+    const edit = () => {
+      const { sources, attachments } = pageStore.getState()
+      pageStore.setState({
+        sources: [...sources, source('s5', { title: 'Quantum Theroy', authors: 'A. Peres', year: '1993', cards: ['a'] })],
+        attachments: [...attachments, { id: 'at5', card: 'a', source: 's5' }],
+      })
+      open()
+      fireEvent.click(row('s5').getByRole('button', { name: 'Edit Source: Quantum Theroy' }))
+      return form('Edit Source')
+    }
+
+    it('is corrected without ever getting one', () => {
+      const f = edit()
+      expect(f.getByLabelText('URL or DOI')).not.toBeRequired()
+      fireEvent.change(f.getByLabelText('Title'), { target: { value: 'Quantum Theory' } })
+      fireEvent.click(f.getByRole('button', { name: 'Update Source' }))
+      expect(lastBatch()).toEqual([{ fake: 'setSourceField', source: 's5', field: 'title', text: 'Quantum Theory' }])
+      expect(screen.queryByRole('form')).toBeNull()
+      expect(row('s5').getByText('Quantum Theory')).toBeInTheDocument()
+    })
+
+    it('can be given one, but not something that is neither', () => {
+      const f = edit()
+      fireEvent.change(f.getByLabelText('URL or DOI'), { target: { value: 'the library' } })
+      fireEvent.click(f.getByRole('button', { name: 'Update Source' }))
+      expect(f.getByRole('alert')).toHaveTextContent('This needs a URL starting with http:// or https://')
+      expect(submit).not.toHaveBeenCalled()
+      fireEvent.change(f.getByLabelText('URL or DOI'), { target: { value: '10.1007/0-306-47120-5' } })
+      fireEvent.click(f.getByRole('button', { name: 'Update Source' }))
+      expect(lastBatch()).toEqual([{ fake: 'setSourceField', source: 's5', field: 'doi', text: '10.1007/0-306-47120-5' }])
+    })
+
+    it('one that has a URL keeps needing one', () => {
+      open()
+      fireEvent.click(row('s1').getByRole('button', { name: /^Edit Source/ }))
+      const f = form('Edit Source')
+      expect(f.getByLabelText('URL or DOI')).toBeRequired()
+      fireEvent.change(f.getByLabelText('URL or DOI'), { target: { value: '' } })
+      fireEvent.click(f.getByRole('button', { name: 'Update Source' }))
+      expect(f.getByRole('alert')).toHaveTextContent('This needs a URL')
+      expect(submit).not.toHaveBeenCalled()
+    })
+  })
+
+  it('shows the note of a Source, and lets it be changed', () => {
+    pageStore.setState({ sources: [source('s1', { title: 'A thesis', url: 'https://example.org/t', note: 'PhD thesis, chapter 3', cards: ['a'] })] })
+    open()
+    expect(row('s1').getByText('PhD thesis, chapter 3')).toBeInTheDocument()
+    fireEvent.click(row('s1').getByRole('button', { name: /^Edit Source/ }))
+    const f = form('Edit Source')
+    expect(f.getByLabelText('Note')).toHaveValue('PhD thesis, chapter 3')
+    fireEvent.change(f.getByLabelText('Note'), { target: { value: 'PhD thesis, chapter 4 ' } })
+    fireEvent.click(f.getByRole('button', { name: 'Update Source' }))
+    expect(lastBatch()).toEqual([{ fake: 'setSourceField', source: 's1', field: 'note', text: 'PhD thesis, chapter 4' }])
+    expect(row('s1').getByText('PhD thesis, chapter 4')).toBeInTheDocument()
   })
 
   it('removes a Source from this Card by removing its Attachment, with Undo', async () => {

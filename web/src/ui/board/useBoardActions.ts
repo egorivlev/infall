@@ -2,6 +2,7 @@
 // Each call is one gesture, so one step of Undo (docs/specs/undo.md decision 3).
 import { ApiError, board, ops, undo } from '../../lib'
 import type { GestureOptions, Kind, Op } from '../../lib'
+import { holdUnsent } from '../unsent'
 import { arrowRun } from './arrowRun'
 import { toasts } from './toastStore'
 import { showUndoNote } from './undoActions'
@@ -63,9 +64,11 @@ export function offerUnsent(text: string, why: () => string | null): void {
   const asked = waiting.get(text)
   if (asked) return void asked.push(why)
   const reasons = [why]
+  const same = toasts.sameMember()
   waiting.set(text, reasons)
   void afterRender().then(() => {
     waiting.delete(text)
+    if (!same()) return
     const message = reasons.map((reason) => reason()).find((m) => m !== null)
     if (message) toasts.show({ message, text })
   })
@@ -111,6 +114,8 @@ async function submit(batch: Op[], step?: GestureOptions, typed?: Typed): Promis
   arrowRun.end() // what the arrow keys did came before this, in the requests and in the steps
   const ticket = ++tickets
   if (typed) newest.set(typed.field, ticket)
+  const answered = typed && holdUnsent({ words: () => typed.text }) // on their way: not known to have arrived
+  const same = toasts.sameMember()
   try {
     // Large gestures (moving or deleting 100+ items) are split; every part is applied locally at once, and all of
     // them are one step.
@@ -131,10 +136,13 @@ async function submit(batch: Op[], step?: GestureOptions, typed?: Typed): Promis
       return false
     }
     await afterRender()
+    if (!same()) return false // signed out: nothing typed is kept
     if (!closed && newest.get(typed.field) === ticket && typed.restore()) toasts.show({ message: `${message} ${BACK_LINE}`, title })
     else if (typed.text.trim() !== '') toasts.show({ message: `${message} ${BELOW_LINE}`, title, text: typed.text })
     else toasts.show({ message, title })
     return false
+  } finally {
+    answered?.()
   }
 }
 

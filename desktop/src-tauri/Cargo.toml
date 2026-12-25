@@ -41,6 +41,7 @@ tauri-plugin-opener = "2.7"
 # Checks a signed feed, downloads and verifies an update, installs it (feature `updater`).
 tauri-plugin-updater = { version = "2.14", optional = true }
 infall-claude-driver = { path = "driver" }
+infall-proc = { path = "proc" }
 infall-runner = { path = "runner" }
 # The real server, run in-process for Local Workspaces (docs/specs/local.md, Contract A).
 infall-server = { path = "../../crates/server" }
@@ -50,7 +51,10 @@ serde_json = "1"
 url = "2"
 # Comparing this version with the update feed's (src/update.rs); the updater plugin's own type.
 semver = "1"
-ureq = "3"
+# Its minor version is fixed: `src/sending.rs` puts itself into the connection through
+# `ureq::unversioned`, which may change with any minor version. Raise it by hand, and look at
+# that file and its tests then.
+ureq = "~3.5.2"
 getrandom = "0.3"
 base64 = "0.22"
 rfd = { version = "0.17", default-features = false, features = ["gtk3"] }
@@ -61,5 +65,12 @@ rfd = { version = "0.17", default-features = false, features = ["gtk3"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri-runtime-wry = "2.12"
 
+# Linux: the app's own question before a Workspace is left (src/quitting.rs). Tauri's own
+# toolkit, the version Tauri uses (the lock file has one). MIT.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
 [dev-dependencies]
 tempfile = "3"
+# A Team server in a test (src/sending.rs).
+tokio = { version = "1", features = ["net"] }

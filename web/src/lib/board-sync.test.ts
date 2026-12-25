@@ -8,8 +8,9 @@ import { sessionStore } from './session-store'
 import { FakeServer, FakeSocket, FakeTimers, ME, OTHER, settle } from './testing'
 import type { Op, ServerFrame } from './types'
 
-/** Runs of the randomised test. */
-const SEEDS = Number(process.env.SYNC_SEEDS ?? 60)
+/** Runs of the randomised test, and the first of them, so that many can be played in parts side by side. */
+const SEEDS = Number(process.env.SYNC_SEEDS ?? 400)
+const FIRST_SEED = Number(process.env.SYNC_FIRST ?? 1)
 
 let server: FakeServer
 let timers: FakeTimers
@@ -1275,6 +1276,289 @@ describe('a server put back from a backup', () => {
     expect(timers.pending).toEqual([])
   })
 
+  describe('and has reached our number, when this window has seen no Change since it loaded the Board', () => {
+    const boards = () => gets('main-id/board').length
+
+    /** Cards a and b in the Board as loaded, nothing seen live; then the connection drops. */
+    async function loadThenDrop() {
+      server.commit([card('a')], OTHER.id)
+      server.commit([card('b')], OTHER.id)
+      const ws = await openLive()
+      ws.drop()
+    }
+
+    it.each([
+      ['the same number again', 1],
+      ['more', 3],
+    ])('is noticed by the last Change the Board named: %s', async (_, others) => {
+      await loadThenDrop()
+      server.putBack(1)
+      for (let i = 0; i < others; i++) server.commit([card(`x${i}`)], OTHER.id)
+      const events: { type: string }[] = []
+      sync.internal.listen((e) => events.push(e))
+      await subscribeAgain()
+      await settle()
+      expect(ids()).toEqual(['a', ...Array.from({ length: others }, (_, i) => `x${i}`)])
+      expectSynced()
+      expect(events.at(-1)).toEqual({ type: 'rewound', seq: 1 + others })
+    })
+
+    it('costs one question for one Change per reconnect when nothing was lost, and none on opening', async () => {
+      server.commit([card('a')], OTHER.id)
+      server.commit([card('b')], OTHER.id)
+      const ws = await openLive()
+      expect(gets('/changes')).toHaveLength(0)
+      ws.drop()
+      await subscribeAgain()
+      expect(snap().status).toBe('live')
+      await settle()
+      expect(gets('/changes').map((r) => r.path)).toEqual(['/api/branches/main-id/changes?after=1&before=2'])
+      expect(boards()).toBe(1)
+      expectSynced()
+    })
+
+    it('is noticed when an edit was put on it before the socket is back', async () => {
+      await loadThenDrop()
+      server.putBack(1)
+      server.commit([card('x')], OTHER.id)
+      await sync.submit([card('mine')]) // Change 3: it fits here by number
+      await subscribeAgain()
+      await settle()
+      expect(ids()).toEqual(['a', 'mine', 'x'])
+      expectSynced()
+    })
+
+    it('is noticed when the first connections after the Board failed', async () => {
+      server.commit([card('a')], OTHER.id)
+      server.commit([card('b')], OTHER.id)
+      await sync.open()
+      FakeSocket.last().drop()
+      server.putBack(1)
+      server.commit([card('x')], OTHER.id)
+      await subscribeAgain()
+      await settle()
+      expect(ids()).toEqual(['a', 'x'])
+      expectSynced()
+    })
+
+    it('is noticed after a whole Board was fetched on the way', async () => {
+      const ws = await openLive()
+      server.failChanges = true
+      server.commit([card('a')], OTHER.id)
+      ws.receive(server.external([card('b')])) // a gap: the Board is taken whole
+      await settle()
+      expect(boards()).toBe(2)
+      server.failChanges = false
+      ws.drop()
+      server.putBack(0)
+      server.commit([card('x')], OTHER.id)
+      server.commit([card('y')], OTHER.id)
+      await subscribeAgain()
+      await settle()
+      expect(ids()).toEqual(['x', 'y'])
+      expectSynced()
+    })
+
+    it('is noticed again after a first loss', async () => {
+      await loadThenDrop()
+      server.putBack(1)
+      const ws = await subscribeAgain()
+      await settle()
+      expect(ids()).toEqual(['a'])
+      ws.drop()
+      server.putBack(0)
+      server.commit([card('x')], OTHER.id)
+      await subscribeAgain()
+      await settle()
+      expect(ids()).toEqual(['x'])
+      expectSynced()
+    })
+
+    it('a Branch without a Change of its own has nothing to lose: nothing is asked', async () => {
+      const ws = await openLive()
+      ws.drop()
+      await subscribeAgain()
+      await settle()
+      expect(gets('/changes')).toHaveLength(0)
+      expectSynced()
+    })
+
+    it('stays as it was with a server that does not name the last Change', async () => {
+      server.oldBoard = true
+      await loadThenDrop()
+      await subscribeAgain()
+      await settle()
+      expect(gets('/changes')).toHaveLength(0)
+      expect(boards()).toBe(1)
+      expectSynced()
+      // what was seen live is still known by its id
+      FakeSocket.last().receive(server.external([card('c')]))
+      FakeSocket.last().drop()
+      server.putBack(2)
+      server.commit([card('x')], OTHER.id)
+      await subscribeAgain()
+      await settle()
+      expect(ids()).toEqual(['a', 'b', 'x'])
+      expectSynced()
+    })
+  })
+
+  describe('and answers an edit while the browser still believes the old connection open', () => {
+    /** Cards a and b here; the server is another one with as many Changes, and nobody has told. */
+    async function deaf() {
+      server.commit([card('a')], OTHER.id)
+      const ws = await openLive()
+      ws.receive(server.external([card('b')]))
+      server.putBack(1)
+      server.commit([card('x')], OTHER.id)
+      return ws
+    }
+
+    it('is noticed when that connection ends', async () => {
+      const ws = await deaf()
+      await sync.submit([card('m1')]) // Change 3: it follows on by number
+      await sync.submit([card('m2')])
+      ws.drop()
+      await subscribeAgain()
+      await settle()
+      expect(ids()).toEqual(['a', 'm1', 'm2', 'x'])
+      expectSynced()
+      // one request for all of it: the Change before the first edit, up to the last
+      expect(gets('/changes').map((r) => r.path)).toEqual(['/api/branches/main-id/changes?after=1&before=4'])
+    })
+
+    it('is noticed after a Restore, a Merge or an accepted Suggestion as well', async () => {
+      const ws = await deaf()
+      const before = sync.internal.target()!
+      const changes = server.commit([card('y')], ME.id)
+      expect(sync.internal.confirm(before.token, server.seq, changes, before.asked)).toBe(true)
+      ws.drop()
+      await subscribeAgain()
+      await settle()
+      expect(ids()).toEqual(['a', 'x', 'y'])
+      expectSynced()
+    })
+
+    it('costs nothing once the connection has brought the edit: the server at its other end took it', async () => {
+      const ws = await openLive()
+      for (const id of ['a', 'b', 'c']) {
+        await sync.submit([card(id)])
+        ws.receive(server.lastPostFrame!)
+      }
+      ws.drop()
+      await subscribeAgain()
+      await settle()
+      expect(gets('/changes').map((r) => r.path)).toEqual(['/api/branches/main-id/changes?after=2&before=3'])
+      expectSynced()
+    })
+
+    it('is told from an edit whose frame was only late', async () => {
+      const ws = await openLive()
+      ws.receive(server.external([card('a')]))
+      await sync.submit([card('b')])
+      ws.drop() // before its frame
+      await subscribeAgain()
+      expect(snap().status).toBe('live')
+      await settle()
+      expect(gets('/changes').map((r) => r.path)).toEqual(['/api/branches/main-id/changes?after=0&before=2'])
+      expect(gets('main-id/board')).toHaveLength(1)
+      expectSynced()
+    })
+  })
+
+  describe('is not one that only dropped twice', () => {
+    it('with an edit answered between the drops, and nothing getting through at first', async () => {
+      server.commit([card('a')], OTHER.id)
+      const ws = await openLive()
+      const events: string[] = []
+      sync.internal.listen((e) => events.push(e.type))
+      const slow = deferred()
+      server.gate = slow.promise
+      const mine = settled(sync.submit([ops.setText('a', 'title', 'mine')])) // sent on the first connection
+      ws.drop()
+      const next = await subscribeAgain()
+      await settle()
+      const net = wire()
+      net.lost.add('/changes')
+      slow.release() // taken and answered on the second; its frame is still on its way
+      expect(await mine).toBe('taken')
+      await settle()
+      next.drop() // when that goes too
+      net.lost.clear()
+      server.requests = []
+      await subscribeAgain()
+      await settle()
+      expectSynced()
+      expect(events).toEqual(['changes']) // the edit: nothing was lost, so Undo keeps its lists
+      expect(gets('/board')).toHaveLength(0)
+      expect(gets('/changes').map((r) => r.path)).toEqual(['/api/branches/main-id/changes?after=0&before=2'])
+    })
+  })
+
+  describe('and an answer of the one before it arrives after the new connection', () => {
+    it('a whole Board is asked about, though it fits by number', async () => {
+      await openThenDrop()
+      server.putBack(1)
+      server.commit([card('old')], OTHER.id)
+      const answer = deferred()
+      wire().held.push({ needle: 'main-id/board', until: answer.promise })
+      const next = await subscribeAgain() // behind: its Board is asked for, and answered as of 2
+      await settle()
+      next.drop()
+      server.putBack(1)
+      server.commit([card('x')], OTHER.id) // two Changes again
+      await subscribeAgain()
+      answer.release()
+      await settle()
+      expect(ids()).toEqual(['a', 'x'])
+      expectSynced()
+    })
+
+    it('a whole Board does not hide what the connection has told of since', async () => {
+      await openThenDrop()
+      const answer = deferred()
+      const net = wire()
+      const inner = globalThis.fetch
+      net.held.push({ needle: 'main-id/board', until: answer.promise })
+      vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+        if (!path.endsWith('/changes?after=2')) return inner(path, init)
+        vi.stubGlobal('fetch', inner)
+        server.putBack(1) // while the Changes before that edit are asked for
+        server.commit([card('x')], OTHER.id)
+        throw new TypeError('connection reset')
+      })
+      server.commit([card('d')], OTHER.id)
+      const mine = settled(sync.submit([card('mine')])) // Change 5: 4 is missing here, and then the Board is asked for
+      await settle()
+      for (const id of ['y', 'z', 'v', 'w']) server.commit([card(id)], OTHER.id)
+      await subscribeAgain() // 6 Changes, the last three as frames
+      answer.release() // the Board as of 2
+      await settle()
+      await mine
+      expect(ids()).toEqual(['a', 'v', 'w', 'x', 'y', 'z'])
+      expectSynced()
+    })
+
+    it('a yes to whether it has our last Change does not count for the new one', async () => {
+      await openThenDrop()
+      const answer = deferred()
+      wire().held.push({ needle: 'before=3', until: answer.promise })
+      const next = await subscribeAgain()
+      await settle()
+      next.drop()
+      server.putBack(1)
+      server.commit([card('x')], OTHER.id)
+      server.commit([card('y')], OTHER.id)
+      await sync.submit([card('mine')]) // Change 4: it fits here by number
+      answer.release()
+      await settle()
+      await subscribeAgain()
+      await settle()
+      expect(ids()).toEqual(['a', 'mine', 'x', 'y'])
+      expectSynced()
+    })
+  })
+
   it('may lack the open Branch when a recovery asks: not asked for ever', async () => {
     server.fork('idea', { branch: 'main-id', seq: 0 })
     await sync.open('idea')
@@ -1294,6 +1578,9 @@ describe('a server put back from a backup', () => {
 })
 
 describe('randomised: drops, lost answers and servers put back', () => {
+  /** Every other run has no server put back: there nothing may ever look like one. */
+  const safe = (seed: number) => seed % 2 === 0
+
   /** Plays one run and says what happened, so that a failing seed can be read. */
   async function run(seed: number): Promise<string[]> {
     let state = seed * 2654435761
@@ -1302,11 +1589,17 @@ describe('randomised: drops, lost answers and servers put back', () => {
       return (state >>> 0) % n
     }
     const story: string[] = []
-    // The network: an answer is lost, late or in time. Of a server that goes away only the answers to edits can still
-    // arrive (a whole Board of it would leave the window without the id it needs: a known limit, CONTRACT.md).
+    let putBacks = 0
+    let falseLosses = 0
+    sync.internal.listen((e) => {
+      if (e.type !== 'rewound' || putBacks > 0) return
+      falseLosses++
+      story.push('*** taken for a server put back')
+    })
+    // The network: an answer is lost, late or in time, also one of a server that has gone away since.
     let down = 0
     let calm = true // while the Board opens
-    let dying: ((dead: boolean) => void)[] = []
+    let dying: (() => void)[] = []
     vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
       if (rnd(100) < down) throw new TypeError('offline')
       const before = server.seq
@@ -1314,26 +1607,28 @@ describe('randomised: drops, lost answers and servers put back', () => {
       if (server.seq > before) broadcast(server.lastPostFrame!)
       if (calm || rnd(3) > 0) return res
       return new Promise<Response>((ok, no) => {
-        dying.push((dead) => (rnd(2) && !(dead && init?.method !== 'POST') ? ok(res) : no(new TypeError('reset'))))
+        dying.push(() => (rnd(2) ? ok(res) : no(new TypeError('reset'))))
       })
     })
-    const release = (all: boolean, dead = false) => {
+    const release = (all: boolean) => {
       const some = dying
       dying = []
       for (const go of some) {
-        if (dead || all || rnd(2)) go(dead)
+        if (all || rnd(2)) go()
         else dying.push(go)
       }
     }
     // The socket: frames arrive in order, some time after they are sent.
     let line: ServerFrame[] = []
     let connected = false
+    let cut = false // the server at the other end is gone, and the browser has not noticed
     const deliver = (n: number) => {
       for (const f of line.splice(0, n)) FakeSocket.last().receive(f)
     }
     const drop = () => {
       line = []
       connected = false
+      cut = false
       FakeSocket.last().drop()
     }
     const connect = () => {
@@ -1350,14 +1645,9 @@ describe('randomised: drops, lost answers and servers put back', () => {
       }
     }
     const broadcast = (f: ServerFrame) => {
-      if (connected) line.push(f)
+      if (connected && !cut) line.push(f)
     }
-    // Whether the window knows the id of its last Change; without it a loss can stay unnoticed (CONTRACT.md).
-    let knows = false
-    sync.internal.listen((e) => {
-      if (e.type !== 'checkpoint') knows = e.type === 'changes' && e.changes.length > 0
-    })
-    server.commit([card('first')], OTHER.id)
+    for (let i = rnd(3); i >= 0; i--) server.commit([card(`first${i}`)], OTHER.id)
     await openLive()
     calm = false
     connected = true
@@ -1385,19 +1675,22 @@ describe('randomised: drops, lost answers and servers put back', () => {
       } else if (what === 8) {
         down = [0, 0, 50, 100][rnd(4)]!
         story.push(`down ${down}`)
-      } else if (knows && server.seq > 0) {
-        if (connected) drop()
-        release(true, true)
+      } else if (server.seq > 0 && !safe(seed)) {
+        putBacks++
+        if (connected && rnd(3) === 0) cut = true
+        else if (connected) drop()
+        if (rnd(3) > 0) release(true)
         const to = rnd(server.seq + 1)
         server.putBack(to)
         for (let i = rnd(4); i > 0; i--) server.commit([card(`t${seed}-${n++}`)], OTHER.id)
-        story.push(`put back to ${to}, now ${server.seq}`)
+        story.push(`put back to ${to}, now ${server.seq}${cut ? ', not noticed' : ''}`)
       }
       await settle()
     }
     // Everything works again: whatever was missed comes in.
     down = 0
     const before = server.seq
+    if (cut) drop()
     if (!connected) connect()
     for (let i = 0; i < 40; i++) {
       release(true)
@@ -1415,13 +1708,13 @@ describe('randomised: drops, lost answers and servers put back', () => {
     if (snap().pending !== 0) story.push(`pending ${snap().pending}`)
     if (timers.pending.length > 0) story.push('a timer is left')
     const [shown, real] = [Object.keys(sync.internal.entities()).sort().join(), Object.keys(server.entities).sort().join()]
-    const wrong = open || snap().status !== 'live' || snap().pending !== 0 || timers.pending.length > 0 || shown !== real || snap().seq !== server.seq
+    const wrong = falseLosses > 0 || open || snap().status !== 'live' || snap().pending !== 0 || timers.pending.length > 0 || shown !== real || snap().seq !== server.seq
     return wrong ? [`seed ${seed}`, ...story, `shown ${snap().seq}: ${shown}`, `server ${server.seq}: ${real}`] : []
   }
 
   it('the window ends up with the server’s Board, every edit has an end, and no timer is left', async () => {
     const wrong: string[][] = []
-    for (let seed = 1; seed <= SEEDS && wrong.length < 3; seed++) {
+    for (let seed = FIRST_SEED; seed < FIRST_SEED + SEEDS && wrong.length < 3; seed++) {
       sync.close()
       server = new FakeServer()
       FakeSocket.all = []
@@ -1431,7 +1724,7 @@ describe('randomised: drops, lost answers and servers put back', () => {
       if (failed.length > 0) wrong.push(failed)
     }
     expect(wrong).toEqual([])
-  })
+  }, Math.max(30_000, SEEDS * 10)) // a busy computer is no failure
 })
 
 describe('snapshot identity', () => {

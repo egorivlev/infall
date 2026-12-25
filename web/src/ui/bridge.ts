@@ -1,6 +1,7 @@
 // The one place where the shell (top bar, rail) and the Board talk to each other.
 // The shell asks; the Board listens and acts. Each request carries a nonce so repeating it re-triggers.
 import { create } from 'zustand'
+import type { SendMove } from '../lib'
 
 export type BoardRequest =
   | { type: 'focus'; target: 'card' | 'frame'; id: string; nonce: number }
@@ -140,6 +141,38 @@ export function desktopSaveFile(): SaveFile | null {
 }
 
 
+// ---- Before the desktop app closes the window: what is typed and not saved (DESIGN.md, "Leaving the page"). ----
+
+/**
+ * What the desktop app calls before it closes the window, leaves the Workspace or quits: `window.__infallUnsent`, set
+ * by `unsent.ts`. An app from before 25 December 2026 does not call it, and a browser has none.
+ */
+export type UnsentBridge = {
+  /**
+   * Ends every open editor that is saved when it is left, and waits until the server has answered everything under way.
+   * `lost`: something typed would be lost, or an edit was not saved, or there was no answer within 4 seconds. What
+   * cannot be saved stays open with its words, so the Member may stay. May be called again; never rejects.
+   */
+  leave(): Promise<{ lost: boolean }>
+  /**
+   * The app closes the window now, with or without what `leave` said would be lost: the page does not ask by itself any
+   * more (`beforeunload`), which some systems' web views would show. There is no staying after it.
+   */
+  go(): void
+}
+
+declare global {
+  interface Window {
+    __infallUnsent?: UnsentBridge
+  }
+}
+
+export function offerUnsentBridge(bridge: UnsentBridge) {
+  const desktop = (globalThis as { infallDesktop?: unknown }).infallDesktop
+  if (typeof desktop === 'object' && desktop !== null) window.__infallUnsent = bridge
+}
+
+
 // ---- M18: saving bytes, and the move of a Local Workspace from this computer (team-move.md, Contract C). ----
 
 type SaveBinaryFile = (file: { suggestedName: string; bytes: Uint8Array }) => Promise<boolean>
@@ -152,23 +185,26 @@ export function desktopSaveBinaryFile(): SaveBinaryFile | null {
   return typeof fn === 'function' ? (file) => Promise.resolve((fn as SaveBinaryFile).call(desktop, file)).then((ok) => ok !== false) : null
 }
 
-/** The three calls of a move handed over by the desktop app; null unless all three are there (only on the origin of a pending move). */
+/** The calls of a move handed over by the desktop app; null unless the first three are there (only on the origin of a pending move). */
 export type DesktopMove = {
   /** `sent`: see `moveHandover` in lib/types.ts. */
   handover(): Promise<{ name: string; size: number; sent?: boolean } | null>
   file(): Promise<Uint8Array>
   /** `cancel` (with ok false): drop the pending move and its file; an older app ignores it and keeps the move. */
   done(result: { ok: boolean; cancel?: boolean }): Promise<void>
+  /** The app sends the file itself; null in an app from before 25 December 2026. */
+  send: SendMove | null
 }
 
 export function desktopMove(): DesktopMove | null {
   const d = (globalThis as { infallDesktop?: Record<string, unknown> }).infallDesktop
   if (typeof d !== 'object' || d === null) return null
-  const { moveHandover, moveFile, moveDone } = d
+  const { moveHandover, moveFile, moveDone, sendMove } = d
   if (typeof moveHandover !== 'function' || typeof moveFile !== 'function' || typeof moveDone !== 'function') return null
   return {
     handover: () => Promise.resolve(moveHandover.call(d) as Promise<{ name: string; size: number; sent?: boolean } | null>),
     file: () => Promise.resolve(moveFile.call(d) as Promise<Uint8Array>),
     done: (result) => Promise.resolve(moveDone.call(d, result) as Promise<void>),
+    send: typeof sendMove === 'function' ? async (options) => (sendMove as SendMove).call(d, options) : null,
   }
 }

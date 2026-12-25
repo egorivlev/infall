@@ -2,7 +2,7 @@ import { useReactFlow, useViewportStore } from '@xyflow/react'
 import { usePrefs } from '../settings/prefs'
 import { useZoomLevel } from './useZoomLevel'
 
-const MODE_LABEL = { full: 'full Cards', compact: 'titles', tile: 'zoomed out — status only' } as const
+const MODE_LABEL = { full: 'full Cards', compact: 'title and status', tile: 'zoomed out — title and status' } as const
 
 type Props = { cards: number; frames: number; onFit: () => void }
 

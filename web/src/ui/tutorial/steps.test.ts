@@ -40,6 +40,12 @@ describe('the steps', () => {
     expect(add.anchor).toEqual(['add'])
   })
 
+  it('names everything an AI can propose, and that Search looks into PDFs too, for a Guest as well', () => {
+    const text = (role: 'member' | 'guest', id: string) => stepsFor({ role, desktop: false }).find((s) => s.id === id)!.body.join(' ')
+    expect(text('member', 'rail')).toContain('Suggestions holds what an AI proposes until a Member accepts it: Sources, Connections, Cards, and text and Visuals for Pages.')
+    for (const role of ['member', 'guest'] as const) expect(text(role, 'search')).toContain('Finds Cards by their title or summary, and words in the PDFs of Sources.')
+  })
+
   it('the Runs step says something else in a browser than in the desktop app', () => {
     const runs = (desktop: boolean) => stepsFor({ role: 'member', desktop }).find((s) => s.id === 'runs')!.body.join(' ')
     expect(runs(false)).toContain('only in the Infall desktop app')

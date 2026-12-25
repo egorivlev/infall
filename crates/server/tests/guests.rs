@@ -96,8 +96,10 @@ async fn a_guest_gets_only_the_visible_entities_and_a_member_gets_all() {
     .await;
 
     // Nothing deleted yet: a Guest sees what a Member sees.
-    let full = board(&app, &bea, &main).await;
+    let mut full = board(&app, &bea, &main).await;
     assert_eq!(ids(&full).len(), 11);
+    // But for the id of the last Change, which is history.
+    assert!(full.as_object_mut().unwrap().remove("last").is_some());
     assert_eq!(board(&app, &guest, &main).await, full);
 
     app.ops(

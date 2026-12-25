@@ -96,6 +96,21 @@ describe('AcceptInvite', () => {
     expect(screen.queryByText('Use at least 12 characters.')).toBeNull()
   })
 
+  it('says nothing of an empty field that is merely left, nor moves the form under a press', async () => {
+    h.lookup = async () => ({ email: 'a@b.org', role: 'member' })
+    const user = userEvent.setup()
+    render(<AcceptInvite token="tok" />)
+    await user.click(await screen.findByLabelText('Name'))
+    await user.tab()
+    expect(screen.queryByText('Enter your name.')).toBeNull()
+    await user.type(screen.getByLabelText('Password'), 'short')
+    await user.click(screen.getByLabelText('Name'))
+    expect(screen.queryByText('Use at least 12 characters.')).toBeNull()
+    await user.click(screen.getByLabelText('Password'))
+    await user.tab()
+    expect(screen.getByText('Use at least 12 characters.')).toBeInTheDocument()
+  })
+
   it('calls session.acceptInvite on success and ignores double submits', async () => {
     h.lookup = async () => ({ email: 'a@b.org', role: 'member' })
     let finish: () => void = () => {}

@@ -187,6 +187,55 @@ describe('searchCards', () => {
   it('returns nothing for a blank query', () => {
     expect(searchCards(cards, '   ')).toEqual([])
   })
+
+  const titled = (...titles: (string | [string, string])[]): CardVM[] =>
+    titles.map((t, i) => ({ ...card(String(i), 0, 0), title: typeof t === 'string' ? t : t[0], summary: typeof t === 'string' ? '' : t[1] }))
+  const titles = (found: CardVM[]) => found.map((c) => c.title)
+
+  it('finds the Card meant among many: 300 studies, "study 25"', () => {
+    const many = titled(...Array.from({ length: 300 }, (_, i) => `Study ${300 - i}: a paper`))
+    expect(titles(searchCards(many, 'study 25'))).toEqual(['Study 25: a paper', ...Array.from({ length: 10 }, (_, i) => `Study ${250 + i}: a paper`)])
+  })
+  it('orders: the title itself, whole words, titles that begin with it, other titles, summaries', () => {
+    const found = searchCards(
+      titled(['Lattice', 'on noisey things'], ['Decoders', 'under noise'], 'Denoise', 'Noiseless channels', 'Models of noise', 'Noise models', 'noise', 'Gates'),
+      'Noise',
+    )
+    expect(titles(found)).toEqual(['noise', 'Noise models', 'Models of noise', 'Noiseless channels', 'Denoise', 'Decoders', 'Lattice'])
+  })
+  it('takes numbers as numbers', () => {
+    expect(titles(searchCards(titled('Run 10', 'Run 9', 'Run 100', 'Run 1'), 'run'))).toEqual(['Run 1', 'Run 9', 'Run 10', 'Run 100'])
+    expect(titles(searchCards(titled('Rate 1.25', 'Trial 125', 'Rate 25.1', 'Trial 25', '25 qubits, 2 kinds'), '25'))).toEqual(['25 qubits, 2 kinds', 'Trial 25', 'Rate 1.25', 'Rate 25.1', 'Trial 125'])
+  })
+  it('takes a word in any alphabet, and signs as they are', () => {
+    expect(titles(searchCards(titled('Шумоподавление', 'Модель (шум)'), 'шум'))).toEqual(['Модель (шум)', 'Шумоподавление'])
+    expect(titles(searchCards(titled('Why C++ (and not C)', 'a.c+b'), 'c++'))).toEqual(['Why C++ (and not C)'])
+  })
+  it('finds across accents, Unicode forms and spaces, what was typed exactly before the rest', () => {
+    expect(titles(searchCards(titled('Schrödinger equation', 'Gates'), 'schrodinger'))).toEqual(['Schrödinger equation'])
+    expect(titles(searchCards(titled('Schro\u0308dinger'), 'Schrödinger'))).toHaveLength(1)
+    expect(titles(searchCards(titled('Istanbul data', 'İstanbul'), 'istanbul'))).toEqual(['İstanbul', 'Istanbul data'])
+    expect(titles(searchCards(titled('Surface  code'), 'surface   code '))).toHaveLength(1)
+    const resumes = titled('Résumé', 'Resume', 'My résumé', 'My resume')
+    expect(titles(searchCards(resumes, 'resume'))).toEqual(['Resume', 'Résumé', 'My resume', 'My résumé'])
+    expect(titles(searchCards(resumes, 'résumé'))).toEqual(['Résumé', 'Resume', 'My résumé', 'My resume'])
+    expect(titles(searchCards(titled(['Gates', 'the Schrödinger picture']), 'schrodinger'))).toEqual(['Gates'])
+  })
+  it('finds everything it found before, in its place: signs that folding changes are still found as typed', () => {
+    expect(titles(searchCards(titled('Infalling', 'Infall™'), 'infall'))).toEqual(['Infall™', 'Infalling'])
+    expect(titles(searchCards(titled('Bounds of 10² qubits', '102 qubits'), '²'))[0]).toBe('Bounds of 10² qubits')
+    expect(titles(searchCards(titled('Bounds of 10² qubits', '102 qubits'), '102'))).toEqual(['102 qubits'])
+    expect(titles(searchCards(titled('P = NP', 'P ≠ NP'), 'p = np'))).toEqual(['P = NP'])
+    expect(titles(searchCards(titled('Мои данные', 'Мой учёт'), 'мой учет'))).toEqual(['Мой учёт'])
+  })
+  it('sees a title that changed', () => {
+    const [one] = titled('Gates')
+    expect(searchCards([one!], 'noise')).toEqual([])
+    expect(searchCards([{ ...one!, title: 'Noise' }], 'noise')).toHaveLength(1)
+  })
+  it('hides nothing: every match is there', () => {
+    expect(searchCards(titled(...Array.from({ length: 2000 }, (_, i) => `Card ${i}`)), 'card')).toHaveLength(2000)
+  })
 })
 
 describe('error messages', () => {
