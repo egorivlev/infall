@@ -15,6 +15,7 @@ base64 = "0.23.1"
 chacha20poly1305 = "0.11.0"
 clap = { version = "4.6.9", features = ["derive", "env"] }
 futures-util = "0.3.34"
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 infall-core = { path = "../core" }
 rand = "0.10.4"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "json"] }

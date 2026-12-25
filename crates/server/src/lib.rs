@@ -12,6 +12,7 @@ pub mod comments;
 pub mod config;
 pub mod error;
 pub mod files;
+mod fold;
 pub mod graph;
 pub mod history;
 pub mod import_ticket;

@@ -2249,6 +2249,7 @@ dependencies = [
  "chacha20poly1305",
  "clap",
  "futures-util",
+ "icu_normalizer",
  "infall-core",
  "rand 0.10.4",
  "reqwest",

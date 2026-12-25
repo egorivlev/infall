@@ -35,6 +35,7 @@ use tokio::sync::OwnedMutexGuard;
 use crate::app::{Shared, blocking};
 use crate::auth::{MemberOrAdmin, SignedIn, live_session};
 use crate::error::{ApiError, ApiJson, ApiQuery};
+use crate::fold;
 use crate::store::{CHUNK_BYTES, Role, TextOutcome};
 
 /// The Source fields that say which PDF it has (M19, decision 2).
@@ -698,9 +699,9 @@ pub struct Hit {
     pub snippet: String,
 }
 
-/// `GET /api/search/pdf?q=`: the pages of stored PDFs whose text holds `q`, ignoring case;
-/// one result per page, by hash and page, at most `MAX_SEARCH_RESULTS`. A Guest searches
-/// only the PDFs they may read.
+/// `GET /api/search/pdf?q=`: the pages of stored PDFs whose text holds `q`, but for what
+/// makes no difference (`fold`); one result per page, by hash and page, at most
+/// `MAX_SEARCH_RESULTS`. A Guest searches only the PDFs they may read.
 pub async fn search(
     State(st): State<Shared>,
     who: SignedIn,
@@ -724,25 +725,24 @@ pub async fn search(
     } else {
         None
     };
-    let needle = q
-        .split(|c: char| c.is_whitespace() || c.is_control())
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
+    let needles = fold::needles(q);
+    if needles.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
     let hits = blocking(&st, move |s| {
         // Kept until the search is over, also when nobody waits for it any more.
         let _turn = turn;
         let mut hits = Vec::new();
-        let mut lower = String::new();
+        let mut words = String::new();
         s.scan_pdf_text(&mut |hash, page, text| {
             if only.as_ref().is_some_and(|o| !o.contains(hash)) {
                 return true;
             }
-            if !may_hold(text, &needle, &mut lower) {
-                return true;
-            }
-            if let Some(snippet) = snippet(text, &needle) {
+            let text = fold::composed(text);
+            let found = needles.iter().find_map(|needle| {
+                may_hold(&text, needle, &mut words).then(|| snippet(&text, needle))?
+            });
+            if let Some(snippet) = found {
                 hits.push(Hit {
                     hash: hash.to_string(),
                     page: page + 1,
@@ -757,53 +757,26 @@ pub async fn search(
     Ok(Json(hits))
 }
 
-/// Whether every word of `needle` (as for `snippet`) is somewhere in `text`, ignoring case:
-/// a quick look that spares most pages the exact one. True also when it cannot tell.
-/// `lower` is only room to work in, kept from page to page.
-fn may_hold(text: &str, needle: &str, lower: &mut String) -> bool {
-    // The two characters that are not ASCII and have ASCII in their lowercase.
-    if !needle.is_ascii() || text.contains('\u{212A}') || text.contains('\u{130}') {
-        return true;
-    }
-    lower.clear();
-    lower.push_str(text);
-    lower.make_ascii_lowercase();
-    needle.split(' ').all(|word| lower.contains(word))
+/// Whether every word of `needle` (as for `snippet`) is somewhere in `text`: a quick look that
+/// spares most pages the exact one. `words` is only room to work in, kept from page to page.
+fn may_hold(text: &str, needle: &str, words: &mut String) -> bool {
+    fold::fold_words(text, words);
+    needle.split(' ').all(|word| words.contains(word))
 }
 
-/// Gives `push` the characters of `text` in lowercase, each run of white space as one space (a
-/// PDF's text breaks lines where the page did), each with the byte of `text` it came from.
-fn folded(text: &str, mut push: impl FnMut(usize, char)) {
-    let mut in_space = false;
-    for (i, c) in text.char_indices() {
-        if c.is_whitespace() || c.is_control() {
-            if !in_space {
-                push(i, ' ');
-            }
-            in_space = true;
-        } else {
-            in_space = false;
-            for l in c.to_lowercase() {
-                push(i, l);
-            }
-        }
-    }
-}
-
-/// Where `needle` (lowercase, white space as single spaces) first is in `text`, ignoring
-/// case and how the white space runs: up to
+/// Where `needle` (one of `fold::needles`) first is in `text` (`fold::composed`): up to
 /// `SNIPPET_CHARS` characters of `text` around it, white space collapsed. `None` when it
 /// is not there.
 pub fn snippet(text: &str, needle: &str) -> Option<String> {
     if needle.is_empty() {
         return None;
     }
-    let mut lower = String::with_capacity(text.len());
-    folded(text, |_, c| lower.push(c));
-    let at = lower.find(needle)?;
+    let mut folded = String::with_capacity(text.len());
+    fold::folded(text, |_, c| folded.push(c));
+    let at = folded.find(needle)?;
     // Folded again, to see where in `text` the first and the last byte found came from.
     let (mut len, mut start, mut last) = (0, 0, 0);
-    folded(text, |i, c| {
+    fold::folded(text, |i, c| {
         if len <= at {
             start = i;
         }
@@ -900,7 +873,7 @@ mod tests {
 
     #[test]
     fn the_quick_look_passes_every_page_that_has_the_words() {
-        let mut lower = String::new();
+        let mut words = String::new();
         for (text, needle) in [
             ("The Surface\nCODE works.", "surface code"),
             ("a 5 \u{212A}elvin bath", "kelvin"),
@@ -908,15 +881,14 @@ mod tests {
             ("in \u{130}zmir", "i"),
             ("ÉTAT", "état"),
             ("naïve ESTIMATE", "estimate"),
+            ("naïve ESTIMATE", "naive"),
+            ("a `quoted` word", "'quoted'"),
         ] {
+            let needle = &fold::needles(needle)[0];
             assert!(snippet(text, needle).is_some(), "{text}");
-            assert!(may_hold(text, needle, &mut lower), "{text}");
+            assert!(may_hold(text, needle, &mut words), "{text}");
         }
-        assert!(!may_hold("surface tension", "surface code", &mut lower));
-        // No other character is lost by it: this is all of them.
-        for c in ('\u{80}'..=char::MAX).filter(|c| !['\u{212A}', '\u{130}'].contains(c)) {
-            assert!(!c.to_lowercase().any(|l| l.is_ascii()), "{c:?}");
-        }
+        assert!(!may_hold("surface tension", "surface code", &mut words));
     }
 
     #[tokio::test]
@@ -952,7 +924,7 @@ mod tests {
         );
         // Letters whose lowercase is longer or shorter in bytes keep the snippet in place.
         assert_eq!(
-            snippet("İstanbul ÉTAT énorme", "état").as_deref(),
+            snippet("İstanbul ÉTAT énorme", "etat").as_deref(),
             Some("İstanbul ÉTAT énorme")
         );
         let long = format!("{} needle {}", "a".repeat(500), "b".repeat(500));
@@ -966,5 +938,28 @@ mod tests {
             snippet(&huge, &huge).unwrap().chars().count(),
             SNIPPET_CHARS
         );
+    }
+
+    /// The part both sides are held to: `docs/specs/search-text.json`.
+    #[test]
+    fn a_search_finds_what_search_cards_would() {
+        let cases = crate::fold::tests::fixture();
+        let mut words = String::new();
+        for [text, query, part] in &cases.found {
+            let (text, needles) = (fold::composed(text), fold::needles(query));
+            let mut found = needles.iter().filter_map(|n| Some((n, snippet(&text, n)?)));
+            let (needle, found) = found.next().unwrap_or_else(|| panic!("{query} in {text}"));
+            assert!(found.contains(part.as_str()), "{query} in {text}: {found}");
+            assert!(may_hold(&text, needle, &mut words), "{query} in {text}");
+        }
+        for [text, query] in &cases.not_found {
+            for needle in fold::needles(query) {
+                assert_eq!(
+                    snippet(&fold::composed(text), &needle),
+                    None,
+                    "{query} in {text}"
+                );
+            }
+        }
     }
 }
