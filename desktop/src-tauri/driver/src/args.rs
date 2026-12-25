@@ -13,8 +13,8 @@ use crate::{Access, RunRequest};
 /// The name the Infall tool endpoint gets in the MCP config; tools become `mcp__infall__<tool>`.
 pub const MCP_SERVER_NAME: &str = "infall";
 
-/// The ten tools of docs/specs/api.md §12 and §21 — the only tools a run may use.
-pub const INFALL_TOOLS: [&str; 10] = [
+/// The eleven tools of docs/specs/api.md §12, §21 and §23 — the only tools a run may use.
+pub const INFALL_TOOLS: [&str; 11] = [
     "list_branches",
     "list_cards",
     "get_card",
@@ -25,6 +25,7 @@ pub const INFALL_TOOLS: [&str; 10] = [
     "suggest_connection",
     "suggest_card",
     "suggest_block",
+    "suggest_group",
 ];
 
 /// Environment variables set for the child on top of the inherited environment.
@@ -287,7 +288,7 @@ mod tests {
                 "--tools",
                 "",
                 "--allowedTools",
-                "mcp__infall__list_branches,mcp__infall__list_cards,mcp__infall__get_card,mcp__infall__list_connections,mcp__infall__list_sources,mcp__infall__list_suggestions,mcp__infall__suggest_source,mcp__infall__suggest_connection,mcp__infall__suggest_card,mcp__infall__suggest_block",
+                "mcp__infall__list_branches,mcp__infall__list_cards,mcp__infall__get_card,mcp__infall__list_connections,mcp__infall__list_sources,mcp__infall__list_suggestions,mcp__infall__suggest_source,mcp__infall__suggest_connection,mcp__infall__suggest_card,mcp__infall__suggest_block,mcp__infall__suggest_group",
                 "--permission-mode",
                 "dontAsk",
                 "--permission-prompts",

@@ -44,7 +44,7 @@ The app starts the Member's own `claude` in print mode, in a fresh empty tempora
 
 - output as a stream of JSON events with partial messages, mapped to `AiEvent` (assistant text → `delta`; a tool call → `tool` with the bare tool name; the final result → `done` with the session id and model; anything that fails → `error` with a plain sentence);
 - the Infall `/mcp` server given through a config **file** written with owner-only permissions and deleted when the run ends (the token must never be on the command line, where other local processes could read it), with strict MCP config so the Member's other MCP servers are not loaded;
-- **every built-in tool disabled** (no shell, no file read/write/edit, no web fetch, no sub-agents) and only the `mcp__infall__*` tools allowed (ten since M20, api.md §21) — text on a Board is written by other people and other AIs, and must not be able to make an AI act on the Member's machine;
+- **every built-in tool disabled** (no shell, no file read/write/edit, no web fetch, no sub-agents) and only the `mcp__infall__*` tools allowed (ten since M20, api.md §21; eleven since M22, §23) — text on a Board is written by other people and other AIs, and must not be able to make an AI act on the Member's machine;
 - the Member's own Claude Code settings, hooks, plugins, memory files and project instructions not loaded, as far as the CLI allows (document exactly which flags achieve what, and what could not be switched off);
 - the `system` text appended to the system prompt; `resume` passed when given; the prompt sent on standard input, not as an argument.
 

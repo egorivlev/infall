@@ -413,6 +413,20 @@ mod tests {
         Url::parse(s).unwrap()
     }
 
+    /// The driver has a list of its own: a tool the server gains and it does not is offered to
+    /// the AI and then refused.
+    #[test]
+    fn the_sidebar_may_use_every_tool_of_the_server() {
+        let served = infall_server::mcp::definitions();
+        let served: Vec<&str> = served
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(infall_claude_driver::INFALL_TOOLS.to_vec(), served);
+    }
+
     #[test]
     fn only_the_main_window_on_the_configured_origin_with_the_key_may_call() {
         let page = url("https://infall.example.org/board/1");
