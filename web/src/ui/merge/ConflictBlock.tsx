@@ -1,4 +1,4 @@
-import { useId, useRef } from 'react'
+import { useId, useLayoutEffect, useRef } from 'react'
 import type { KeyboardEvent, ReactNode } from 'react'
 import { merge } from '../../lib'
 import type { Choice, ConflictSide, ConflictVM, Member } from '../../lib'
@@ -41,6 +41,29 @@ export function ConflictBlock({ conflict: c, index, source, target, people, read
   // One tab stop for the group: the chosen option, or the first while nothing is chosen.
   const tabStop = picked ?? 'target'
 
+  // Pressing "Edit by hand" goes on into its field, which is there once the choice is drawn. Moving over the options
+  // with the arrows also chooses, and stays on them.
+  const field = useRef<HTMLTextAreaElement>(null)
+  const entering = useRef(false)
+  const enter = () => {
+    const el = field.current
+    if (!el) return
+    el.focus()
+    el.setSelectionRange(el.value.length, el.value.length)
+  }
+  useLayoutEffect(() => {
+    if (!entering.current) return
+    entering.current = false
+    enter()
+  })
+  const press = (pick: Slot) => {
+    if (readOnly) return
+    choose(pick)
+    if (pick !== 'custom') return
+    if (picked === 'custom') enter()
+    else entering.current = true
+  }
+
   const choose = (pick: Slot) => {
     if (readOnly || pick === picked) return // choosing "Edit by hand" again keeps what was typed
     merge.decide(c.id, pick === 'custom' ? { custom: startingText(c) } : pick)
@@ -69,7 +92,7 @@ export function ConflictBlock({ conflict: c, index, source, target, people, read
       tabIndex={tabStop === pick ? 0 : -1}
       className="q-merge-opt"
       data-pick={pick}
-      onClick={() => choose(pick)}
+      onClick={() => press(pick)}
     >
       <span className="q-merge-opt__top">
         <span className="q-merge-opt__dot" aria-hidden="true" />
@@ -125,6 +148,7 @@ export function ConflictBlock({ conflict: c, index, source, target, people, read
               Your value — this is what <span className="q-merge-name">{target}</span> will get
             </label>
             <textarea
+              ref={field}
               id={fieldId}
               className={`q-merge-edit__text${c.field === 'title' || c.field === 'label' ? '' : ' q-merge-edit__text--long'}`}
               value={c.choice.custom}

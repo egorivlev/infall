@@ -5,6 +5,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import type { KeyboardEvent } from 'react'
 import { pdfFiles, useBoard, useSession } from '../../lib'
 import { pagePanel } from '../bridge'
+import { Toast } from '../board/Toast'
 import { toasts } from '../board/toastStore'
 import { letter } from '../keys'
 import { saveBytesFile } from '../page/files'
@@ -608,6 +609,7 @@ export function PdfReader({ target, full, onClose }: Props) {
           </div>
         )}
       </div>
+      <Toast over />
     </section>
   )
 }

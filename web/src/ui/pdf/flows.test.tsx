@@ -400,6 +400,39 @@ describe('the reader', () => {
     expect(screen.getByTestId('pdf-reader')).toBeInTheDocument()
   })
 
+  describe('⌘F / Ctrl+F', () => {
+    const find = () => screen.queryByRole('searchbox', { name: 'Find in this PDF' })
+    const mod = { ctrlKey: true, metaKey: true }
+    const inReader = () => screen.getByTestId('pdf-scroll')
+    const nowhere = () => {
+      act(() => (document.activeElement as HTMLElement).blur())
+      return document.body
+    }
+
+    it.each([
+      ['in the reader', inReader],
+      ['with nothing focused', nowhere],
+    ])('%s: Find opens on a keyboard without Latin letters too, and not for a letter typed with AltGr', async (_where, at) => {
+      await openReader(3)
+      const target = at()
+      expect(fireEvent.keyDown(target, { key: 'đ', code: 'KeyF', ...mod, altKey: true })).toBe(true)
+      expect(find()).toBeNull()
+      expect(fireEvent.keyDown(target, { key: 'а', code: 'KeyF', ...mod })).toBe(false)
+      expect(find()).toBeInTheDocument()
+    })
+  })
+
+  it('shows messages itself, in one place only, and leaves them to the Page again when it closes', async () => {
+    await openReader(3)
+    act(() => void toasts.show({ message: 'Downloaded “long.pdf”.' }))
+    expect(within(screen.getByTestId('pdf-reader')).getByTestId('toast')).toHaveTextContent('Downloaded “long.pdf”.')
+    expect(screen.getAllByTestId('toast')).toHaveLength(1)
+    expect(document.querySelectorAll('.qb-toasts')).toHaveLength(1)
+    act(() => pdfReader.close())
+    expect(within(screen.getByTestId('page-panel')).getByTestId('toast')).toBeInTheDocument()
+    expect(document.querySelectorAll('.qb-toasts')).toHaveLength(1)
+  })
+
   it('a PDF without text says so', async () => {
     engine.texts = ['', ' ', '']
     await openReader(3)

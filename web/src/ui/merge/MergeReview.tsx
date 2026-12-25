@@ -1,14 +1,17 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { MouseEvent, ReactNode } from 'react'
 import { merge, useBranches, useMembers, useMerge } from '../../lib'
-import type { MergeSnapshot } from '../../lib'
+import type { ConflictVM, MergeSnapshot } from '../../lib'
+import { toasts } from '../board/toastStore'
+import { offerUnsent } from '../board/useBoardActions'
 import { errorCode } from '../shell/errorMessages'
 import { Field } from '../shell/Field'
 import { Link } from '../shell/Link'
 import { branchPath, MAIN } from '../shell/router'
 import { useDelayedFlag } from '../shell/useDelayedFlag'
+import { holdUnsent, useUnsent } from '../unsent'
 import { ConflictBlock } from './ConflictBlock'
-import { applyFailure, choiceLabel, conflictAnchor, conflictHeadingId, conflictShort } from './copy'
+import { allWritten, applyFailure, choiceLabel, conflictAnchor, conflictHeadingId, conflictShort, notMerged, notUsed, writtenByHand } from './copy'
 import './merge.css'
 
 const BRANCHES = '/branches'
@@ -86,9 +89,70 @@ function jumpTo(e: MouseEvent<HTMLAnchorElement>, index: number) {
   heading.focus({ preventScroll: true })
 }
 
+const byHand = (conflicts: readonly ConflictVM[]) => conflicts.filter((c) => writtenByHand(c) !== null)
+
+/**
+ * Words written by hand for a Conflict are in the review alone until the Merge. They are offered to copy when it ends
+ * without them:
+ * - it is built anew because a Branch changed under it, which keeps a decision only while its Conflict is about the
+ *   same values;
+ * - the Member leaves it, by Cancel or for another screen. While a Merge is on its way that waits for the answer.
+ * The browser asks before the window closes on them.
+ */
+function useWordsByHand(snap: MergeSnapshot) {
+  const here = useRef(false)
+  const latest = useRef(snap)
+  useLayoutEffect(() => {
+    if (snap.status !== 'idle') latest.current = snap // idle: let go of, as at the end of a session
+  })
+  const written = () => (latest.current.status === 'merged' ? [] : byHand(latest.current.conflicts))
+  useUnsent({ words: () => allWritten(written()) || null })
+  useEffect(() => {
+    here.current = true
+    return () => {
+      here.current = false
+      const { status, conflicts } = latest.current
+      const left = status === 'merged' || status === 'applying' ? [] : byHand(conflicts)
+      // Under StrictMode the review goes and is there again at once: then there is nothing to say.
+      if (left.length > 0) offerUnsent(allWritten(left), () => (here.current ? null : notMerged(left, 'left')))
+    }
+  }, [])
+
+  const before = useRef<ConflictVM[]>([])
+  useEffect(() => {
+    if (snap.status === 'idle' || snap.status === 'loading') return // what comes next is held against what was there
+    const was = before.current
+    before.current = snap.conflicts
+    for (const c of was) {
+      const text = writtenByHand(c)
+      if (text === null) continue
+      const now = snap.conflicts.find((x) => x.id === c.id)
+      // One's own next decision changes nothing else about the Conflict: those words were kept, or given up.
+      if (now && (now.source === c.source || writtenByHand(now) === text)) continue
+      toasts.show({ message: notUsed(c, snap.status === 'error' ? 'no review' : now ? 'changed' : 'gone'), text })
+    }
+  }, [snap])
+
+  /** Merges, and holds the words until the answer: the review may be left before it. */
+  return async () => {
+    const sent = written()
+    const same = toasts.sameMember() // after "Sign out" nothing of it is kept
+    const answered = sent.length > 0 ? holdUnsent({ words: () => (same() ? allWritten(sent) : null) }) : undefined
+    try {
+      await merge.apply()
+    } catch (e) {
+      if (!here.current && sent.length > 0 && same()) offerUnsent(allWritten(sent), () => notMerged(sent, 'failed'))
+      throw e
+    } finally {
+      answered?.()
+    }
+  }
+}
+
 /** Screen 9a: review what a Merge of `from` into `into` would do, decide each Conflict, then merge. */
 export function MergeReview({ from, into }: { from: string; into: string }) {
   const snap = useMerge()
+  const apply = useWordsByHand(snap)
   const people = useMembers()
   const known = useBranches()
 
@@ -168,7 +232,7 @@ export function MergeReview({ from, into }: { from: string; into: string }) {
     }
     const name = snap.checkpointName
     try {
-      await merge.apply()
+      await apply()
     } catch (e) {
       const code = errorCode(e)
       if (code === 'stale') return // the snapshot says `replanned`; the notice explains
