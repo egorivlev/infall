@@ -739,10 +739,10 @@ pub async fn search(
                 return true;
             }
             let text = fold::composed(text);
-            let found = needles.iter().find_map(|needle| {
-                may_hold(&text, needle, &mut words).then(|| snippet(&text, needle))?
-            });
-            if let Some(snippet) = found {
+            if !needles.iter().any(|n| may_hold(&text, n, &mut words)) {
+                return true;
+            }
+            if let Some(snippet) = snippet(&text, &needles) {
                 hits.push(Hit {
                     hash: hash.to_string(),
                     page: page + 1,
@@ -764,23 +764,24 @@ fn may_hold(text: &str, needle: &str, words: &mut String) -> bool {
     needle.split(' ').all(|word| words.contains(word))
 }
 
-/// Where `needle` (one of `fold::needles`) first is in `text` (`fold::composed`): up to
-/// `SNIPPET_CHARS` characters of `text` around it, white space collapsed. `None` when it
-/// is not there.
-pub fn snippet(text: &str, needle: &str) -> Option<String> {
-    if needle.is_empty() {
-        return None;
-    }
+/// Where one of `needles` (`fold::needles`) first is in `text` (`fold::composed`): up to
+/// `SNIPPET_CHARS` characters of `text` around it, white space collapsed. `None` when none
+/// is there.
+pub fn snippet(text: &str, needles: &[impl AsRef<str>]) -> Option<String> {
     let mut folded = String::with_capacity(text.len());
     fold::folded(text, |_, c| folded.push(c));
-    let at = folded.find(needle)?;
+    let needles = needles.iter().map(AsRef::as_ref);
+    let (at, found) = needles
+        .filter(|n: &&str| !n.is_empty())
+        .filter_map(|n| Some((folded.find(n)?, n.len())))
+        .min()?;
     // Folded again, to see where in `text` the first and the last byte found came from.
     let (mut len, mut start, mut last) = (0, 0, 0);
     fold::folded(text, |i, c| {
         if len <= at {
             start = i;
         }
-        if len < at + needle.len() {
+        if len < at + found {
             last = i;
         }
         len += c.len_utf8();
@@ -885,7 +886,7 @@ mod tests {
             ("a `quoted` word", "'quoted'"),
         ] {
             let needle = &fold::needles(needle)[0];
-            assert!(snippet(text, needle).is_some(), "{text}");
+            assert!(snippet(text, &[needle]).is_some(), "{text}");
             assert!(may_hold(text, needle, &mut words), "{text}");
         }
         assert!(!may_hold("surface tension", "surface code", &mut words));
@@ -913,29 +914,36 @@ mod tests {
     #[test]
     fn snippets_show_the_words_where_they_are_ignoring_case() {
         assert_eq!(
-            snippet("The Surface Code\nworks.", "surface code").as_deref(),
+            snippet("The Surface Code\nworks.", &["surface code"]).as_deref(),
             Some("The Surface Code works.")
         );
-        assert_eq!(snippet("nothing here", "absent"), None);
+        assert_eq!(snippet("nothing here", &["absent"]), None);
         // A line break where the page broke the line is a space.
         assert_eq!(
-            snippet("the surface\n\t code", "surface code").as_deref(),
+            snippet("the surface\n\t code", &["surface code"]).as_deref(),
             Some("the surface code")
         );
         // Letters whose lowercase is longer or shorter in bytes keep the snippet in place.
         assert_eq!(
-            snippet("İstanbul ÉTAT énorme", "etat").as_deref(),
+            snippet("İstanbul ÉTAT énorme", &["etat"]).as_deref(),
             Some("İstanbul ÉTAT énorme")
         );
         let long = format!("{} needle {}", "a".repeat(500), "b".repeat(500));
-        let s = snippet(&long, "needle").unwrap();
+        let s = snippet(&long, &["needle"]).unwrap();
         assert!(s.chars().count() <= SNIPPET_CHARS, "{}", s.len());
         assert!(s.contains("needle"));
         assert!(s.starts_with('a') && s.ends_with('b'), "{s}");
+        // Around the first match, whichever way a raised digit is meant.
+        let far = format!("the x² term {} 10² qubits", "b".repeat(500));
+        assert!(
+            snippet(&far, &fold::needles("²"))
+                .unwrap()
+                .starts_with("the x² term")
+        );
         // A match longer than a snippet is cut to one.
         let huge = "x".repeat(300);
         assert_eq!(
-            snippet(&huge, &huge).unwrap().chars().count(),
+            snippet(&huge, &[&huge]).unwrap().chars().count(),
             SNIPPET_CHARS
         );
     }
@@ -947,19 +955,14 @@ mod tests {
         let mut words = String::new();
         for [text, query, part] in &cases.found {
             let (text, needles) = (fold::composed(text), fold::needles(query));
-            let mut found = needles.iter().filter_map(|n| Some((n, snippet(&text, n)?)));
-            let (needle, found) = found.next().unwrap_or_else(|| panic!("{query} in {text}"));
+            let found = snippet(&text, &needles).unwrap_or_else(|| panic!("{query} in {text}"));
             assert!(found.contains(part.as_str()), "{query} in {text}: {found}");
-            assert!(may_hold(&text, needle, &mut words), "{query} in {text}");
+            let held = needles.iter().any(|n| may_hold(&text, n, &mut words));
+            assert!(held, "{query} in {text}");
         }
         for [text, query] in &cases.not_found {
-            for needle in fold::needles(query) {
-                assert_eq!(
-                    snippet(&fold::composed(text), &needle),
-                    None,
-                    "{query} in {text}"
-                );
-            }
+            let found = snippet(&fold::composed(text), &fold::needles(query));
+            assert_eq!(found, None, "{query} in {text}");
         }
     }
 }

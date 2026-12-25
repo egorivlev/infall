@@ -18,6 +18,8 @@ describe('what a search takes as the same text', () => {
     same('λόγος', 'ΛΟΓΟΣ')
     same('ﬁeld', 'field')
     same('ｑｕｂｉｔ', 'qubit')
+    same('ｶﾞｳｽ', 'ガウス')
+    same('ﾡￂ', '가')
   })
 
   it('apostrophes, quotation marks and dashes, whichever were typed', () => {

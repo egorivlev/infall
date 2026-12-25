@@ -37,9 +37,11 @@ const fold = (text: string) =>
     // Composed again, so that no part of a letter or of a Korean syllable is found by itself.
     .normalize('NFC')
 
-// A letter with its marks, a Korean syllable written in its parts, or any other character. No letter has more than 30
-// marks (Unicode's own limit for text to be worked on in parts): putting a run of thousands in order takes too long.
-const PIECE = /[\u{1100}-\u{115f}][\u{1160}-\u{11a7}][\u{11a8}-\u{11ff}]?|\P{M}\p{M}{0,30}|\p{M}{1,30}/uy
+// A letter with its marks, a Korean syllable written in its parts, a half-width Japanese letter with its voicing (ｶﾞ),
+// or any other character. No letter has more than 30 marks (Unicode's own limit for text to be worked on in parts):
+// putting a run of thousands in order takes too long.
+const PIECE =
+  /[\u{1100}-\u{115f}][\u{1160}-\u{11a7}][\u{11a8}-\u{11ff}]?|[\u{ff66}-\u{ff9d}][\u{ff9e}\u{ff9f}]|\P{M}\p{M}{0,30}|\p{M}{1,30}/uy
 
 // Folded pieces: they are few and come again and again.
 const pieces = new Map<string, string>()
@@ -91,7 +93,8 @@ export function foldText(text: string, afterNumber = false): Folded {
 
 export function searchText(text: string): SearchText {
   const plain = text.normalize('NFC').toLowerCase().replace(/\s+/gu, ' ').trim()
-  return { plain, folded: /^[ -~]*$/.test(plain) ? asKeyed(plain) : foldText(text).folded.trim() }
+  // Composed as a whole, for what is only then one letter, like a Korean syllable of half-width parts.
+  return { plain, folded: /^[ -~]*$/.test(plain) ? asKeyed(plain) : foldText(text).folded.normalize('NFC').trim() }
 }
 
 export type Place = { start: number; end: number }

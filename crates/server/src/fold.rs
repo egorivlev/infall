@@ -15,7 +15,7 @@ const COMPOSED: ComposingNormalizerBorrowed<'static> = ComposingNormalizer::new_
 const TAKEN_APART: DecomposingNormalizerBorrowed<'static> = DecomposingNormalizer::new_nfkd();
 
 /// `text` with each letter and its marks as one character where there is one (NFC), as the
-/// functions here ask for.
+/// functions here ask for, and a half-width Japanese letter with its voicing (ｶﾞ) as ガ.
 pub fn composed(text: &str) -> Cow<'_, str> {
     let mut rest = text;
     loop {
@@ -24,10 +24,44 @@ pub fn composed(text: &str) -> Cow<'_, str> {
             return Cow::Borrowed(text);
         };
         if may_join(c) {
-            return COMPOSED.normalize(text);
+            return match text.contains(['\u{ff9e}', '\u{ff9f}']) {
+                true => Cow::Owned(COMPOSED.normalize(&voiced(text)).into_owned()),
+                false => COMPOSED.normalize(text),
+            };
         }
         rest = &others[c.len_utf8()..];
     }
+}
+
+/// `text` with each half-width Japanese letter and the voicing after it as one ordinary letter,
+/// where there is one: no normal form that keeps other text as it is does so.
+fn voiced(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let mark = match c {
+            '\u{ff9e}' => '\u{3099}',
+            '\u{ff9f}' => '\u{309a}',
+            _ => {
+                out.push(c);
+                continue;
+            }
+        };
+        let letter = out.chars().next_back().unwrap_or_default();
+        let mut together = String::new();
+        if matches!(letter, '\u{ff66}'..='\u{ff9d}') {
+            TAKEN_APART
+                .normalize_to(&format!("{letter}{mark}"), &mut together)
+                .ok();
+            together = COMPOSED.normalize(&together).into_owned();
+        }
+        if together.chars().count() == 1 {
+            out.pop();
+            out.push_str(&together);
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The ASCII characters `text` begins with, and the rest.
