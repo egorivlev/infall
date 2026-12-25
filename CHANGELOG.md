@@ -51,6 +51,7 @@ What changed in Infall, newest first. The format follows [Keep a Changelog](http
 - A Source's note, which BibTeX import already kept, is shown under the Source and can be edited. A suggested Connection names its kind, and a suggested Card's text is shown formatted.
 - **The image tag `latest` follows published releases.** It moves when a release is published, not when its tag is pushed, so `./update.sh` never brings a version nobody has approved.
 - For people building Infall: `GET /api/branches/{id}/board` names its last Change (`last`), and the web client uses it to notice a server put back from a backup. `POST /api/workspace/import-ticket` gives an Admin a ticket for one `POST /api/workspace/import` within 2 hours, sent as `X-Infall-Import-Ticket` ([api.md §19](docs/specs/api.md)).
+- For people building Infall: `POST /api/cards/{card}/comments` takes an `id` for the new Comment, so a client that got no answer can send it again ([api.md §19](docs/specs/api.md)).
 - For people building Infall: every `/api` answer that sets no `Cache-Control` of its own now carries `no-store`.
 - For people building Infall: CI checks `deploy/` and the shell scripts, and a pull request starts the amd64 image and takes it through backup, restore and update. CI runs on pull requests and on `main`, not on every branch push; pull requests that change documents alone build no packages or images.
 

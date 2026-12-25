@@ -272,6 +272,77 @@ async fn text_and_mentions_have_their_limits() {
     assert_eq!(res.status, StatusCode::NOT_FOUND);
 }
 
+/// A client that got no answer sends the same Comment again.
+#[tokio::test]
+async fn a_comment_sent_again_with_its_id_is_there_once() {
+    for w in [world().await, sqlite_world().await] {
+        a_comment_sent_again_with_its_id_is_there_once_on(w).await;
+    }
+}
+
+async fn a_comment_sent_again_with_its_id_is_there_once_on(w: World) {
+    let (card, id) = (new_id(), new_id());
+    let send = async |cookie: &str, card: &str, id: &str, text: &str| {
+        let path = format!("/api/cards/{card}/comments");
+        let body = json!({ "id": id, "text": text, "mentions": [w.ada_id] });
+        w.app.post(&path, Some(cookie), body).await
+    };
+    let thread = async || {
+        let path = format!("/api/cards/{card}/comments");
+        w.app.get(&path, Some(&w.bo)).await.body["comments"].clone()
+    };
+    let told = async || w.app.get("/api/for-you", Some(&w.ada)).await.body["items"].clone();
+
+    let first = send(&w.bo, &card, &id, "@Ada look").await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text);
+    assert_eq!(first.body["id"], id);
+    w.app.clock.advance(10);
+    let again = send(&w.bo, &card, &id, "@Ada look").await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text);
+    assert_eq!(again.body, first.body);
+    assert_eq!(thread().await, json!([first.body]));
+    assert_eq!(told().await.as_array().unwrap().len(), 1);
+
+    // Seen and edited meanwhile, it stays as it is: it was in, and Ada is not told again.
+    let seen = json!({ "up_to": id });
+    let seen = w.app.post("/api/for-you/seen", Some(&w.ada), seen).await;
+    assert_eq!(seen.status, StatusCode::OK, "{}", seen.text);
+    let path = format!("/api/comments/{id}");
+    let edited = json!({ "text": "@Ada look here" });
+    let edited = w.app.write(Method::PATCH, &path, Some(&w.bo), edited).await;
+    assert_eq!(edited.status, StatusCode::OK, "{}", edited.text);
+    let again = send(&w.bo, &card, &id, "@Ada look").await;
+    assert_eq!((again.status, &again.body), (StatusCode::OK, &edited.body));
+    assert_eq!(told().await[0]["seen"], true);
+
+    // Also when what it says would be refused by now, such as a Member mentioned who is gone.
+    let path = format!("/api/cards/{card}/comments");
+    let body = json!({ "id": id, "text": "@Ada look", "mentions": [new_id()] });
+    let again = w.app.post(&path, Some(&w.bo), body).await;
+    assert_eq!((again.status, &again.body), (StatusCode::OK, &edited.body));
+
+    // It names that one Comment: not another Member's, nor one on another Card.
+    for (cookie, card) in [(&w.cy, card.clone()), (&w.bo, new_id())] {
+        let res = send(cookie, &card, &id, "@Ada look").await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.text);
+    }
+    let res = send(&w.bo, &card, "not a uuid", "@Ada look").await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.text);
+    assert_eq!(thread().await, json!([edited.body]));
+
+    // Two of the same at once, as when the first is still on its way.
+    let id = new_id();
+    let (a, b) = tokio::join!(
+        send(&w.bo, &card, &id, "@Ada and this"),
+        send(&w.bo, &card, &id, "@Ada and this"),
+    );
+    let mut statuses = [a.status, b.status];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CREATED]);
+    assert_eq!(a.body, b.body);
+    assert_eq!(thread().await.as_array().unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn guests_get_403_everywhere() {
     let w = world().await;
