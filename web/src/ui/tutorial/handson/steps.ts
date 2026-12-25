@@ -114,7 +114,7 @@ export const STEPS: HandsOnStep[] = [
   {
     id: 'search',
     title: 'Search',
-    body: ['Search finds Cards by their title or summary and takes you to the one you choose.', `${SEARCH_KEY} puts the cursor there from anywhere.`],
+    body: ['Search finds Cards by their title or summary, and words in the PDFs of Sources, and takes you to the one you choose.', `${SEARCH_KEY} puts the cursor there from anywhere.`],
     todo: 'Search for a Card and choose it from the list.',
     anchor: ['search'],
   },
@@ -128,7 +128,7 @@ export const STEPS: HandsOnStep[] = [
   {
     id: 'suggestion',
     title: 'A Suggestion',
-    body: ['An AI can propose a Source or a Connection.', 'It becomes part of the Board only when a Member accepts it.'],
+    body: ['An AI can propose Sources, Connections, Cards, and text and Visuals for Pages.', 'A Suggestion becomes part of the Board only when a Member accepts it.'],
     todo: 'Open Suggestions and accept or reject the one that is waiting.',
     anchor: ['suggestions', 'rail'],
   },

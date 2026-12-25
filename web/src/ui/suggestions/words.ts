@@ -1,5 +1,5 @@
 // Words for the Suggestions panel.
-import type { Member, Status, Suggestion } from '../../lib'
+import type { ConnectionKind, Member, Status, Suggestion } from '../../lib'
 import { formatDay } from '../history/format'
 import { firstName } from '../page/people'
 
@@ -52,10 +52,23 @@ export function codeOf(e: unknown): string | undefined {
 export const HELD_LINE = 'Only you see this'
 export const ACCEPT_HELD = 'Accept — adds it to the Board for everyone'
 
-/** The first lines of a text, for a glance: at most four, with "…" when there is more. */
-export function firstLines(text: string): string {
-  const lines = text.split('\n').filter((l) => l.trim() !== '')
-  return lines.length > 4 ? `${lines.slice(0, 4).join('\n')}…` : lines.join('\n')
+/** The first four lines of a Markdown text that are not blank, for a glance; a formula begun in them is kept whole. */
+export function firstLines(text: string): { first: string; more: boolean } {
+  const lines = text.split('\n')
+  let end = 0
+  let formula = false
+  for (let shown = 0; end < lines.length && (shown < 4 || formula); end++) {
+    const line = lines[end]!.trim()
+    if (line === '$$') formula = !formula
+    if (line !== '') shown++
+  }
+  return { first: lines.slice(0, end).join('\n'), more: lines.slice(end).some((l) => l.trim() !== '') }
+}
+
+/** "contradicts · at large depth": the label, and before it the kind when it is not plain related and the label does not say it. */
+export function connectionWords(kind: ConnectionKind, label: string): string {
+  if (label === '') return kind
+  return kind === 'related' || new RegExp(`\\b${kind}\\b`, 'i').test(label) ? label : `${kind} · ${label}`
 }
 
 /** "1 Card", "2 Cards". */

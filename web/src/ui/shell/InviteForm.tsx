@@ -125,7 +125,7 @@ export function InviteForm({ onCreated, claim = null, onClearClaim }: Props) {
           inputRef={emailRef}
           error={errors.email}
           onChange={onEmail}
-          onBlur={() => setErrors((x) => ({ ...x, email: checkEmail(email) }))}
+          onLeave={() => setErrors((x) => ({ ...x, email: x.email ?? checkEmail(email) }))}
         />
         <fieldset className="q-roles">
           <legend className="q-label">Role</legend>
@@ -152,7 +152,7 @@ export function InviteForm({ onCreated, claim = null, onClearClaim }: Props) {
             error={errors.until}
             hint={untilDate ? `Shown to them as “Guest · access until ${formatShortDate(untilDate)}”. Access ends automatically.` : 'Access ends automatically on this date.'}
             onChange={onUntil}
-            onBlur={() => setErrors((x) => ({ ...x, until: checkUntil(role, until) }))}
+            onLeave={() => setErrors((x) => ({ ...x, until: checkUntil(role, until) }))}
           />
         )}
         <button type="submit" className="q-btn q-btn--primary q-btn--lg q-access__submit" aria-disabled={busy} aria-busy={busy}>

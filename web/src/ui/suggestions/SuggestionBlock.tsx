@@ -5,8 +5,8 @@ import type { CardVM, GroupChoice, Member, SuggestionVM } from '../../lib'
 import { boardBridge, pagePanel, suggestionsPanel, useSuggestionsPanel } from '../bridge'
 import { MarkdownView } from '../page/MarkdownView'
 import { firstName } from '../page/people'
-import { GroupReview, ShowVisual } from './GroupReview'
-import { ACCEPT_HELD, HELD_LINE, codeOf, decidedLine, failureSentence, firstLines, viaLine } from './words'
+import { CardText, GroupReview, ShowVisual } from './GroupReview'
+import { ACCEPT_HELD, HELD_LINE, codeOf, connectionWords, decidedLine, failureSentence, viaLine } from './words'
 import type { People } from './words'
 
 type Props = {
@@ -191,6 +191,8 @@ function SuggestionBlockImpl({ vm, me, people, owners, cards, branchId, previewi
       vm.title
     )
 
+  const meta = conn ? connectionWords(conn.kind, label) : vm.meta
+
   const offering = s.state === 'accepted' && offer === 'open'
   let resolved: ReactNode = null
   if (s.state === 'accepted' && !offering) {
@@ -233,8 +235,8 @@ function SuggestionBlockImpl({ vm, me, people, owners, cards, branchId, previewi
         {previewing && <span className="qs-item__previewing">previewing on Board ↗</span>}
       </div>
       <div className="qs-item__title">{title}</div>
-      {vm.meta && <div className="qs-item__meta">{vm.meta}</div>}
-      {s.kind === 'card' && s.new_card?.text && <p className="qs-item__excerpt">{firstLines(s.new_card.text)}</p>}
+      {meta && <div className="qs-item__meta">{meta}</div>}
+      {s.kind === 'card' && s.new_card?.text && <CardText text={s.new_card.text} />}
       {s.kind === 'block' && s.block?.type === 'visual' && <ShowVisual caption={s.block.title ?? ''} source={s.block.text} />}
       {s.kind === 'block' && s.block && s.block.type !== 'visual' && (
         <>

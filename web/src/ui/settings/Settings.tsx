@@ -416,7 +416,8 @@ function ExportWorkspace() {
         Workspace file
       </h2>
       <p className="q-hint">
-        One file with every Branch, the history, Checkpoints, To-dos and Comments. Members come as names only: no emails, passwords, invites, access tokens or AI keys. It can go onto
+        One file with every Branch and its history, Checkpoints, To-dos, Comments, Suggestions and the PDFs of Sources. Members come as names only: no emails, passwords, invites, access
+        tokens or AI keys. Guests are left out, and so are Suggestions that only another Member can see. It can go onto
         another empty Team server, or open in the desktop app as a Local Workspace.
       </p>
       <div className="q-set-actions q-set-actions--line">
@@ -505,6 +506,22 @@ const SOFTWARE = [
   { name: 'PDF.js image decoders (OpenJPEG, PDFium JBIG2)', note: 'BSD licences', file: '/licenses/LICENSE-pdf.js-decoders.txt' },
 ]
 
+/** The server's version. Its row is there from the start: one that came later would move the buttons under it. */
+function ServerVersion() {
+  const [text, setText] = useState<{ version: string } | { words: string }>({ words: '…' })
+  useEffect(() => {
+    let stale = false
+    workspace.serverVersion().then(
+      (version) => !stale && setText(version ? { version } : { words: 'Does not say its version' }),
+      () => !stale && setText({ words: 'Could not be asked for its version' }),
+    )
+    return () => {
+      stale = true
+    }
+  }, [])
+  return 'version' in text ? <span className="q-mono">{text.version}</span> : <>{text.words}</>
+}
+
 function About({ member, headingRef }: { member: Member } & HeadingProps) {
   const ws = useWorkspace()
   const tutorialWorkspace = ws.kind === 'local' && ws.preset === TUTORIAL_PRESET
@@ -521,6 +538,15 @@ function About({ member, headingRef }: { member: Member } & HeadingProps) {
             <dt>Infall</dt>
             <dd>{version ? <>Desktop app <span className="q-mono">{version}</span></> : 'In a browser'}</dd>
           </div>
+          {/* A Local Workspace's server is the desktop app itself. */}
+          {ws.kind !== 'local' && (
+            <div>
+              <dt>Server</dt>
+              <dd>
+                <ServerVersion />
+              </dd>
+            </div>
+          )}
         </dl>
         <div className="q-set-actions">
           {tutorialWorkspace && (

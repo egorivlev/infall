@@ -168,12 +168,12 @@ export function AiAccess() {
         <header className="q-settings__head">
           <h1 className="q-title q-settings__title">AI access</h1>
           <p className="q-settings__text">
-            Infall doesn't ship a model. Connect the AI you already use. It can read this team's Research Content and propose Sources and
-            Connections as Suggestions. It cannot change anything by itself.
+            Infall doesn't ship a model. Connect the AI you already use. It can read this team's Research Content, and propose additions to
+            it as Suggestions: Sources, Connections, Cards, and text and Visuals for Pages. It cannot change anything by itself.
           </p>
           <p className="q-settings__text">
             An access token lets an AI act as you, read-only plus Suggestions. Treat it like a password; anyone holding it can read
-            everything you can.
+            all of that, on every Branch, and make Suggestions in your name.
           </p>
         </header>
 
@@ -271,10 +271,15 @@ export function AiAccess() {
             What the AI can do
           </h2>
           <ul className="q-settings__list">
-            <li>Read Cards, Pages, Sources and Connections on any Branch</li>
+            {/* The tools of /mcp, all of them (api.md §12, §21, §23): people decide by this whether to hand out a token. */}
+            <li>Read every Branch: Cards, Pages (the code of their Visuals and Runs too, and what a Run put out), Sources, Connections and waiting Suggestions</li>
             <li>Propose a Source for a Card</li>
             <li>Propose a Connection between two Cards</li>
+            <li>Propose a new Card, with a first text for its Page</li>
+            <li>Propose text or a Visual for a Page, or new words for a text already on it</li>
+            <li>Propose a group: several new Cards at once, with a Frame around them, Connections, texts and Visuals</li>
             <li className="q-settings__not">Not: change, delete, or accept anything</li>
+            <li className="q-settings__not">Not: read To-dos, Comments, History or the PDFs of Sources</li>
           </ul>
         </section>
 

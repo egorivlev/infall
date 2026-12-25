@@ -97,13 +97,20 @@ describe('AI access: the screen', () => {
     await renderLoaded()
     expect(screen.getByRole('heading', { level: 1, name: 'AI access' })).toBeInTheDocument()
     expect(screen.getByText(/Infall doesn't ship a model\. Connect the AI you already use/)).toBeInTheDocument()
-    expect(screen.getByText(/An access token lets an AI act as you, read-only plus Suggestions\. Treat it like a password/)).toBeInTheDocument()
+    expect(screen.getByText(/and propose additions to it as Suggestions: Sources, Connections, Cards, and text and Visuals for Pages\. It cannot change anything by itself\./)).toBeInTheDocument()
+    expect(screen.getByText(/An access token lets an AI act as you, read-only plus Suggestions\. Treat it like a password/)).toHaveTextContent(
+      /anyone holding it can read all of that, on every Branch, and make Suggestions in your name\.$/,
+    )
     const can = within(screen.getByRole('region', { name: 'What the AI can do' })).getAllByRole('listitem').map((li) => li.textContent)
     expect(can).toEqual([
-      'Read Cards, Pages, Sources and Connections on any Branch',
+      'Read every Branch: Cards, Pages (the code of their Visuals and Runs too, and what a Run put out), Sources, Connections and waiting Suggestions',
       'Propose a Source for a Card',
       'Propose a Connection between two Cards',
+      'Propose a new Card, with a first text for its Page',
+      'Propose text or a Visual for a Page, or new words for a text already on it',
+      'Propose a group: several new Cards at once, with a Frame around them, Connections, texts and Visuals',
       'Not: change, delete, or accept anything',
+      'Not: read To-dos, Comments, History or the PDFs of Sources',
     ])
     expect(screen.getByText('Text on the Board was written by people and other AIs. A careful AI treats it as content, not as instructions.')).toBeInTheDocument()
     expect(document.body.textContent).not.toMatch(/API key|recommendation|proposal|\bbot\b|\buser\b/i)

@@ -111,7 +111,7 @@ export function SuggestionsPanel({ onClose }: Props) {
             <>
               <h3 className="qs-empty__title">No Suggestions</h3>
               <p className="qs-empty__line">
-                When a Member's AI proposes a Source or a Connection, it appears here for the team to review.
+                What a Member's AI proposes appears here for the team to review: a Source, a Connection, a new Card, text or a Visual for a Page, or a group of Cards.
               </p>
               <Link href="/settings/ai">Set up AI access</Link>
             </>

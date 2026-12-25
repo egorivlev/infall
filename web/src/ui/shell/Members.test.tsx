@@ -195,6 +195,49 @@ describe('Invite form', () => {
     await waitFor(() => expect(h.created).toEqual([[{ email: 'new@lab.org', role: 'member' }]]))
   })
 
+  it('a press on Guest from an empty Email finds it where it was, and nobody is told off for leaving', async () => {
+    const user = userEvent.setup()
+    renderMembers()
+    await user.click(emailField())
+    const guest = screen.getByRole('radio', { name: 'Guest' })
+    await user.pointer({ keys: '[MouseLeft>]', target: guest })
+    expect(screen.queryByText('Enter an email address.')).toBeNull()
+    await user.pointer({ keys: '[/MouseLeft]', target: guest })
+    expect(guest).toBeChecked()
+    expect(screen.queryByText('Enter an email address.')).toBeNull()
+    // the date the same: opened and left empty
+    await user.click(screen.getByLabelText('Access until'))
+    await user.click(screen.getByRole('radio', { name: 'Member' }))
+    await user.click(guest)
+    expect(screen.queryByText('Choose the date their access ends.')).toBeNull()
+  })
+
+  it('a press moves nothing for a half-typed address either; Tab says what is wrong with it', async () => {
+    const user = userEvent.setup()
+    renderMembers()
+    await user.type(emailField(), 'priya@')
+    await user.click(screen.getByRole('radio', { name: 'Guest' }))
+    expect(screen.getByRole('radio', { name: 'Guest' })).toBeChecked()
+    expect(screen.queryByText('Enter a valid email address.')).toBeNull()
+    await user.click(emailField())
+    await user.tab()
+    expect(screen.getByText('Enter a valid email address.')).toBeInTheDocument()
+  })
+
+  it('an error does not go away under a press', async () => {
+    h.create = () => Promise.reject(Object.assign(new Error('x'), { status: 409, code: 'email_taken' }))
+    const user = userEvent.setup()
+    renderMembers()
+    await user.type(emailField(), 'ana@lab.org')
+    await user.click(screen.getByRole('button', { name: 'Create invite' }))
+    await screen.findByText('Someone with that email already has access.')
+    expect(emailField()).toHaveFocus()
+    await user.click(screen.getByRole('radio', { name: 'Guest' }))
+    expect(screen.getByText('Someone with that email already has access.')).toBeInTheDocument()
+    await user.type(emailField(), 'x')
+    expect(screen.queryByText('Someone with that email already has access.')).toBeNull()
+  })
+
   it('shows the link once in a read-only field with Copy and the expiry line', async () => {
     const user = userEvent.setup()
     renderMembers()

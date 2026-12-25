@@ -98,6 +98,8 @@
 .q-search__title { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .q-search__title--empty { color: var(--q-ink-3); font-style: italic; }
 .q-search__sum { font-size: calc(11.5px * var(--q-text, 1)); color: var(--q-ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* How many more there are: not an option, so quieter than one. */
+.q-search__more { padding: 5px 8px 7px; font-size: calc(11.5px * var(--q-text, 1)); color: var(--q-ink-3); }
 .q-search__none { margin: 0; padding: 10px 8px; font-size: calc(12.5px * var(--q-text, 1)); color: var(--q-ink-3); }
 /* M19: places in the PDFs of Sources. */
 .q-search__group { padding: 8px 8px 3px; border-top: 1px solid var(--q-line-soft); margin-top: 3px; font: 500 calc(10px * var(--q-text, 1))/1.2 var(--q-mono); letter-spacing: .07em; text-transform: uppercase; color: var(--q-ink-3); }

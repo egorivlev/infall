@@ -156,7 +156,7 @@ function InviteForm({ token, email, role, accessUntil, claims, onGone }: FormPro
           inputRef={nameRef}
           error={errors.name}
           onChange={edit('name', checkName, setName)}
-          onBlur={() => setErrors((x) => ({ ...x, name: checkName(name) }))}
+          onLeave={() => setErrors((x) => ({ ...x, name: checkName(name) }))}
         />
         <Field
           label="Password"
@@ -168,7 +168,7 @@ function InviteForm({ token, email, role, accessUntil, claims, onGone }: FormPro
           inputRef={passwordRef}
           error={errors.password}
           onChange={edit('password', checkPassword, setPassword)}
-          onBlur={() => setErrors((x) => ({ ...x, password: checkPassword(password) }))}
+          onLeave={() => setErrors((x) => ({ ...x, password: checkPassword(password) }))}
         />
         <button type="submit" className="q-btn q-btn--primary q-btn--lg q-access__submit" aria-disabled={busy} aria-busy={busy}>
           {busy ? 'Joining…' : 'Join Infall'}

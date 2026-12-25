@@ -47,7 +47,7 @@ const BOARD: TourStep = {
 const SEARCH: TourStep = {
   id: 'search',
   title: 'Search',
-  body: ['Finds Cards by their title or summary and takes you to the one you choose.', `${SEARCH_KEY} puts the cursor here from anywhere.`],
+  body: ['Finds Cards by their title or summary, and words in the PDFs of Sources. Choose a result to go there.', `${SEARCH_KEY} puts the cursor here from anywhere.`],
   anchor: ['search'],
 }
 
@@ -111,7 +111,7 @@ function memberSteps(role: Role, desktop: boolean, local: boolean, startScreen: 
       title: 'The rail',
       body: [
         'To-dos shows who is doing what.',
-        'Suggestions holds Sources and Connections proposed by AI until someone accepts them.',
+        'Suggestions holds what an AI proposes until a Member accepts it: Sources, Connections, Cards, and text and Visuals for Pages.',
         role === 'admin' && !local
           ? 'Branches draws every Branch as a graph of its work, and Members is where you invite people.'
           : 'Branches draws every Branch as a graph of its work.',
