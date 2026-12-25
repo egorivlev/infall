@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createBoardSync } from './board-sync'
+import { branchesStore } from './branches-store'
 import { ApiError } from './http'
 import { membersStore } from './people'
 import { sessionStore } from './session-store'
@@ -115,6 +116,156 @@ describe('loading', () => {
     await settle()
     expect(calls('GET')).toHaveLength(2)
     expect(texts()).toEqual(['Added while away'])
+  })
+  describe('after a reconnect that could not bring it', () => {
+    const status = () => sync.store.getState().snapshot.status
+    let fails = false
+    let held: Promise<void> | null = null
+
+    /** The list as opened, then a To-do added while away, and a request for it that fails. */
+    async function missed() {
+      server.addTodo({ owner: ME.id, text: 'From before' })
+      const ws = await openLive()
+      const inner = server.fetch
+      vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+        const res = await inner(path, init)
+        if (path !== '/api/todos') return res
+        if (fails) throw new Error('down')
+        await held
+        return res
+      })
+      fails = true
+      held = null
+      server.addTodo({ owner: ME.id, text: 'Added while away' }, OTHER.id)
+      ws.drop()
+      timers.fireNext()
+      const next = FakeSocket.last()
+      next.open()
+      next.receive({ type: 'subscribed', branch: server.branch.id, seq: server.seq })
+      await settle()
+      return next
+    }
+
+    it('is tried again with the backoff, one request at a time, and the state says so until it is in', async () => {
+      await missed()
+      expect(texts()).toEqual(['From before'])
+      expect(status()).toBe('reconnecting')
+      expect(timers.pending.map((t) => t.ms)).toEqual([1000])
+      timers.fireNext()
+      await settle()
+      expect(status()).toBe('reconnecting')
+      expect(timers.pending.map((t) => t.ms)).toEqual([2000])
+      expect(calls('GET')).toHaveLength(3)
+      fails = false
+      timers.fireNext()
+      await settle()
+      expect(texts()).toEqual(['From before', 'Added while away'])
+      expect(status()).toBe('live')
+      expect(calls('GET')).toHaveLength(4)
+      expect(timers.pending).toEqual([])
+    })
+    it.each(['close', 'sign out'] as const)('leaves nothing running on %s', async (how) => {
+      await missed()
+      const end = () => (how === 'close' ? sync.close() : sessionStore.setState({ status: 'signed_out' }, true))
+      expect(timers.pending).toHaveLength(1)
+      const answer = deferred()
+      fails = false
+      held = answer.promise
+      timers.fireNext()
+      await settle()
+      end()
+      fails = true
+      answer.release()
+      await settle()
+      expect(timers.pending).toEqual([])
+      expect(calls('GET')).toHaveLength(3)
+    })
+    it('is not taken from an answer that a `todos` frame has overtaken', async () => {
+      const ws = await missed()
+      const answer = deferred()
+      fails = false
+      held = answer.promise
+      timers.fireNext()
+      await settle() // answered now, and slow
+      server.addTodo({ owner: ME.id, text: 'Newest' }, OTHER.id)
+      ws.receive(server.todosFrame())
+      answer.release()
+      await settle()
+      expect(texts()).toEqual(['From before', 'Added while away', 'Newest'])
+      expect(status()).toBe('live')
+    })
+    it('is not asked for again when the server refuses it', async () => {
+      const ws = await openLive()
+      server.actor = GUEST // no longer a Member there
+      ws.drop()
+      timers.fireNext()
+      const next = FakeSocket.last()
+      next.open()
+      next.receive({ type: 'subscribed', branch: server.branch.id, seq: server.seq })
+      await settle()
+      expect(calls('GET')).toHaveLength(2)
+      expect(timers.pending).toEqual([])
+      expect(status()).toBe('live')
+    })
+  })
+  it('is refetched when the first connection after opening failed, however late the next one comes', async () => {
+    await sync.open()
+    await settle()
+    FakeSocket.last().drop() // the server restarts
+    server.addTodo({ owner: ME.id, text: 'Added meanwhile' }, OTHER.id)
+    server.fork('idea', { branch: 'main-id', seq: 0 }, OTHER.id)
+    timers.fireNext()
+    const next = FakeSocket.last()
+    next.open()
+    next.receive({ type: 'subscribed', branch: server.branch.id, seq: server.seq })
+    await settle()
+    expect(texts()).toEqual(['Added meanwhile'])
+    expect(branchesStore.getState().branches.map((b) => b.name)).toEqual(['main', 'idea'])
+  })
+  it('is refetched when the first connection did not fail but took long', async () => {
+    const at = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
+    await sync.open()
+    await settle()
+    server.addTodo({ owner: ME.id, text: 'Added meanwhile' }, OTHER.id)
+    at.mockReturnValue(1_000_000 + 60_000)
+    const ws = FakeSocket.last()
+    ws.open()
+    ws.receive({ type: 'subscribed', branch: server.branch.id, seq: server.seq })
+    await settle()
+    expect(texts()).toEqual(['Added meanwhile'])
+    at.mockRestore()
+  })
+  it('that could not be refetched on another Branch is tried until it is in: what is shown is from before', async () => {
+    server.addTodo({ owner: ME.id, text: 'From before' })
+    await openLive()
+    server.fork('try', { branch: 'main-id', seq: 0 })
+    server.addTodo({ owner: ME.id, text: 'Added meanwhile' }, OTHER.id)
+    const inner = server.fetch
+    let fails = true
+    vi.stubGlobal('fetch', (path: string, init?: RequestInit) => (fails && path === '/api/todos' ? Promise.reject(new Error('down')) : inner(path, init)))
+    await sync.open('try')
+    const ws = FakeSocket.last()
+    ws.open()
+    ws.receive({ type: 'subscribed', branch: 'try-id', seq: 0 })
+    await settle()
+    expect(texts()).toEqual(['From before'])
+    expect(sync.store.getState().snapshot.status).toBe('reconnecting')
+    fails = false
+    timers.fireNext()
+    await settle()
+    expect(texts()).toEqual(['From before', 'Added meanwhile'])
+    expect(sync.store.getState().snapshot.status).toBe('live')
+  })
+  it('is asked for once when another Branch opens as usual', async () => {
+    await openLive()
+    server.fork('try', { branch: 'main-id', seq: 0 })
+    const before = calls('GET').length
+    await sync.open('try')
+    const ws = FakeSocket.last()
+    ws.open()
+    ws.receive({ type: 'subscribed', branch: 'try-id', seq: 0 }) // before the answer is in
+    await settle()
+    expect(calls('GET').length).toBe(before + 1)
   })
   it('is forgotten when the session ends', async () => {
     server.addTodo({ owner: ME.id, text: 'Mine' })

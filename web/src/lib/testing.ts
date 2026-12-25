@@ -549,6 +549,8 @@ export class FakeServer {
   boardGate: Promise<void> | null = null
   /** How many of the next `GET …/board` requests (without `at`) fail with a 500. */
   failBoard = 0
+  /** Plays a server from before 25 December 2026: a Board does not name its last Change. */
+  oldBoard = false
   members: Member[] = [ME, OTHER]
   actor: Member = ME // who the requests come from
   now = 0 // the `at` given to new Changes, Checkpoints and Branches
@@ -687,6 +689,11 @@ export class FakeServer {
     const r = applyOps(b.base, b.log.slice(0, seq).map((c) => c.op))
     if (!r.ok) throw new Error('fake server: ' + r.rejection.message)
     return r.entities
+  }
+
+  /** What a Board at `seq` says of its last Change (api.md §6); nothing from an old server. */
+  private lastOf(b: FakeBranch, seq: number): { last?: string | null } {
+    return this.oldBoard ? {} : { last: b.log[seq - 1]?.id ?? null }
   }
 
   frameFor(changes: Change[], key?: string): ServerFrame {
@@ -1605,12 +1612,13 @@ export class FakeServer {
           this.failBoard--
           return this.respond(fail(500, 'internal', 'x'))
         }
-        return this.json(200, { branch: id, seq: b.log.length, entities: guest ? visibleEntities(b.entities) : b.entities })
+        if (guest) return this.json(200, { branch: id, seq: b.log.length, entities: visibleEntities(b.entities) })
+        return this.json(200, { branch: id, seq: b.log.length, ...this.lastOf(b, b.log.length), entities: b.entities })
       }
       if (guest) return this.respond(forbidden)
       const at = Number(query.get('at'))
       if (!(at >= 0 && at <= b.log.length)) return this.respond(fail(400, 'bad_request'))
-      return this.json(200, { branch: id, seq: at, entities: this.boardAt(b, at) })
+      return this.json(200, { branch: id, seq: at, ...this.lastOf(b, at), entities: this.boardAt(b, at) })
     }
     if (what === 'changes' && method === 'GET') {
       if (guest) return this.respond(forbidden)

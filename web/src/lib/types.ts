@@ -55,7 +55,8 @@ export type BranchInfo = {
 
 export type Checkpoint = { name: string; moment: Moment; author: string; at: number }
 
-export type BoardResponse = { branch: string; seq: number; entities: Record<string, Entity> }
+/** `last`: the id of the Change at `seq`, null when the Branch has none of its own. Left out for a Guest, and by a server from before 25 December 2026. */
+export type BoardResponse = { branch: string; seq: number; last?: string | null; entities: Record<string, Entity> }
 export type ChangesResponse = { seq: number; changes: Change[] }
 
 export type ServerFrame =

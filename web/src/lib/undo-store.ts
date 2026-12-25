@@ -67,6 +67,7 @@ type BranchUndo = {
   logged: Set<string>
   ours: Set<string> // ids of the Changes of this list: its gestures and its Undos and Redos
   seq: number // the last seq of this Branch this window knows of
+  last: string | null // the id of the Change at `seq`; null when there is none or it is not known
   asked: number // `seq` when a Board was last asked for
   inflight: Set<Promise<void>>
   catching: Promise<void> | null // fetching what happened while the Branch was not open
@@ -114,6 +115,7 @@ export function createUndo(board: Pick<BoardSync, 'internal' | 'submit'>) {
         logged: new Set(),
         ours: new Set(),
         seq: t && t.id === branch ? t.seq : 0,
+        last: t && t.id === branch ? t.last : null,
         asked: 0,
         inflight: new Set(),
         catching: null,
@@ -182,7 +184,10 @@ export function createUndo(board: Pick<BoardSync, 'internal' | 'submit'>) {
     })
     // A Merge or a Restore landed on this Branch, by anyone: nothing before it can be undone (decision 4).
     if (ended) clear(b)
-    if (endSeq > b.seq) b.seq = endSeq
+    if (endSeq > b.seq) {
+      b.seq = endSeq
+      b.last = changes[changes.length - 1]?.id ?? null
+    }
     b.log.sort((x, y) => x.seq - y.seq)
     prune(b)
   }
@@ -389,10 +394,15 @@ export function createUndo(board: Pick<BoardSync, 'internal' | 'submit'>) {
 
   // ---- keeping up with the Board ----
 
-  function catchUp(branch: string, b: BranchUndo, after: number) {
-    const p = request<ChangesResponse>('GET', `/api/branches/${encodeURIComponent(branch)}/changes?after=${after}`).then(
+  // Fetches what happened after the last Change known here, and that one with it: another in its place means that the
+  // server lost Changes, and the steps go with them.
+  function catchUp(branch: string, b: BranchUndo) {
+    const known = b.last
+    const p = request<ChangesResponse>('GET', `/api/branches/${encodeURIComponent(branch)}/changes?after=${known === null ? b.seq : b.seq - 1}`).then(
       (r) => {
-        if (b.catching === p) ingest(b, r.seq, r.changes)
+        if (b.catching !== p) return
+        if (known !== null && r.changes[0]?.id !== known) clear(b)
+        ingest(b, r.seq, known === null ? r.changes : r.changes.slice(1))
       },
       () => {
         // What happened meanwhile cannot be known: nothing can be checked, so nothing is offered.
@@ -421,7 +431,10 @@ export function createUndo(board: Pick<BoardSync, 'internal' | 'submit'>) {
       if (e.changes.length === 0) {
         // The Board was fetched again: Changes in between were never seen here, so nothing can be checked.
         if (e.seq > b.seq && hasSteps(b)) clear(b)
-        if (e.seq > b.seq) b.seq = e.seq
+        if (e.seq > b.seq) {
+          b.seq = e.seq
+          b.last = t.last
+        }
       } else ingest(b, e.seq, e.changes)
       publish()
     }),
@@ -431,12 +444,18 @@ export function createUndo(board: Pick<BoardSync, 'internal' | 'submit'>) {
       if (e.type === 'opened') {
         const t = board.internal.target()
         if (t) {
-          // Fewer Changes than this window knew of when it asked: the server lost some, and the steps go with them.
-          if (t.seq < (branches.get(t.id)?.asked ?? 0)) branches.delete(t.id)
+          // Fewer Changes than this window knew of when it asked, or another one at the same number: the server lost
+          // some, and the steps go with them.
+          const was = branches.get(t.id)
+          const other = was && was.seq === t.seq && was.last !== null && t.last !== null && was.last !== t.last
+          if (was && (t.seq < was.asked || other)) branches.delete(t.id)
           const b = stateOf(t.id)
           // Back on a Branch with steps: what others did meanwhile counts, and a Merge or Restore ends them.
-          if (hasSteps(b) && t.seq > b.seq) catchUp(t.id, b, b.seq)
-          else if (t.seq > b.seq) b.seq = t.seq
+          if (hasSteps(b) && t.seq > b.seq) catchUp(t.id, b)
+          else if (t.seq > b.seq) {
+            b.seq = t.seq
+            b.last = t.last
+          }
         }
       }
       if (e.type === 'opened' || e.type === 'closed') publish()

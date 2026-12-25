@@ -260,7 +260,8 @@ describe('the list ends', () => {
     server.commit([ops.setText('a', 'title', 'Ana’s')], ANA.id, 'main-id')
     await openLive('main')
     expect(await u.undo()).toEqual({ done: false, note: 'Not undone — Ana changed this since.' })
-    expect(server.requests.some((r) => r.path === '/api/branches/main-id/changes?after=5')).toBe(true)
+    // one request: what is new, and with it the last Change known here, to see that it is still there
+    expect(server.requests.filter((r) => r.path.startsWith('/api/branches/main-id/changes')).map((r) => r.path)).toEqual(['/api/branches/main-id/changes?after=4'])
   })
   it('when someone else signs in here', async () => {
     await gesture([ops.setStatus('a', 'reading')])
@@ -383,6 +384,25 @@ describe('a server put back from a backup', () => {
     await openLive('try')
     expect(u.current().undo).toBeNull()
     // the number it knows of this Branch is the server's now: what Ana does next is checked
+    await gesture([ops.setText('a', 'title', 'Axion')])
+    ws.receive(server.external([ops.setText('a', 'title', 'Ana’s')], ANA.id, 'try'))
+    expect(await u.undo()).toEqual({ done: false, note: 'Not undone — Ana changed this since.' })
+  })
+  it.each([
+    ['as many Changes again', 1],
+    ['more', 3],
+  ])('is noticed on coming back to a Branch that has %s, but other ones', async (_, others) => {
+    server.fork('try', { branch: 'main-id', seq: 4 })
+    await openLive('try')
+    await gesture([ops.setStatus('b', 'understood')])
+    await openLive('main') // which lost nothing
+    server.putBack(0, 'try')
+    for (let i = 0; i < others; i++) server.commit([ops.setText('c', 'title', `v${i}`)], ANA.id, 'try')
+    await openLive('try')
+    await settle()
+    expect(u.current().undo).toBeNull()
+    expect(await u.undo()).toEqual({ done: false, note: NOTHING_TO_UNDO })
+    // from here on it works as ever
     await gesture([ops.setText('a', 'title', 'Axion')])
     ws.receive(server.external([ops.setText('a', 'title', 'Ana’s')], ANA.id, 'try'))
     expect(await u.undo()).toEqual({ done: false, note: 'Not undone — Ana changed this since.' })

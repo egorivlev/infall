@@ -62,8 +62,11 @@ type Landed = { ops: Op[]; seq: number }
 /** A batch answered after a loss was noticed: whether the server that is there now took it is still to be asked. */
 type Unsure = { batch: Batch; answer: ChangesResponse; id: string }
 
+/** A Change known here, by its place in the Branch. */
+type Known = { readonly seq: number; readonly id: string }
+
 /** What was known when a request was sent (see `ask`). */
-export type Asked = { told: number; losses: number }
+export type Asked = { told: number; losses: number; links: number }
 
 type Applied = 'applied' | 'stale' | 'gap' | 'bad'
 
@@ -110,6 +113,8 @@ export type BatchObserver = (batch: {
 const MAX_OPS = 200
 const BACKOFF_START = 1000
 const BACKOFF_CAP = 15000
+/** How soon after the Board its first connection is taken to have followed it at once, in ms. */
+const AT_ONCE = 5000
 const NO_ITEMS: never[] = []
 const NO_EDITORS: Editors = new Map()
 
@@ -179,13 +184,18 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
   let attempt = 0
   let told = 0 // the highest head of this Branch the server has told of; above `seq` while Changes are missing here
   let misfit = false // Changes came that do not apply here: only the Board helps
-  let headId: string | null = null // the id of the Change at `seq`, when it was seen here
-  let doubts: { seq: number; id: string }[] = [] // by seq: Changes the server may have lost since they were the last one known here, until it shows that it has them
+  let headId: string | null = null // the id of the Change at `seq`; null when there is none, or an older server did not name it
+  // Changes the server may have lost since they were the last one known here, until it shows that it has them: by id,
+  // so each once, and in no order. Raised again, one gets a new object: an answer settles only what it was asked for.
+  const doubts = new Map<string, Known>()
+  let unproven: { seq: number; id: string; next: string }[] = [] // the last Change known here when an answer over HTTP put `next` on it, until the connection brings `next` too
   let lost = false // the server no longer has what `confirmed` holds: its Board is to replace it
   let losses = 0 // how often that was noticed; tells what was asked before from what was asked after
   let noBranch = false // the server no longer has the open Branch
   let recount = false // since a loss, Checkpoints can have gone too: take the server's count as it is
-  let subscribing = { told: 0, losses: 0, lost: false } // what was known when the current socket subscribed
+  let links = 0 // how many connections have been subscribed; tells what was asked before the present one
+  let heard = 0 // the highest head the present connection has told of
+  let subscribing = { told: 0, losses: 0, links: 0, lost: false } // what was known when the current socket subscribed
   let landed: Landed[] = []
   let unsure: Unsure[] = []
   let unsubscribe: (() => void)[] = []
@@ -195,6 +205,8 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
   const watchers = new Set<(e: BoardEvent) => void>()
   const observers = new Set<BatchObserver>()
   let wasLive = false // the socket has been subscribed at least once since open()
+  let openedAt = 0 // when the Board came in
+  let openedFor: string | null = null // the Member a Board was opened for before: their To-dos are shown already
 
   function emit(e: SyncEvent) {
     for (const fn of [...listeners]) fn(e)
@@ -346,16 +358,29 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
   // least as high as any head the server told of before it was asked. A lower one means that the server was put back
   // from a backup. The comparison is with what was known when asking, never with now: an answer overtaken on its way
   // by newer Changes is merely old.
-  const ask = (): Asked => ({ told, losses })
+  const ask = (): Asked => ({ told, losses, links })
   const isBehind = (asked: Asked, head: number) => asked.losses === losses && head < asked.told
 
   const lostError = () => new ApiError(409, 'lost', 'The server was put back to an earlier copy.')
 
   // The last Change known here is to be asked about: a connection ended or begins, or an edit was put on it without
-  // one, and the server may be another.
+  // one, and the server may be another. (On opening it is not: the first connection follows the Board at once.)
+  // One being asked about now is asked about again: the server that answers may be gone since.
   function question() {
-    if (lost || headId === null || doubts.some((d) => d.seq === seq && d.id === headId)) return
-    doubts = [...doubts, { seq, id: headId }]
+    if (headId !== null) doubt({ seq, id: headId })
+  }
+
+  function doubt({ seq, id }: Known) {
+    if (!lost) doubts.set(id, { seq, id })
+  }
+
+  // What was just taken was asked for before the present connection was made, so an older server may have given it: it
+  // is asked about like what was known then, and it may lack what the connection has told of.
+  function questionOlder(asked: Asked) {
+    if (!subscribed || asked.links === links) return
+    told = Math.max(told, heard)
+    question()
+    if (boardMissing()) void recovery.now()
   }
 
   // The server's Branch is not the one this window holds. Until its Board is in (`recover`) nothing is put on ours.
@@ -363,7 +388,8 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     lost = true
     losses++
     told = 0
-    doubts = []
+    doubts.clear()
+    unproven = []
     landed = [] // taken by the server and gone with the rest
     const open = unsure
     unsure = []
@@ -385,8 +411,15 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     owe(refreshBranches)
   }
 
+  // The connection brought these Changes, so the server at its other end has them and all before them. The browser can
+  // take a dead connection for an open one: an edit answered meanwhile is then another server's, and never comes here.
+  function prove(endSeq: number, changes: Change[]) {
+    const start = endSeq - changes.length
+    unproven = unproven.filter((u) => changes[u.seq - start]?.id !== u.next)
+  }
+
   // Applies server Changes ending at `endSeq` to `confirmed`. Does not rebuild (unless they show a loss).
-  function applyIncoming(endSeq: number, changes: Change[]): Applied {
+  function applyIncoming(endSeq: number, changes: Change[], framed = false): Applied {
     const start = endSeq - changes.length
     // The Change at our head is among them under another id: the same number, but not the same Changes.
     const same = changes[seq - 1 - start]
@@ -399,7 +432,11 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     const r = applyOps(confirmed, fresh.map((c) => c.op))
     misfit = !r.ok
     if (!r.ok) return 'bad'
-    if (!subscribed && start === seq) question() // nothing here showed that this server has it
+    if (!framed && start === seq) {
+      // They only fit by number: nothing here showed that this server has our last Change.
+      if (!subscribed) question()
+      else if (headId !== null) unproven.push({ seq, id: headId, next: fresh[0]!.id })
+    }
     confirmed = r.entities
     seq = endSeq
     headId = fresh[fresh.length - 1]!.id
@@ -414,7 +451,8 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
   function takeBoard(b: BoardResponse) {
     const rewound = lost
     const jumped = b.seq > seq
-    if (rewound || b.seq !== seq) headId = null
+    if (b.last !== undefined) headId = b.last
+    else if (rewound || b.seq !== seq) headId = null
     confirmed = b.entities
     seq = b.seq
     told = readOnly() ? seq : Math.max(told, seq)
@@ -436,7 +474,9 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
   function takeAnswer(asked: Asked, endSeq: number, changes: Change[]): Applied | 'unsure' {
     if (isBehind(asked, endSeq - changes.length)) lose() // the server put them below what it had
     else if (asked.losses !== losses) return 'unsure'
-    return applyIncoming(endSeq, changes)
+    const res = applyIncoming(endSeq, changes)
+    if (res === 'applied') questionOlder(asked)
+    return res
   }
 
   // ---- Branch info ----
@@ -485,13 +525,13 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
 
   // ---- recovery: fetching what this window misses ----
 
-  const boardMissing = () => lost || doubts.length > 0 || unsure.length > 0 || seq < told
+  const boardMissing = () => lost || doubts.size > 0 || unsure.length > 0 || seq < told
 
   // Work that is tried until it succeeds. One at a time: asked for again while it runs, it runs exactly once more
   // afterwards. A failure keeps the old state, shows `reconnecting` and tries again with the socket's backoff, for as
   // long as the socket is subscribed (a new subscription starts what is due again). Its promises never reject: they
   // end with the first try, whatever came of it. `needed` is asked after a failure: whether it still matters.
-  function untilDone(work: (g: number) => Promise<void>, needed: () => boolean) {
+  function untilDone(work: (g: number) => Promise<void>, needed: (failure: unknown) => boolean) {
     let running: Promise<void> | null = null
     let again = false
     let waiting: unknown = null // the next try
@@ -506,6 +546,7 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
         self.pause()
         failures = 0
       },
+      running: () => running !== null,
       reset() {
         self.settle()
         self.due = false
@@ -531,9 +572,9 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
               caughtUp()
               rebuild()
             } while (again)
-          } catch {
+          } catch (e) {
             if (g !== gen || !loaded) return
-            if (!needed()) {
+            if (!needed(e)) {
               self.due = false
               caughtUp() // the frames brought it meanwhile
             } else if (subscribed || noBranch) {
@@ -564,17 +605,24 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
 
   // The Board: for a Guest whole; for a Member the Changes, or else whole.
   const recovery = untilDone(fetchMissing, () => readOnly() || boardMissing())
-  // What else to fetch again: the Branch list, what History shows. Each for itself, so none waits for another.
+  // What else to fetch again: the Branch list, what History shows, and what is outside versioning (To-dos,
+  // Suggestions, Comments, For you). Each for itself, so none waits for another.
   const owed = new Map<() => Promise<void>, ReturnType<typeof untilDone>>()
+  let gathering = false // a new subscription is being told of: what is owed for it starts once, when all of it is known
+
+  // The server itself says no (the Member became a Guest, say): asking again would not change that.
+  const refused = (e: unknown) => e instanceof ApiError && (e.code === 'forbidden' || e.code === 'not_found')
 
   function owedFor(fetchAgain: () => Promise<void>) {
     let job = owed.get(fetchAgain)
-    if (!job) owed.set(fetchAgain, (job = untilDone(fetchAgain, () => true)))
+    if (!job) owed.set(fetchAgain, (job = untilDone(fetchAgain, (e) => !refused(e))))
     return job
   }
 
   function owe(fetchAgain: () => Promise<void>) {
-    void owedFor(fetchAgain).soon()
+    const job = owedFor(fetchAgain)
+    if (gathering) job.due = true
+    else void job.soon()
   }
 
   function pauseRetries() {
@@ -608,10 +656,11 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     }
   }
 
-  // Whether the server has these Changes where they were (by seq). Ids are never used twice.
-  async function holds(known: readonly { seq: number; id: string }[]): Promise<boolean> {
-    const from = known[0]!.seq - 1
-    const to = known[known.length - 1]!.seq
+  // Whether the server has these Changes where they were, in whatever order they are given. Ids are never used twice.
+  async function holds(known: readonly Known[]): Promise<boolean> {
+    const places = known.map((k) => k.seq)
+    const from = Math.min(...places) - 1
+    const to = Math.max(...places)
     try {
       const r = await request<ChangesResponse>('GET', `${base()}/changes?after=${from}&before=${to}`)
       return known.every((k) => r.changes[k.seq - 1 - from]?.id === k.id)
@@ -624,13 +673,13 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
   // While the connection was down the server may have been put back and have reached our number again, or passed it,
   // with other Changes. The last ones known here must still be where they were.
   async function settleDoubts(g: number): Promise<void> {
-    while (doubts.length > 0) {
+    while (doubts.size > 0) {
       const asked = losses
-      const known = doubts
+      const known = [...doubts.values()]
       const there = await holds(known)
       if (g !== gen) return
       if (asked !== losses) continue
-      doubts = doubts.slice(known.length)
+      for (const k of known) if (doubts.get(k.id) === k) doubts.delete(k.id)
       if (!there) lose()
     }
   }
@@ -670,6 +719,7 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     if (g !== gen || asked.losses !== losses) return false
     if (isBehind(asked, r.seq)) lose()
     const res = applyIncoming(r.seq, r.changes)
+    if (res === 'applied') questionOlder(asked)
     rebuild()
     return res === 'applied' || res === 'stale'
   }
@@ -686,10 +736,13 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
       if (!lost && (b.seq < seq || seq >= told)) return
     }
     takeBoard(b)
+    questionOlder(asked)
   }
 
   function onChanges(endSeq: number, changes: Change[]) {
-    const res = applyIncoming(endSeq, changes)
+    heard = Math.max(heard, endSeq)
+    prove(endSeq, changes)
+    const res = applyIncoming(endSeq, changes, true)
     if (res === 'applied') {
       caughtUp()
       rebuild()
@@ -740,15 +793,20 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     socket?.send(JSON.stringify(frame))
   }
 
+  // The connection made as soon as the Board was in. One that comes later, because others failed before it or it took
+  // long (a server that restarts), is like one after a drop: what was asked for on opening is old by then.
+  const isFirst = () => !wasLive && attempt === 0 && Date.now() - openedAt < AT_ONCE
+
   // A Guest's socket: `subscribed`, `refresh`, `error` — anything else is not for a Guest and is ignored.
   function handleGuestFrame(f: ServerFrame) {
     if (f.type === 'subscribed') {
+      const first = isFirst()
       attempt = 0
       status = 'live'
       error = undefined
       subscribed = true
       // What happened while we were away is not told: fetch the Board again.
-      if (wasLive) {
+      if (!first) {
         tell({ type: 'reconnected' })
         void recovery.now()
       }
@@ -767,30 +825,40 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
   function handleFrame(f: ServerFrame) {
     if (readOnly()) return handleGuestFrame(f)
     switch (f.type) {
-      case 'subscribed':
+      case 'subscribed': {
+        const first = isFirst()
         attempt = 0
         status = 'live'
         error = undefined
         subscribed = true
+        links++
+        heard = f.seq
         if (isBehind(subscribing, f.seq)) lose()
         if (lost) status = 'reconnecting' // what is shown is known to be wrong
         // We subscribed from a number of the server that is gone. Below it, or at it, no Changes follow that would say
         // how far this one is, and a Board on its way, or here since, may be older.
         if (lost || subscribing.lost || subscribing.losses !== losses) told = Math.max(told, f.seq)
-        question()
-        // Frames about Branches and Checkpoints sent while we were away are not repeated: ask again.
-        if (wasLive || lost) {
-          owedFor(refreshBranches).due = true
-          void todosApi.reload().catch(() => {})
-          tell({ type: 'reconnected' })
+        if (!first || doubts.size > 0) question()
+        // Frames sent while we were away (but for Changes) are not repeated: ask again.
+        if (!first || lost) {
+          gathering = true
+          try {
+            owe(refreshBranches)
+            owe(todosApi.reload)
+            tell({ type: 'reconnected' })
+          } finally {
+            gathering = false
+          }
         }
         wasLive = true
         // A claim does not outlive its connection: make it again on the new one.
         if (editing !== null) send({ type: 'editing', card: editing })
         if (boardMissing()) void recovery.now()
-        for (const job of [...owed.values()]) if (job.due) void job.now()
+        // (What was asked for on opening and is still on its way is not asked for twice.)
+        for (const job of [...owed.values()]) if (job.due && !(first && job.running())) void job.now()
         rebuild()
         break
+      }
       case 'changes':
         if (f.branch === branchId || f.branch === branch?.name) onChanges(f.seq, f.changes)
         break
@@ -884,7 +952,11 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
       socket = null
       presenceIds = []
       claims = []
-      if (subscribed) question()
+      if (subscribed) {
+        unproven.forEach(doubt)
+        question()
+      }
+      unproven = []
       subscribed = false
       pauseRetries() // the next subscription brings what is missing, or asks for it
       status = 'reconnecting'
@@ -929,7 +1001,8 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     told = 0
     misfit = false
     headId = null
-    doubts = []
+    doubts.clear()
+    unproven = []
     lost = false
     noBranch = false
     recount = false
@@ -961,8 +1034,10 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     unsubscribe = [
       membersStore.subscribe(() => rebuild()),
       sessionStore.subscribe((s) => {
-        if (s.status === 'signed_out') close()
-        else rebuild()
+        if (s.status === 'signed_out') {
+          openedFor = null
+          close()
+        } else rebuild()
       }),
       branchesStore.subscribe(() => {
         adoptBranchInfo()
@@ -995,12 +1070,22 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
       branch = { ...info, checkpoints: info.checkpoints ?? 0 }
       confirmed = b.entities
       seq = b.seq
+      headId = b.last ?? null
       told = seq
       loaded = true
       dirty = true
+      openedAt = Date.now()
       rebuild()
       connect()
-      if (!readOnly()) void todosApi.reload().catch(() => {})
+      if (!readOnly()) {
+        // The first list in this session is asked for once. One shown already may have missed frames, while no
+        // connection was up or between those of two Branches: it is owed.
+        const s = sessionStore.getState()
+        const me = s.status === 'signed_in' ? s.member.id : null
+        if (me !== null && me === openedFor) owe(todosApi.reload)
+        else void todosApi.reload().catch(() => {})
+        openedFor = me
+      }
       tell({ type: 'opened' })
     } catch (e) {
       if (g !== gen) return
@@ -1086,16 +1171,17 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
   // ---- for History and Branches (internal) ----
 
   // The Branch that is loaded now, and a token that stops being valid when the Board closes or switches. `asked` is
-  // for `confirm`: what is known now, before a request is sent.
-  function target(): { id: string; seq: number; token: number; asked: Asked } | null {
-    return loaded ? { id: branchId, seq, token: gen, asked: ask() } : null
+  // for `confirm`: what is known now, before a request is sent. `last` is the id of the Change at `seq`, null when
+  // there is none or it is not known.
+  function target(): { id: string; seq: number; last: string | null; token: number; asked: Asked } | null {
+    return loaded ? { id: branchId, seq, last: headId, token: gen, asked: ask() } : null
   }
 
   // Changes the server confirmed by another route (a Restore answered over HTTP). `endSeq` is the head after them;
   // `asked` is `target()`'s from before the request was sent (left out when the Board was not open then). False when
   // they were left aside: the Board is another one, or a loss was noticed since, so the server that made them may be
   // gone; if it is not, the socket brings them.
-  function confirm(token: number, endSeq: number, changes: Change[], asked: Asked = { told: 0, losses }): boolean {
+  function confirm(token: number, endSeq: number, changes: Change[], asked: Asked = { ...ask(), told: 0 }): boolean {
     if (token !== gen || !loaded) return false
     const res = takeAnswer(asked, endSeq, changes)
     if (res === 'unsure') return false
@@ -1109,9 +1195,9 @@ export function createBoardSync(options: BoardSyncOptions = {}) {
     if (token === gen && loaded) noteCheckpoints(list, full)
   }
 
-  // Something else of the open Branch to fetch again (History's Checkpoints after a reconnect, its Changes after a
-  // loss): tried until it succeeds, and `status` says so. `fetchAgain` rejects when it failed; the same function is
-  // owed once.
+  // Something else to fetch again while this Board is open (History's Checkpoints after a reconnect, its Changes after
+  // a loss; Suggestions, Comments): tried until it succeeds or the server refuses it, and `status` says so.
+  // `fetchAgain` rejects when it failed; the same function is owed once.
   function alsoFetch(token: number, fetchAgain: () => Promise<void>) {
     if (token === gen && loaded) owe(fetchAgain)
   }

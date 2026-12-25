@@ -48,8 +48,15 @@ function forget() {
   publish()
 }
 
-/** The server's full list, from `GET /api/todos` or a `todos` frame. Ignored for Guests and signed-out sessions. */
+let frames = 0 // how many lists `todos` frames have brought
+
+/** The server's full list from a `todos` frame. Ignored for Guests and signed-out sessions. */
 export function setTodos(list: Todo[]): void {
+  frames++
+  take(list)
+}
+
+function take(list: Todo[]) {
   const me = self()
   if (!me || me.role === 'guest') return
   confirmed = [...list].sort(inOrder)
@@ -112,12 +119,14 @@ const change = (id: string, to: (t: Todo) => Todo): Edit => (list) => list.map((
 const path = (id: string) => `/api/todos/${encodeURIComponent(id)}`
 
 export const todos = {
-  // A Guest has no To-dos: resolves without a request and the list stays empty.
+  // A Guest has no To-dos: resolves without a request and the list stays empty. An answer that a frame overtook is
+  // older than it, or no newer than the next one.
   async reload(): Promise<void> {
     const me = self()
     if (!me || me.role === 'guest') return
+    const before = frames
     const { todos: list } = await request<{ todos: Todo[] }>('GET', '/api/todos')
-    if (self()?.id === me.id) setTodos(list)
+    if (self()?.id === me.id && before === frames) take(list)
   },
   async add(input: { owner: string; text: string; card?: CardPointer }): Promise<Todo> {
     const me = member('add')

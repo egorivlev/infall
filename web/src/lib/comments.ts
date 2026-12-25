@@ -99,8 +99,8 @@ function setThread(card: string, patch: Partial<ThreadSnapshot>) {
 
 const watched = new Map<string, number>() // card → how many are looking
 const loading = new Map<string, Promise<void>>()
-const loadingToken = new Map<string, object>()
-const again = new Set<string>() // asked for while a load was running: one more afterwards
+const again = new Set<string>() // asked for while a load was running: one more afterwards, and whoever asked waits for it
+const stale = new Set<string>() // watched Cards whose thread is to be fetched again
 let session = 0 // bumped when the session changes hands: late answers are dropped
 
 const path = (card: string) => `/api/cards/${encodeURIComponent(card)}/comments`
@@ -114,15 +114,16 @@ function loadThread(card: string): Promise<void> {
   const ticket = session
   const s = store.getState().threads[card]
   if (!s || s.status === 'idle' || s.status === 'error') setThread(card, { status: 'loading' })
-  const mine = {}
-  loadingToken.set(card, mine)
   const run = (async () => {
     try {
-      const answer = await request<unknown>('GET', path(card))
-      if (ticket !== session) return
-      const b = isRecord(answer) ? answer : {}
-      const list = Array.isArray(b.comments) ? b.comments.map(readComment).filter((c): c is Comment => c !== null) : []
-      setThread(card, { status: 'ready', resolved: b.resolved === true, comments: list })
+      do {
+        again.delete(card)
+        const answer = await request<unknown>('GET', path(card))
+        if (ticket !== session) return
+        const b = isRecord(answer) ? answer : {}
+        const list = Array.isArray(b.comments) ? b.comments.map(readComment).filter((c): c is Comment => c !== null) : []
+        setThread(card, { status: 'ready', resolved: b.resolved === true, comments: list })
+      } while (again.has(card))
     } catch (e) {
       if (ticket !== session) return
       const shown = store.getState().threads[card]
@@ -130,22 +131,25 @@ function loadThread(card: string): Promise<void> {
       if (shown?.status !== 'ready') setThread(card, { status: 'error', error: e instanceof Error ? e.message : String(e) })
       throw e
     } finally {
-      if (loadingToken.get(card) === mine) {
-        loadingToken.delete(card)
-        loading.delete(card)
-      }
+      if (ticket === session) loading.delete(card)
     }
   })()
   loading.set(card, run)
-  return run.then(
-    () => {
-      if (again.delete(card) && ticket === session) return loadThread(card)
-    },
-    (e: unknown) => {
-      again.delete(card)
+  return run
+}
+
+/** The threads in `stale` that someone still looks at. Rejects at the first that fails, which stays in it. */
+async function loadStaleThreads(): Promise<void> {
+  for (const card of stale) {
+    stale.delete(card)
+    if (!watched.has(card)) continue
+    try {
+      await loadThread(card)
+    } catch (e) {
+      stale.add(card)
       throw e
-    },
-  )
+    }
+  }
 }
 
 // ---- counts (one request for every Card; never one per Card) ----
@@ -184,20 +188,20 @@ function loadCounts(): Promise<void> {
     return counting
   }
   const ticket = session
-  counting = (async () => {
+  const run = (async () => {
     try {
-      const answer = await request<unknown>('GET', '/api/comments/counts')
-      if (ticket === session) setCounts(readCounts(answer))
-    } finally {
-      counting = null
-      if (countAgain && ticket === session) {
+      do {
         countAgain = false
-        void loadCounts().catch(() => {})
-      }
-      countAgain = false
+        const answer = await request<unknown>('GET', '/api/comments/counts')
+        if (ticket !== session) return
+        setCounts(readCounts(answer))
+      } while (countAgain)
+    } finally {
+      if (ticket === session) counting = null
     }
   })()
-  return counting
+  counting = run
+  return run
 }
 
 // ---- For you ----
@@ -205,6 +209,7 @@ function loadCounts(): Promise<void> {
 const mentionListeners = new Set<(item: ForYouItem) => void>()
 let forYouLoading: Promise<void> | null = null
 let forYouAgain = false
+let announce = false // a mention may have come: the next answer brings the notice of it
 
 function readItem(v: unknown): ForYouItem | null {
   if (!isRecord(v) || typeof v.comment !== 'string' || typeof v.card !== 'string' || typeof v.author !== 'string') return null
@@ -229,41 +234,46 @@ function setForYou(patch: Partial<ForYouSnapshot>) {
   store.setState({ forYou: next })
 }
 
-function loadForYou(announce: boolean): Promise<void> {
+function loadForYou(): Promise<void> {
   if (forYouLoading) {
-    forYouAgain = forYouAgain || true
+    forYouAgain = true
     return forYouLoading
   }
   const ticket = session
-  const before = new Set(store.getState().forYou.items.map((i) => i.comment))
-  const first = store.getState().forYou.status !== 'ready'
-  if (first) setForYou({ status: 'loading' })
-  forYouLoading = (async () => {
+  const run = (async () => {
+    let say = false
     try {
-      const answer = await request<unknown>('GET', '/api/for-you')
-      if (ticket !== session) return
-      const list = isRecord(answer) && Array.isArray(answer.items) ? answer.items.map(readItem).filter((i): i is ForYouItem => i !== null) : []
-      list.sort((a, b) => b.at - a.at)
-      const items = list.slice(0, 200)
-      setForYou({ status: 'ready', items, unseen: items.filter((i) => !i.seen).length })
-      if (announce && !first) {
-        // The newest mention that was not there before and is not seen: one notice, not one per item.
-        const fresh = items.find((i) => !i.seen && !before.has(i.comment))
-        if (fresh) for (const fn of [...mentionListeners]) fn(fresh)
-      }
+      do {
+        forYouAgain = false
+        say = announce
+        announce = false
+        const before = new Set(store.getState().forYou.items.map((i) => i.comment))
+        const first = store.getState().forYou.status !== 'ready'
+        if (first) setForYou({ status: 'loading' })
+        const answer = await request<unknown>('GET', '/api/for-you')
+        if (ticket !== session) return
+        const list = isRecord(answer) && Array.isArray(answer.items) ? answer.items.map(readItem).filter((i): i is ForYouItem => i !== null) : []
+        list.sort((a, b) => b.at - a.at)
+        const items = list.slice(0, 200)
+        setForYou({ status: 'ready', items, unseen: items.filter((i) => !i.seen).length })
+        if (say && !first) {
+          // The newest mention that was not there before and is not seen: one notice, not one per item.
+          const fresh = items.find((i) => !i.seen && !before.has(i.comment))
+          if (fresh) for (const fn of [...mentionListeners]) fn(fresh)
+        }
+      } while (forYouAgain)
     } catch (e) {
-      if (ticket === session && store.getState().forYou.status !== 'ready') setForYou({ status: 'error' })
+      if (ticket === session) {
+        announce ||= say
+        if (store.getState().forYou.status !== 'ready') setForYou({ status: 'error' })
+      }
       throw e
     } finally {
-      forYouLoading = null
-      if (forYouAgain && ticket === session) {
-        forYouAgain = false
-        void loadForYou(announce).catch(() => {})
-      }
-      forYouAgain = false
+      if (ticket === session) forYouLoading = null
     }
   })()
-  return forYouLoading
+  forYouLoading = run
+  return run
 }
 
 // ---- what the Board layer tells (frames, opening, reconnecting) ----
@@ -275,25 +285,39 @@ function signedMember(): Member | null {
   return me && me.role !== 'guest' ? me : null
 }
 
+// Part of the Board layer's recovery: a failure is tried again until it is in, and until then the state is not "Synced".
+function owe(load: () => Promise<void>) {
+  const at = sync.internal.target()
+  if (at) sync.internal.owe(at.token, load)
+}
+
 sync.internal.watch((e) => {
   const me = signedMember()
   if (!me) return
   if (e.type === 'opened' && started !== me.id) {
+    // The first Board of this session: nothing is shown yet.
     started = me.id
     void loadCounts().catch(() => {})
-    void loadForYou(false).catch(() => {})
-  } else if (e.type === 'reconnected') {
-    // Frames sent while away are not repeated.
-    void loadCounts().catch(() => {})
-    void loadForYou(true).catch(() => {})
-    for (const card of watched.keys()) void loadThread(card).catch(() => {})
+    void loadForYou().catch(() => {})
+  } else if (e.type === 'opened' || e.type === 'reconnected') {
+    // Frames sent while away are not repeated, and another Branch has another connection. What was still owed on the
+    // Branch before is with these.
+    owe(loadCounts)
+    announce = true
+    owe(loadForYou)
+    for (const card of watched.keys()) stale.add(card)
+    owe(loadStaleThreads)
   } else if (e.type === 'comments') {
-    void loadCounts().catch(() => {})
-    if (watched.has(e.card)) void loadThread(e.card).catch(() => {})
+    owe(loadCounts)
+    if (watched.has(e.card)) {
+      stale.add(e.card)
+      owe(loadStaleThreads)
+    }
   } else if (e.type === 'for_you') {
     const was = store.getState().forYou.unseen
     setForYou({ unseen: Math.max(0, Math.round(e.count)) })
-    if (e.count > was || store.getState().forYou.status === 'ready') void loadForYou(e.count > was).catch(() => {})
+    if (e.count > was) announce = true
+    if (e.count > was || store.getState().forYou.status === 'ready') owe(loadForYou)
   }
 })
 
@@ -302,12 +326,13 @@ function forget() {
   started = null
   watched.clear()
   loading.clear()
-  loadingToken.clear()
   again.clear()
+  stale.clear()
   counting = null
   countAgain = false
   forYouLoading = null
   forYouAgain = false
+  announce = false
   if (store.getState() !== EMPTY) store.setState(EMPTY, true)
 }
 
@@ -371,7 +396,8 @@ export const comments = {
 
   /**
    * Adds a Comment to the thread of `card` (`POST /api/cards/{card}/comments`). `mentions` are Member ids (the UI
-   * works them out with `findMentions`). Resolves with the Comment once the server has it — it is then in the thread.
+   * works them out with `findMentions`). Resolves with the Comment once the server has it — it is then in the thread,
+   * unless the session ended meanwhile: it is the server's all the same, and must not be sent again.
    * Rejects locally: 403 `forbidden` (Guest), 400 `bad_request` (empty, or over 10 000 characters after trimming).
    */
   async post(card: string, text: string, mentions: readonly string[] = []): Promise<Comment> {
@@ -379,7 +405,10 @@ export const comments = {
     const body = { text: checkText(text), mentions: uniq(mentions) }
     const ticket = session
     const answer = readComment(await request<unknown>('POST', path(card), body))
-    if (ticket !== session || self()?.id !== me.id) throw new ApiError(0, 'closed', 'The session changed.')
+    if (ticket !== session || self()?.id !== me.id) {
+      if (answer) return answer
+      throw new ApiError(0, 'closed', 'The session changed.')
+    }
     if (!answer) {
       await loadThread(card)
       const last = store.getState().threads[card]?.comments.at(-1)
@@ -444,7 +473,7 @@ export const forYou = {
   /** `GET /api/for-you` again. A Guest: nothing. Rejects with the ApiError. */
   async reload(): Promise<void> {
     if (!signedMember()) return
-    await loadForYou(false)
+    await loadForYou()
   },
 
   /**

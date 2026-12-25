@@ -278,6 +278,65 @@ describe('loading', () => {
     expect(calls('GET')).toHaveLength(2)
     expect(states()).toEqual(['s3:pending'])
   })
+  it('is tried again after a reconnect until it is in, and the state says so; a newer frame is worth more', async () => {
+    const ws = await openLive()
+    const inner = server.fetch
+    let fails = true
+    let release!: () => void
+    const slow = new Promise<void>((r) => (release = r))
+    vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+      const res = await inner(path, init)
+      if (!path.startsWith('/api/suggestions')) return res
+      if (fails) throw new Error('down')
+      await slow
+      return res
+    })
+    server.suggest({ card: 'a', source: WANG })
+    await reconnect(ws)
+    expect(items()).toEqual([])
+    expect(snap().status).toBe('reconnecting')
+    expect(timers.pending.map((t) => t.ms)).toEqual([1000])
+    fails = false
+    timers.fireNext()
+    await settle() // answered now, and slow
+    server.suggest({ card: 'b', source: WANG })
+    FakeSocket.last().receive(server.suggestionsFrame())
+    release()
+    await settle()
+    expect(items()).toHaveLength(2)
+    expect(snap().status).toBe('live')
+    expect(timers.pending).toEqual([])
+    expect(calls('GET')).toHaveLength(3)
+  })
+  it('is refetched when the first connection after opening failed', async () => {
+    await sync.open()
+    await settle()
+    server.suggest({ card: 'a', source: WANG })
+    await reconnect(FakeSocket.last())
+    expect(items()).toHaveLength(1)
+  })
+  it.each(['close', 'switch Branch', 'sign out'] as const)('is not tried again after %s', async (how) => {
+    const ws = await openLive()
+    const inner = server.fetch
+    vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+      if (path === '/api/suggestions?branch=main-id') {
+        server.requests.push({ method: 'GET', path, body: undefined })
+        throw new Error('down')
+      }
+      return inner(path, init)
+    })
+    await reconnect(ws)
+    expect(timers.pending).toHaveLength(1)
+    const asked = () => calls('GET').filter((r) => r.path.endsWith('=main-id')).length
+    const before = asked()
+    server.fork('try', { branch: 'main-id', seq: 0 })
+    if (how === 'close') sync.close()
+    else if (how === 'sign out') sessionStore.setState({ status: 'signed_out' }, true)
+    else await sync.open('try')
+    await settle()
+    expect(timers.pending).toEqual([])
+    expect(asked()).toBe(before)
+  })
   it('is forgotten when the session ends', async () => {
     server.suggest({ card: 'a', source: WANG })
     await openLive()
