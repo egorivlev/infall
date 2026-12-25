@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sync } from './board-sync'
 import { comments, commentsInternal, forYou, MAX_COMMENT } from './comments'
+import { newId } from './ops'
 import { membersStore } from './people'
 import { sessionStore } from './session-store'
 import { FakeServer, FakeSocket, GUEST, ME, OTHER, settle } from './testing'
@@ -107,6 +108,15 @@ describe('a thread', () => {
     expect(thread('c1')!.comments).toEqual([])
     await settle()
     expect(state().counts.c1).toBeUndefined()
+  })
+
+  it('one whose answer was lost, posted again with its id, is there once', async () => {
+    server.commentLost = true
+    const id = newId()
+    await expect(comments.post('c1', 'Once', [], id)).rejects.toMatchObject({ code: 'network' })
+    await expect(comments.post('c1', 'Once', [], id)).resolves.toMatchObject({ id, text: 'Once' })
+    expect(server.comments.map((c) => c.id)).toEqual([id])
+    expect(commentsInternal.store.getState().threads.c1?.comments).toHaveLength(1)
   })
 
   it('a thread outlives its Card: any Card id is asked for as it is', async () => {

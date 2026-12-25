@@ -113,7 +113,7 @@ describe('writing', () => {
     expect(screen.queryByRole('listbox')).toBeNull()
     await user.type(box, 'lso{Control>}{Enter}{/Control}')
     await flush()
-    expect(sent()).toEqual([{ method: 'POST', path: '/api/cards/c1/comments', body: { text: 'Ask @Ben Okafor and @also', mentions: [BEN.id] } }])
+    expect(sent()).toEqual([{ method: 'POST', path: '/api/cards/c1/comments', body: { id: expect.any(String), text: 'Ask @Ben Okafor and @also', mentions: [BEN.id] } }])
     expect(box).toHaveValue('')
     expect(section().getByText('@Ben Okafor')).toHaveClass('qc-mention')
   })
@@ -300,6 +300,113 @@ describe('a Comment that was not sent', () => {
       await answer()
       expect(box()).toHaveValue('')
       expect(section().queryByRole('alert')).toBeNull()
+    })
+  })
+
+  describe('whose answer was lost although the server has it', () => {
+    const add = async () => {
+      fireEvent.click(section().getByRole('button', { name: 'Add Comment' }))
+      await flush()
+    }
+    const lose = async (text: string) => {
+      server.commentLost = true
+      const shown = screen.queryByTestId('page-comments') ? undefined : await show()
+      fireEvent.change(box(), { target: { value: text } })
+      await add()
+      expect(section().getByRole('alert')).toHaveTextContent('The Comment could not be added.')
+      expect(box()).toHaveValue(text)
+      return shown
+    }
+    const hear = async () => {
+      act(() => ws.receive(server.commentsFrame('c1')))
+      await flush()
+    }
+
+    it('is there once when it is sent again', async () => {
+      await lose('Once')
+      await add()
+      expect(server.comments.map((c) => c.text)).toEqual(['Once'])
+      expect(section().getAllByText('Once')).toHaveLength(1)
+      expect(section().queryByRole('alert')).toBeNull()
+      expect(box()).toHaveValue('')
+    })
+
+    it('leaves the field as soon as the thread shows it', async () => {
+      await lose('Once')
+      await hear()
+      expect(section().getAllByText('Once')).toHaveLength(1)
+      expect(section().queryByRole('alert')).toBeNull()
+      expect(box()).toHaveValue('')
+    })
+
+    it('is not in the field of a Page opened again either', async () => {
+      const shown = await lose('Once')
+      shown?.unmount()
+      await show()
+      expect(section().getAllByText('Once')).toHaveLength(1)
+      expect(section().queryByRole('alert')).toBeNull()
+      expect(box()).toHaveValue('')
+    })
+
+    it('that the thread shows before the failure is known leaves the field too', async () => {
+      let answer!: () => void
+      await write('Once')
+      server.commentLost = true
+      server.commentGate = new Promise<void>((done) => (answer = done))
+      await add()
+      // Another window of the same Member could show it first; here the frame comes with the failure.
+      act(() => ws.receive(server.commentsFrame('c1')))
+      await act(async () => answer())
+      await flush()
+      await hear()
+      expect(box()).toHaveValue('')
+      expect(section().getAllByText('Once')).toHaveLength(1)
+    })
+
+    it('does not take what was typed since, which is a Comment of its own', async () => {
+      await lose('Once')
+      fireEvent.change(box(), { target: { value: 'Once more' } })
+      await hear()
+      expect(box()).toHaveValue('Once more')
+      expect(section().queryByRole('alert')).toBeNull()
+      await add()
+      expect(server.comments.map((c) => c.text)).toEqual(['Once', 'Once more'])
+    })
+
+    it('is there once although its words were cut and pasted back before that', async () => {
+      await lose('Once')
+      fireEvent.change(box(), { target: { value: '' } })
+      fireEvent.change(box(), { target: { value: 'Once' } })
+      await add()
+      expect(server.comments.map((c) => c.text)).toEqual(['Once'])
+      expect(box()).toHaveValue('')
+    })
+
+    it('is there once although another was lost since', async () => {
+      await lose('Once')
+      await lose('Twice')
+      fireEvent.change(box(), { target: { value: 'Once' } })
+      await add()
+      expect(server.comments.map((c) => c.text)).toEqual(['Once', 'Twice'])
+      expect(section().queryByRole('alert')).toBeNull()
+    })
+
+    it('leaves the failure of a later one that is not there', async () => {
+      await lose('Once')
+      server.commentFail = { status: 429, code: 'too_many', message: 'Too many Comments at once.' }
+      fireEvent.change(box(), { target: { value: 'Twice' } })
+      await add()
+      await hear()
+      expect(section().getByRole('alert')).toHaveTextContent('Too many Comments at once.')
+      expect(box()).toHaveValue('Twice')
+    })
+
+    it('is one for each time the same words are added on purpose', async () => {
+      await write('+1')
+      await add()
+      fireEvent.change(box(), { target: { value: '+1' } })
+      await add()
+      expect(server.comments.map((c) => c.text)).toEqual(['+1', '+1'])
     })
   })
 
