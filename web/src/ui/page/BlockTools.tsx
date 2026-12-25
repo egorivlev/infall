@@ -18,6 +18,8 @@ export type BlockHandlers = {
   finishVisual: (id: string, result: VisualResult) => void
   /** An editor went away without finishing: its words are offered if the Block is gone. */
   abandon: (id: string, draft: Draft) => void
+  /** Whether an open editor is empty and waits for the window to have the keyboard again. */
+  waiting: (id: string, waits: boolean) => void
   move: (id: string, by: -1 | 1) => void
   remove: (id: string) => void
 }

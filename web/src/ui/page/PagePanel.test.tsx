@@ -513,6 +513,22 @@ describe('Page panel: the soft lock claim', () => {
     expect(page.stopEditing).toHaveBeenCalledTimes(1)
   })
 
+  it('lets go while an empty Block waits for its window, and claims again when that has the keyboard', () => {
+    open()
+    fireEvent.click(view(1))
+    fireEvent.change(editor(1), { target: { value: '' } })
+    fireEvent.blur(editor(1)) // still the page's active element: the whole window lost the keyboard
+    act(() => void vi.advanceTimersByTime(RELEASE_GRACE_MS))
+    expect(page.stopEditing).toHaveBeenCalledTimes(1)
+    expect(editor(1)).toBeInTheDocument()
+
+    fireEvent.focus(editor(1))
+    expect(page.startEditing).toHaveBeenCalledTimes(2)
+    act(() => editor(1).blur())
+    act(() => void vi.advanceTimersByTime(RELEASE_GRACE_MS))
+    expect(page.stopEditing).toHaveBeenCalledTimes(2)
+  })
+
   it('never claims or lets go when nothing was edited', () => {
     const rendered = open()
     rendered.unmount()

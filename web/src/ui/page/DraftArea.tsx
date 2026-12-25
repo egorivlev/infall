@@ -31,6 +31,8 @@ type Props = {
   draft?: string
   /** The editor went away without finishing, holding words that differ from `initial`. */
   onAbandon?: (text: string) => void
+  /** It stays open, empty, while the whole window has lost the keyboard (true), and has it again or is gone (false). */
+  onWaiting?: (waiting: boolean) => void
 }
 
 function grow(el: HTMLTextAreaElement) {
@@ -45,14 +47,14 @@ function grow(el: HTMLTextAreaElement) {
  * the whole window), Esc cancels. If it
  * unmounts because the thing was removed elsewhere, nothing is reported.
  */
-export function DraftArea({ initial, label, confirm, selectAll, className, placeholder, describedBy, onFinish, draft, onAbandon }: Props) {
+export function DraftArea({ initial, label, confirm, selectAll, className, placeholder, describedBy, onFinish, draft, onAbandon, onWaiting }: Props) {
   const ref = useRef<HTMLTextAreaElement>(null)
   const finished = useRef(false)
   const [start] = useState({ initial, restored: draft !== undefined })
   const isTyped = (text: string) => start.restored || typedIn(text, start.initial)
-  const latest = useRef({ initial, onAbandon })
+  const latest = useRef({ initial, onAbandon, onWaiting })
   useLayoutEffect(() => {
-    latest.current = { initial, onAbandon }
+    latest.current = { initial, onAbandon, onWaiting }
   })
 
   useLayoutEffect(() => {
@@ -75,6 +77,7 @@ export function DraftArea({ initial, label, confirm, selectAll, className, place
       const typed = el && (start.restored || typedIn(el.value, start.initial)) && typedIn(el.value, now.initial)
       if (!finished.current && typed) now.onAbandon?.(el.value)
       finished.current = true
+      now.onWaiting?.(false)
     }
   }, [selectAll, start])
 
@@ -120,7 +123,9 @@ export function DraftArea({ initial, label, confirm, selectAll, className, place
       onKeyDown={onKeyDown}
       onBlur={(e) => {
         if (e.currentTarget.value.trim() !== '' || !windowLeft(e.currentTarget)) finish(true, false)
+        else if (!finished.current) onWaiting?.(true)
       }}
+      onFocus={() => onWaiting?.(false)}
     />
   )
 }
