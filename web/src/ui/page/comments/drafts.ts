@@ -47,9 +47,11 @@ const sentFrom = (member: string, field: string): readonly Sent[] => {
   return (s.member === member && s.sent[field]) || []
 }
 
-/** After `put` for the same Member. */
-function putSent(field: string, all: readonly Sent[]) {
-  const { [field]: _, ...rest } = useDrafts.getState().sent
+/** Nothing for a Member who signed out meanwhile: what is there now is another one's. */
+function putSent(member: string, field: string, all: readonly Sent[]) {
+  const s = useDrafts.getState()
+  if (s.member !== member) return
+  const { [field]: _, ...rest } = s.sent
   useDrafts.setState({ sent: all.length === 0 ? rest : { ...rest, [field]: all } })
 }
 
@@ -82,14 +84,14 @@ export const drafts = {
     const before = sentFrom(member, field)
     const id = before.find((s) => s.text === text)?.id ?? newId()
     put(member, field, { ...sent, sending, failure: '' })
-    putSent(field, [...before.filter((s) => s.id !== id), { id, text }])
+    putSent(member, field, [...before.filter((s) => s.id !== id), { id, text }])
     let failure = ''
     try {
       await post(id)
     } catch (e) {
       failure = why(e)
     }
-    if (failure === '') putSent(field, sentFrom(member, field).filter((s) => s.id !== id))
+    if (failure === '') putSent(member, field, sentFrom(member, field).filter((s) => s.id !== id))
     const now = of(member)[field]
     if (now?.sending !== sending) return false // signed out meanwhile, or the field is gone
     const taken = failure === '' && now.text === sent.text
@@ -102,7 +104,7 @@ export const drafts = {
     const sent = sentFrom(member, field)
     const arrived = sent.filter((s) => there(s.id))
     if (now?.sending || arrived.length === 0) return
-    putSent(field, sent.filter((s) => !there(s.id)))
+    putSent(member, field, sent.filter((s) => !there(s.id)))
     if (!now) return
     const text = arrived.some((s) => s.text === now.text?.trim()) ? null : now.text
     put(member, field, { card: now.card, text, failure: there(sent.at(-1)!.id) ? '' : now.failure })

@@ -349,18 +349,18 @@ describe('a Comment that was not sent', () => {
     })
 
     it('that the thread shows before the failure is known leaves the field too', async () => {
-      let answer!: () => void
+      let drop!: () => void
+      server.commentLost = new Promise<void>((done) => (drop = done))
       await write('Once')
-      server.commentLost = true
-      server.commentGate = new Promise<void>((done) => (answer = done))
       await add()
-      // Another window of the same Member could show it first; here the frame comes with the failure.
-      act(() => ws.receive(server.commentsFrame('c1')))
-      await act(async () => answer())
-      await flush()
       await hear()
+      expect(box()).toHaveValue('Once') // still on its way, as far as this window knows
+      expect(section().getAllByText('Once')).toHaveLength(2) // the thread's, and the field's
+      await act(async () => drop())
+      await flush()
       expect(box()).toHaveValue('')
       expect(section().getAllByText('Once')).toHaveLength(1)
+      expect(section().queryByRole('alert')).toBeNull()
     })
 
     it('does not take what was typed since, which is a Comment of its own', async () => {

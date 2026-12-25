@@ -684,8 +684,8 @@ export class FakeServer {
   commentFail: { status: number; code: string; message?: string } | null = null
   /** M18: when set, Comment requests that write wait for it. */
   commentGate: Promise<void> | null = null
-  /** The next new Comment is taken, and the answer lost on its way. */
-  commentLost = false
+  /** The next new Comment is taken, and the answer lost on its way: at once, or when the promise is kept. */
+  commentLost: boolean | Promise<void> = false
   /** M18: when set, an upload through `xhr()` waits for it after its first progress event. */
   uploadGate: Promise<void> | null = null
   /** M12: the Tutorial's progress as last stored by `PUT /api/local/tutorial` (a Local Workspace only). */
@@ -1472,7 +1472,9 @@ export class FakeServer {
         if (there && (there.author !== me || there.card !== card)) return fail(400, 'bad_request', 'Another Comment has this id.')
         const { card: _card, ...comment } = there ?? { card, ...this.addComment(card, (b.text as string).trim(), mentions as string[], me, b.id) }
         if (this.commentLost) {
+          const lost = this.commentLost
           this.commentLost = false
+          await lost
           throw new TypeError('Failed to fetch')
         }
         return { status: there ? 200 : 201, body: comment }
